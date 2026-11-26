@@ -136,6 +136,21 @@ class ToolGateway:
                 clean = clean.lstrip("/")
                 if clean and clean not in result:
                     result.append(clean)
+            elif op_val == "submit_qa_verdict":
+                target = getattr(rec.request, "target", "") or ""
+                clean_id = os.path.basename(target).replace(".json", "").strip()
+                if clean_id:
+                    vf = f".sync/reviews/qa/{clean_id}.json"
+                    if vf not in result:
+                        result.append(vf)
+            elif op_val in ("submit_verdict", "request_changes", "approve_work_order"):
+                target = getattr(rec.request, "target", "") or ""
+                clean_id = os.path.basename(target).replace(".md", "").strip()
+                if clean_id:
+                    recip = "claude" if rec.result in ("APPROVED", "PASS") else "codex"
+                    vf = f".sync/inbox/{recip}/verdict_{clean_id}.md"
+                    if vf not in result:
+                        result.append(vf)
         return result
 
     def _request(self, operation_type: OperationType, target: str) -> OperationRequest:

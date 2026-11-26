@@ -2335,6 +2335,17 @@ class ProviderGateway:
                     c_f = result.get("contract_file")
                     if c_f and c_f not in self.written_files:
                         self.written_files.append(str(c_f))
+                elif name == "submit_qa_verdict" and isinstance(result, dict):
+                    v_p = result.get("path")
+                    if v_p and v_p not in self.written_files:
+                        self.written_files.append(str(v_p))
+                elif name in ("submit_verdict", "request_changes", "approve_work_order"):
+                    clean_id = os.path.basename(str(kwargs.get("wo_id") or "")).replace(".yaml", "").strip()
+                    if clean_id:
+                        recip = "claude" if str(kwargs.get("verdict", "")).upper().strip() in ("APPROVED", "PASS") else "codex"
+                        v_p = f".sync/inbox/{recip}/verdict_{clean_id}.md"
+                        if v_p not in self.written_files:
+                            self.written_files.append(v_p)
                 if name == "apply_patch":
                     p_content = kwargs.get("patch_content") or ""
                     tgt = kwargs.get("target") or "file"

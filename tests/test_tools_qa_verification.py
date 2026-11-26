@@ -225,6 +225,7 @@ def test_submit_qa_verdict_persists_schema_conforming_json(tmp_path):
     # Validate against strict schema
     valid, errors = validate_qa_verdict(doc, tmp_path, "WO-010")
     assert valid is True, f"Validation errors: {errors}"
+    assert ".sync/reviews/qa/WO-010.json" in gemma_gw.written_files
 
 
 def test_submit_qa_verdict_role_enforcement(tmp_path):

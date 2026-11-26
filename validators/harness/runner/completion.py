@@ -672,6 +672,19 @@ class _CompletionMixin:
                             p = str(tc_args['path'])
                             if p not in written_files:
                                 written_files.append(p)
+                        elif tc.name == 'submit_qa_verdict' and 'wo_id' in tc_args:
+                            clean_id = os.path.basename(str(tc_args['wo_id'])).replace('.yaml', '').replace('.json', '').strip()
+                            if clean_id:
+                                p = f".sync/reviews/qa/{clean_id}.json"
+                                if p not in written_files:
+                                    written_files.append(p)
+                        elif tc.name in ('submit_verdict', 'request_changes', 'approve_work_order') and 'wo_id' in tc_args:
+                            clean_id = os.path.basename(str(tc_args['wo_id'])).replace('.yaml', '').replace('.json', '').strip()
+                            if clean_id:
+                                recip = 'claude' if str(tc_args.get('verdict', '')).upper().strip() in ('APPROVED', 'PASS') else 'codex'
+                                p = f".sync/inbox/{recip}/verdict_{clean_id}.md"
+                                if p not in written_files:
+                                    written_files.append(p)
 
         # Executed-tool audit for the governed loop: deterministic evidence of
         # what the model actually ran (e.g. run_tests for QA work orders).
@@ -939,6 +952,29 @@ class _CompletionMixin:
         elif is_validation_or_review:
             has_pass_verdict = False
             target_dir = tool_runtime.workspace.root if tool_runtime is not None else self.project_path
+
+            # 1. Check tool calls in history for explicit passing verdict
+            for msg in history:
+                for tc in getattr(msg, 'tool_calls', ()) or ():
+                    if tc.name == 'submit_qa_verdict':
+                        tc_args = getattr(tc, 'arguments', None) or {}
+                        v = str(tc_args.get('verdict', '')).upper().strip()
+                        if v in ('PASS', 'APPROVED', 'SUCCESS', 'PROVISIONAL_PASS'):
+                            has_pass_verdict = True
+                            wo_id = tc_args.get('wo_id') or request.task.work_order_id
+                            if wo_id:
+                                clean_wo = os.path.basename(str(wo_id)).replace('.yaml', '').replace('.json', '').strip()
+                                rel_p = f".sync/reviews/qa/{clean_wo}.json"
+                                if rel_p not in written_files:
+                                    written_files.append(rel_p)
+                            break
+                    elif tc.name == 'approve_work_order':
+                        has_pass_verdict = True
+                        break
+                if has_pass_verdict:
+                    break
+
+            # 2. Check written review files on disk
             for wf in written_files:
                 if 'reviews' in wf and wf.endswith(('.json', '.yaml', '.yml', '.md')):
                     try:
@@ -948,9 +984,28 @@ class _CompletionMixin:
                             break
                     except Exception:
                         pass
+
+            # 3. Check directly in target_dir for work order review file
+            if not has_pass_verdict and request.task.work_order_id:
+                clean_wo = os.path.basename(str(request.task.work_order_id)).replace('.yaml', '').replace('.json', '').strip()
+                cand = target_dir / '.sync' / 'reviews' / 'qa' / f'{clean_wo}.json'
+                if cand.is_file():
+                    try:
+                        fcontent = cand.read_text(encoding='utf-8', errors='ignore')
+                        if any(pat in fcontent for pat in ('"verdict": "PASS"', 'verdict: PASS', 'status: PASS', '"status": "PASS"')):
+                            has_pass_verdict = True
+                            rel_p = f".sync/reviews/qa/{clean_wo}.json"
+                            if rel_p not in written_files:
+                                written_files.append(rel_p)
+                    except Exception:
+                        pass
+
+            # 4. Check text indicators
             if not has_pass_verdict and effective_raw_text and not guard_trip:
                 raw_up = effective_raw_text.upper()
-                if ("VERDICT: PASS" in raw_up or ("VERDICT FOR" in raw_up and "PASS" in raw_up)) and "FAIL" not in raw_up:
+                if any(phrase in raw_up for phrase in ("VERDICT: PASS", "QA VERDICT **PASS**", "QA VERDICT PASS", "VERDICT PASS")):
+                    has_pass_verdict = True
+                elif ("VERDICT FOR" in raw_up and "PASS" in raw_up) and "FAIL" not in raw_up:
                     has_pass_verdict = True
 
             if has_pass_verdict and not guard_trip:

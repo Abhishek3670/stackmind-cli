@@ -672,17 +672,29 @@ class _ExecutionMixin:
                         )
                         journal = getattr(boundary, "journal", None) if boundary is not None else None
                         if journal is not None:
-                            tool_written.update(
-                                Path(rec.request.target.replace('workspace/', '', 1)).as_posix().lstrip('/')
-                                for rec in journal.records
-                                if getattr(getattr(rec.request, 'operation_type', None), 'value', None) in ('write_file', 'batch_write_files') and rec.result == 'written'
-                            )
+                            for rec in journal.records:
+                                op_val = getattr(getattr(rec.request, 'operation_type', None), 'value', None)
+                                if op_val in ('write_file', 'batch_write_files') and rec.result == 'written':
+                                    tool_written.add(Path(rec.request.target.replace('workspace/', '', 1)).as_posix().lstrip('/'))
+                                elif op_val == 'submit_qa_verdict':
+                                    clean_id = os.path.basename(getattr(rec.request, 'target', '')).replace('.json', '').strip()
+                                    if clean_id:
+                                        tool_written.add(f".sync/reviews/qa/{clean_id}.json")
+                                elif op_val in ('submit_verdict', 'request_changes', 'approve_work_order'):
+                                    clean_id = os.path.basename(getattr(rec.request, 'target', '')).replace('.md', '').strip()
+                                    if clean_id:
+                                        recip = "claude" if rec.result in ("APPROVED", "PASS") else "codex"
+                                        tool_written.add(f".sync/inbox/{recip}/verdict_{clean_id}.md")
                         if hasattr(tool_runtime, "gateway") and hasattr(tool_runtime.gateway, "written_files"):
                             tool_written.update(Path(p).as_posix().lstrip('/') for p in tool_runtime.gateway.written_files)
                     if not tool_written:
                         for tc in (getattr(completion, "meta", None) or {}).get("tool_calls_audit", []):
-                            if isinstance(tc, dict) and tc.get("tool") == "write_file" and tc.get("path"):
-                                tool_written.add(Path(str(tc["path"])).as_posix().lstrip('/'))
+                            if isinstance(tc, dict):
+                                if tc.get("tool") == "write_file" and tc.get("path"):
+                                    tool_written.add(Path(str(tc["path"])).as_posix().lstrip('/'))
+                                elif tc.get("tool") == "submit_qa_verdict" and tc.get("wo_id"):
+                                    clean_id = os.path.basename(str(tc["wo_id"])).replace('.yaml', '').replace('.json', '').strip()
+                                    tool_written.add(f".sync/reviews/qa/{clean_id}.json")
                     if self.agent in ("local-llm", "gitops"):
                         for rel_file in ("VERSION.md", "CHANGELOG.md"):
                             if rel_file in dec_norm and (staged_root / rel_file).is_file():
