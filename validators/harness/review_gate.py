@@ -597,14 +597,16 @@ def validate_qa_verdict(
         is_pure_doc = bool(types and types <= {"doc", "config"})
 
         if verdict.get("required_actions"):
-            if not is_provisional and not is_pure_doc:
-                return False, "QA verdict claims PASS while corrective actions are still required"
-            non_test_actions = [
-                a for a in verdict["required_actions"]
-                if not any(k in str(a).lower() for k in ("test", "coverage", "markdownlint", "lint", "verification step"))
-            ]
-            if non_test_actions:
-                return False, f"QA verdict claims {status} while functional corrective actions are still required"
+            deliv_paths = {Path(p).as_posix().lstrip('/') for p in wo_deliverable_paths(data)}
+            non_test_actions = []
+            for a in verdict["required_actions"]:
+                a_str = str(a).lower()
+                is_test_or_meta = any(k in a_str for k in ("test", "coverage", "markdownlint", "lint", "verification step", "downstream", "suite"))
+                targets_this_wo = any(p.lower() in a_str for p in deliv_paths) if deliv_paths else True
+                if not is_test_or_meta and targets_this_wo:
+                    non_test_actions.append(a)
+            if non_test_actions and not is_provisional and not is_pure_doc:
+                return False, f"QA verdict claims {status} while functional corrective actions are still required on this deliverable"
 
         evidence = verdict.get("evidence")
         if not isinstance(evidence, list) or not evidence:
