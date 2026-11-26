@@ -43,7 +43,7 @@ from cli.tui.terminal import (
 def test_mouse_reporting_sequences_and_restorer():
     """Verify SGR mouse reporting sequence is active and enabled by default in TerminalStateRestorer."""
     assert ENABLE_MOUSE_REPORTING_SEQ == "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
-    assert DISABLE_MOUSE_REPORTING_SEQ == "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+    assert "\x1b[?1000l" in DISABLE_MOUSE_REPORTING_SEQ and "\x1b[?1002l" in DISABLE_MOUSE_REPORTING_SEQ and "\x1b[?1006l" in DISABLE_MOUSE_REPORTING_SEQ
 
     state = AutonomousDeliveryState()
     assert state.mouse_reporting_enabled is True

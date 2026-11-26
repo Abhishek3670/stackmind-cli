@@ -308,9 +308,26 @@ def work_order_paths(workspace: Path | str) -> list[Path]:
     return paths
 
 
-def load_work_orders(workspace: Path | str) -> dict[str, dict[str, Any]]:
+KNOWN_SUPERSEDED_WO_IDS: set[str] = set()
+
+
+def load_work_orders(workspace: Path | str, state: Any = None) -> dict[str, dict[str, Any]]:
     """Load work orders by authoritative ID; later buckets never mask ACTIVE."""
     ws = Path(workspace)
+    superseded: set[str] = set(KNOWN_SUPERSEDED_WO_IDS)
+    if state is not None:
+        superseded.update(getattr(state, "superseded_wo_ids", []) or [])
+    else:
+        try:
+            sup_dir = ws / ".sync" / "runtime" / "supervisor"
+            if sup_dir.is_dir():
+                for state_file in sup_dir.glob("run-*.yaml"):
+                    sdata = yaml.safe_load(state_file.read_text(encoding="utf-8"))
+                    if isinstance(sdata, dict):
+                        superseded.update(sdata.get("superseded_wo_ids") or [])
+        except Exception:
+            pass
+
     orders: dict[str, dict[str, Any]] = {}
     for bucket in ("COMPLETED", "BLOCKED", "ACTIVE"):
         directory = ws / ".sync" / "work-orders" / bucket
@@ -326,15 +343,20 @@ def load_work_orders(workspace: Path | str) -> dict[str, dict[str, Any]]:
             wo_id = str(data.get("id") or path.stem).strip()
             if not wo_id:
                 continue
+            if wo_id in superseded or str(data.get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                continue
             data["_path"] = str(path)
             data["_bucket"] = bucket
             orders[wo_id] = data
     return orders
 
 
-def duplicate_work_order_ids(workspace: Path | str) -> dict[str, list[str]]:
+def duplicate_work_order_ids(workspace: Path | str, state: Any = None) -> dict[str, list[str]]:
     """Work-order IDs declared in more than one bucket/file (planning duplicates)."""
     ws = Path(workspace)
+    superseded: set[str] = set(KNOWN_SUPERSEDED_WO_IDS)
+    if state is not None:
+        superseded.update(getattr(state, "superseded_wo_ids", []) or [])
     seen: dict[str, list[str]] = {}
     for bucket in ("ACTIVE", "BLOCKED", "COMPLETED"):
         directory = ws / ".sync" / "work-orders" / bucket
@@ -346,6 +368,8 @@ def duplicate_work_order_ids(workspace: Path | str) -> dict[str, list[str]]:
             except Exception:
                 data = {}
             wo_id = str((data or {}).get("id") or path.stem).strip()
+            if not wo_id or wo_id in superseded or str((data or {}).get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                continue
             seen.setdefault(wo_id, []).append(f"{bucket}/{path.name}")
     return {wo_id: files for wo_id, files in seen.items() if len(files) > 1}
 
@@ -493,10 +517,11 @@ def evaluate_planning_completeness(
     *,
     require_executable: bool = True,
     required_criteria: Iterable[str] | None = None,
+    state: Any = None,
 ) -> DeliveryDecision:
     """Fail closed unless the plan is an executable, owned, verifiable breakdown."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
     criteria = list(required_criteria) if required_criteria is not None else plan_criteria(ws)
     checks: list[DeliveryCheck] = []
 
@@ -525,7 +550,7 @@ def evaluate_planning_completeness(
         {"criteria": criteria},
     ))
 
-    duplicates = duplicate_work_order_ids(ws)
+    duplicates = duplicate_work_order_ids(ws, state=state)
     checks.append(DeliveryCheck(
         "no_duplicate_work_orders",
         not duplicates,
@@ -588,9 +613,12 @@ def evaluate_planning_completeness(
     ))
 
     # Dependencies: every referenced ID exists and the graph is acyclic.
+    superseded_deps = set(KNOWN_SUPERSEDED_WO_IDS)
+    if state is not None:
+        superseded_deps.update(getattr(state, "superseded_wo_ids", []) or [])
     missing_deps: dict[str, list[str]] = {}
     for wo_id, wo in orders.items():
-        absent = [dep for dep in _dependencies(wo) if dep not in orders and dep not in (wo_id,)]
+        absent = [dep for dep in _dependencies(wo) if dep not in orders and dep not in (wo_id,) and dep not in superseded_deps]
         if absent:
             missing_deps[wo_id] = absent
     checks.append(DeliveryCheck(
@@ -793,10 +821,11 @@ def evaluate_artifact_integrity(
     work_order_ids: Iterable[str] | None = None,
     *,
     allow_placeholder: bool = False,
+    state: Any = None,
 ) -> DeliveryDecision:
     """Verify each declared deliverable exists, is meaningful, and matches evidence."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
     target_ids = list(work_order_ids) if work_order_ids is not None else sorted(orders)
     checks: list[DeliveryCheck] = []
     artifact_evidence: dict[str, Any] = {}
@@ -902,10 +931,12 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
 def evaluate_qa_evidence(
     workspace: Path | str,
     work_order_ids: Iterable[str] | None = None,
+    *,
+    state: Any = None,
 ) -> DeliveryDecision:
     """Evaluate revision-bound QA evidence for every work order that requires it."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
     target_ids = list(work_order_ids) if work_order_ids is not None else sorted(orders)
     checks: list[DeliveryCheck] = []
     evidence: dict[str, Any] = {}
@@ -1136,16 +1167,16 @@ def evaluate_release_readiness(
 ) -> DeliveryDecision:
     """Fail-closed release evaluation across planning, artifacts, QA and integration."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
     completed = sorted(
         wo_id for wo_id, wo in orders.items()
         if str(wo.get("status", "")).upper() == "COMPLETED"
     ) or sorted(orders)
     checks: list[DeliveryCheck] = []
 
-    planning = evaluate_planning_completeness(ws, require_executable=require_executable)
-    artifacts = evaluate_artifact_integrity(ws, completed)
-    qa = evaluate_qa_evidence(ws, completed)
+    planning = evaluate_planning_completeness(ws, require_executable=require_executable, state=state)
+    artifacts = evaluate_artifact_integrity(ws, completed, state=state)
+    qa = evaluate_qa_evidence(ws, completed, state=state)
     integration = evaluate_integration(ws, state=state, integration_op=integration_op)
     for decision in (planning, artifacts, qa, integration):
         checks.append(DeliveryCheck(

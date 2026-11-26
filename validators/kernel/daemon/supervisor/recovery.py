@@ -225,6 +225,19 @@ class _RecoveryMixin:
                     state.architect_repair_operation_id = None
                     state.authoring_repair_attempts = 0
                     self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
+                    # Reconcile blocked_wo_ids: unblock any work orders whose dependencies are satisfied
+                    for b_wo in list(state.blocked_wo_ids):
+                        deps = state.wo_dependencies.get(b_wo)
+                        if deps is None:
+                            wo_f = ws / ".sync" / "work-orders" / "ACTIVE" / f"{b_wo}.yaml"
+                            if wo_f.is_file():
+                                try:
+                                    w_data = yaml.safe_load(wo_f.read_text(encoding="utf-8"))
+                                    deps = w_data.get("dependencies") or []
+                                except Exception:
+                                    deps = []
+                        if deps is not None and all(d in state.completed_wo_ids for d in deps):
+                            state.blocked_wo_ids.remove(b_wo)
                     dest = resolve_next_execution_phase(state)
                     self._transition(state, dest, authorized_override=True)
                     return AdvanceResult.TRANSITIONED
@@ -263,6 +276,19 @@ class _RecoveryMixin:
                     state.architect_repair_operation_id = None
                     state.authoring_repair_attempts = 0
                     self._clear_worker_blocker(state, ws, str(wo_id), redispatch=True)
+                    # Reconcile blocked_wo_ids: unblock any work orders whose dependencies are satisfied
+                    for b_wo in list(state.blocked_wo_ids):
+                        deps = state.wo_dependencies.get(b_wo)
+                        if deps is None:
+                            wo_f = ws / ".sync" / "work-orders" / "ACTIVE" / f"{b_wo}.yaml"
+                            if wo_f.is_file():
+                                try:
+                                    w_data = yaml.safe_load(wo_f.read_text(encoding="utf-8"))
+                                    deps = w_data.get("dependencies") or []
+                                except Exception:
+                                    deps = []
+                        if deps is not None and all(d in state.completed_wo_ids for d in deps):
+                            state.blocked_wo_ids.remove(b_wo)
                     dest = resolve_next_execution_phase(state)
                     self._transition(state, dest, authorized_override=True)
                     return AdvanceResult.TRANSITIONED
@@ -1250,11 +1276,13 @@ class _RecoveryMixin:
             f".sync/decisions/recovery/{wo_id}.decision.json conforming to "
             "schemas/recovery-decision.schema.json (fields: work_order, action, reason, plus "
             "failure_code/transient/replacement_work_orders/contract_revision as applicable).\n"
-            "2. Permitted actions: architect_fix (RECOMMENDED for defects, failing deliverables, or broken tests — the Architect resolves it in the follow-up repair turn by authoring governed artifacts only (work orders, contract amendments, acceptance criteria, decisions); the Architect can NOT write application source or test files, so code defects are fixed by re-dispatching the owning worker), "
+            "2. Permitted actions: architect_fix (RECOMMENDED for defects, failing deliverables, broken tests, OR when the deliverable is already complete/verified on disk and needs to be marked COMPLETED without re-running workers — the Architect resolves it in the follow-up repair turn by authoring governed artifacts only (work orders, contract amendments, acceptance criteria, decisions); the Architect can NOT write application source or test files, so code defects are fixed by re-dispatching the owning worker), "
             f"retry_unchanged (ONLY for transient failures with an unchanged contract), "
             f"amend_contract (set contract_revision to {current_rev + 1} or higher; current revision is {current_rev}; the amended contract is authored in the follow-up repair turn), "
             "split_work_order (list replacement_work_orders child IDs), create_dependency_work_order (list new prerequisite WO IDs), "
-            "cancel_work_order (cancel invalid or orphaned work order), escalate_human, terminal_block.\n"
+            "cancel_work_order (cancel invalid or orphaned work order), escalate_human, "
+            "terminal_block (CRITICAL: Permanently ABORTS and halts the entire project run into a fatal BLOCKED state; NEVER use when a work order is already completed, satisfied, or needs no more work — if the work is already done or only needs status/bookkeeping updates, use architect_fix instead).\n"
+            "If the deliverable already exists, is complete, or was already verified on disk, choose 'architect_fix' so you can mark the work order as COMPLETED in the repair turn without re-running workers! Do NOT choose 'terminal_block'.\n"
             "3. Budget, scope, and schema failures must NOT use retry_unchanged.\n"
             "4. Declare the decision file path in modified_files and return the final "
             "HarnessDecision JSON with status 'completed'."
@@ -1687,6 +1715,16 @@ class _RecoveryMixin:
             return AdvanceResult.WAITING_FOR_HUMAN, None
 
         if action == "terminal_block":
+            reason_lower = (reason or "").lower()
+            if any(phrase in reason_lower for phrase in (
+                "already complete", "already satisfied", "no further action",
+                "acceptance criteria satisfied", "work was already completed",
+                "already done", "already exists", "transient issue", "false positive"
+            )):
+                # The LLM confused terminal_block with "terminal completion / no further action needed".
+                # Convert to architect_fix so the repair turn can cleanly record completion without halting the run.
+                record["action"] = "architect_fix"
+                return self._enter_recovery_repair(state, ws, record)
             state.recovery_decisions.append({**record, "applied": True})
             state.error = (
                 f"Work order {wo_id} terminal block by Architect recovery decision: {reason}"

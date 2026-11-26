@@ -65,6 +65,16 @@ class _ControlsMixin:
             if wo_id not in state.worker_wo_ids:
                 state.worker_wo_ids.append(wo_id)
             reconciled.append(wo_id)
+
+        completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+        for qa_id, targets in list(getattr(state, "qa_rework_targets", {}).items()):
+            if (
+                qa_id in state.completed_wo_ids
+                or (completed_dir / f"{qa_id}.yaml").is_file()
+                or all(t in state.completed_wo_ids or (completed_dir / f"{t}.yaml").is_file() for t in targets)
+            ):
+                state.qa_rework_targets.pop(qa_id, None)
+
         return reconciled
 
     def unblock_in_flight_work_orders(self, state: RunState) -> None:
@@ -73,6 +83,8 @@ class _ControlsMixin:
         state.blocked_wo_ids.clear()
         state.recovery_wo_id = None
         state.recovery_decision_operation_id = None
+        state.final_prerequisite_rounds = 0
+        state.error = None
         if hasattr(self, "manager") and hasattr(self.manager, "_sessions"):
             sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
             if sess and sess.get("state") in {"CANCELLED", "PAUSED", "WAITING", "BLOCKED", "FAILED"}:
@@ -93,12 +105,24 @@ class _ControlsMixin:
         if state.gitops_wo_id:
             candidate_ids.append(state.gitops_wo_id)
         for qa_id, targets in list(getattr(state, "qa_rework_targets", {}).items()):
+            if qa_id not in candidate_ids:
+                candidate_ids.append(qa_id)
             for target_id in targets:
                 if target_id not in candidate_ids:
                     candidate_ids.append(target_id)
 
         completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
         cancelled_dir = ws / ".sync" / "work-orders" / "CANCELLED"
+
+        # Prune resolved or completed QA rework targets
+        for qa_id, targets in list(getattr(state, "qa_rework_targets", {}).items()):
+            if (
+                qa_id in state.completed_wo_ids
+                or (completed_dir / f"{qa_id}.yaml").is_file()
+                or all(t in state.completed_wo_ids or (completed_dir / f"{t}.yaml").is_file() for t in targets)
+            ):
+                state.qa_rework_targets.pop(qa_id, None)
+
         rework_targets = set()
         for targets in getattr(state, "qa_rework_targets", {}).values():
             rework_targets.update(targets)
@@ -123,6 +147,14 @@ class _ControlsMixin:
                     except OSError:
                         pass
                 continue
+            active_copy = ws / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
+            if active_copy.is_file():
+                try:
+                    adata = yaml.safe_load(active_copy.read_text(encoding="utf-8")) or {}
+                    if str(adata.get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                        continue
+                except Exception:
+                    pass
             self._unarchive_work_order(ws, wo_id)
             if wo_id in state.blocked_wo_ids:
                 state.blocked_wo_ids.remove(wo_id)

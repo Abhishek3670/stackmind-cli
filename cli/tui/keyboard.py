@@ -521,6 +521,8 @@ def _read_raw_key_windows(timeout: Optional[float] = None) -> Optional[str]:
         if seq:
             debug_parts.append(f"esc_seq={repr(seq)}")
             res = _parse_escape_sequence(seq)
+            if res in ("<MOUSE_IGNORE>",) or (isinstance(res, str) and res.startswith("<MOUSE_35_")):
+                res = None
         else:
             res = Key.ESCAPE
     elif ch == "^":
@@ -965,6 +967,8 @@ def _read_raw_key_posix(fd: int = 0, timeout: Optional[float] = None) -> Optiona
         if seq:
             debug_parts.append(f"seq={repr(seq)}")
             res = _parse_escape_sequence(seq)
+            if res in ("<MOUSE_IGNORE>",) or (isinstance(res, str) and res.startswith("<MOUSE_35_")):
+                res = None
         else:
             res = Key.ESCAPE
     else:

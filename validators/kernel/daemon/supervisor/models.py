@@ -103,7 +103,7 @@ DEFAULT_TIMEOUTS: dict[Any, float] = {
     Phase.FINAL_REVIEW: 600.0,
     Phase.ARCHITECT_REPAIR: 600.0,
     Phase.ARCHITECT_RECOVERY_DECISION: 600.0,
-    Phase.GITOPS: 180.0,
+    Phase.GITOPS: 600.0,
     "gate": 180.0,
     "ci_wait_timeout": 60.0,
     "ci_run_timeout": 1800.0,

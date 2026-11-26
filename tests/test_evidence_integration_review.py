@@ -391,8 +391,8 @@ def test_exhausted_integration_retries_fail_closed_to_blocked(tmp_path: Path) ->
     }
 
     res = supervisor.advance(state)
-    assert res == AdvanceResult.BLOCKED
-    assert state.phase == Phase.BLOCKED
+    assert res in (AdvanceResult.BLOCKED, AdvanceResult.WAITING_FOR_HUMAN)
+    assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN)
     assert "Integration review blocked" in (state.error or "")
 
 

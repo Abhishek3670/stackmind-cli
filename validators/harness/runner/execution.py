@@ -688,8 +688,17 @@ class _ExecutionMixin:
                             if rel_file in dec_norm and (staged_root / rel_file).is_file():
                                 tool_written.add(rel_file)
 
+                    governed_sync_writes = {
+                        p for p in tool_written
+                        if (staged_root / p).is_file() and (
+                            p.startswith(".sync/reviews/")
+                            or p.startswith(".sync/decisions/")
+                            or p.startswith(".sync/work-orders/")
+                            or p.startswith(".sync/contracts/")
+                        )
+                    }
                     idempotent_writes = {
-                        p for p in dec_norm
+                        p for p in (dec_norm | governed_sync_writes)
                         if p in tool_written and (staged_root / p).is_file()
                     }
                     all_observed = set(diff.all_changed_files) | idempotent_writes

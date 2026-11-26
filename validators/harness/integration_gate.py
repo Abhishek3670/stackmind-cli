@@ -179,6 +179,15 @@ class IntegrationGate:
         blocker_details.extend(route_blockers)
         evidence_dict["routes"] = route_evidence
 
+        # 4b. Full-Stack Unified Entrypoint Integrity
+        entrypoint_check, entrypoint_issues, entrypoint_blockers, entrypoint_evidence = (
+            self._check_fullstack_entrypoint_integrity(route_evidence)
+        )
+        checks.append(entrypoint_check)
+        issues.extend(entrypoint_issues)
+        blocker_details.extend(entrypoint_blockers)
+        evidence_dict["entrypoint"] = entrypoint_evidence
+
         # 5. Anti-Fabrication Rule: LLM claim vs Deterministic reality
         op_res = (integration_op or {}).get("result") or {}
         llm_claimed_completed = str(op_res.get("status", "")).lower() == "completed"
@@ -298,6 +307,10 @@ class IntegrationGate:
 
             wo_id = wo_data.get("id", wo_file.stem)
             if wo_id in excluded_ids:
+                continue
+
+            wo_status = str(wo_data.get("status") or "").upper()
+            if wo_status in ("CANCELLED", "SUPERSEDED"):
                 continue
 
             # An amendment or reopen invalidated this work order's evidence;
@@ -935,6 +948,8 @@ class IntegrationGate:
             wo_id = wo_data.get("id", wo_file.stem)
             if wo_id in skip_ids:
                 continue
+            if str(wo_data.get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                continue
             latest = history[-1] if isinstance(history[-1], dict) else {}
             build = latest.get("build")
             record = {
@@ -1306,6 +1321,130 @@ class IntegrationGate:
                 "backend_routes": [f"{sorted(r['methods'])} {r['path']}" for r in backend_routes],
                 "matched_calls": [f"{c['method']} {c['raw_endpoint']}" for c in frontend_calls],
             },
+        )
+
+    def _check_fullstack_entrypoint_integrity(
+        self, route_evidence: dict[str, Any]
+    ) -> tuple[IntegrationCheck, list[str], list[dict[str, str]], dict[str, Any]]:
+        """Verify that multi-tier applications declaring frontend API calls provide a unified entrypoint or static mount."""
+        matched_calls = route_evidence.get("matched_calls") or []
+        frontend_calls = route_evidence.get("frontend_calls") or []
+        fe_calls = matched_calls or frontend_calls
+        backend_routes = route_evidence.get("backend_routes") or []
+
+        # If not a full-stack project with frontend calls to backend routes, skip
+        if not fe_calls or not backend_routes:
+            return (
+                IntegrationCheck(
+                    name="fullstack_entrypoint",
+                    passed=True,
+                    status="skipped",
+                    message="Not a multi-tier project requiring unified entrypoint hosting",
+                    reason="No cross-tier frontend-to-backend route pair detected",
+                ),
+                [],
+                [],
+                {"is_fullstack": False},
+            )
+
+        # Inspect workspace for unified entrypoints and static mounts
+        entrypoint_names = {
+            "run_app.py", "run.py", "serve.py", "server.py", "app.py", "main.py", "api.py",
+            "server.js", "index.js", "app.js", "index.html", "Procfile", "docker-compose.yml",
+            "start.sh", "run.sh",
+        }
+        found_entrypoints: list[str] = []
+        for p in self.workspace.rglob("*"):
+            if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "__pycache__", "venv", ".venv")):
+                continue
+            if p.is_file() and p.name in entrypoint_names:
+                found_entrypoints.append(p.relative_to(self.workspace).as_posix())
+
+        # Check if any Python or JS file in workspace mounts static files or configures CORS
+        has_static_mount = False
+        has_cors = False
+        server_files: list[str] = []
+
+        code_exts = ("*.py", "*.js", "*.ts")
+        for ext in code_exts:
+            for p in self.workspace.rglob(ext):
+                if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "__pycache__")):
+                    continue
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")
+                    rel_f = p.relative_to(self.workspace).as_posix()
+                    # Static mount detection
+                    if any(pat in text for pat in ("StaticFiles", "mount(", "express.static", "send_from_directory", "sendFile")):
+                        has_static_mount = True
+                        server_files.append(rel_f)
+                    # CORS detection
+                    if any(pat in text for pat in ("CORSMiddleware", "allow_origins", "cors(", "CORS(", "flask_cors")):
+                        has_cors = True
+                except Exception:
+                    pass
+
+        # Also check package.json for start scripts
+        pkg_json = self.workspace / "package.json"
+        has_pkg_start = False
+        if pkg_json.is_file():
+            try:
+                pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
+                scripts = pkg_data.get("scripts") or {}
+                if any(s in scripts for s in ("start", "dev", "serve")):
+                    has_pkg_start = True
+            except Exception:
+                pass
+
+        has_entrypoint = bool(found_entrypoints or has_static_mount or has_pkg_start)
+
+        evidence = {
+            "is_fullstack": True,
+            "found_entrypoints": found_entrypoints,
+            "has_static_mount": has_static_mount,
+            "has_cors": has_cors,
+            "has_pkg_start": has_pkg_start,
+            "mount_files": server_files,
+        }
+
+        issues: list[str] = []
+        blockers: list[dict[str, str]] = []
+
+        if not has_entrypoint:
+            msg = (
+                "Full-stack entrypoint missing: workspace contains frontend UI calls and backend API routes, "
+                "but lacks a unified application entrypoint (run_app.py, server.py, or static files mount). "
+                "Frontend relative API calls will fail when opened directly in a browser without hosting."
+            )
+            issues.append(msg)
+            blockers.append({
+                "finding": msg,
+                "remediation": "Provide a runnable entrypoint (e.g., run_app.py or server.py) that mounts frontend assets and serves backend API routes under a unified origin.",
+                "path": "run_app.py",
+            })
+            return (
+                IntegrationCheck(
+                    name="fullstack_entrypoint",
+                    passed=False,
+                    status="failed",
+                    message=msg,
+                    evidence=evidence,
+                ),
+                issues,
+                blockers,
+                evidence,
+            )
+
+        return (
+            IntegrationCheck(
+                name="fullstack_entrypoint",
+                passed=True,
+                status="passed",
+                message="Unified entrypoint or static file hosting verified for full-stack application",
+                evidence=evidence,
+            ),
+            [],
+            [],
+            evidence,
         )
 
     @staticmethod

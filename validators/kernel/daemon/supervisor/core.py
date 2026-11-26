@@ -429,7 +429,7 @@ class LifecycleSupervisor(
                 state.error = f"WORKER_TIMEOUT: Turn timed out after {timeout_val:.1f}s (retry {retries}/{state.max_worker_retries})"
             return AdvanceResult.TRANSITIONED
 
-        elif timeout_phase in (Phase.INTEGRATION_REVIEW, Phase.QA_REVIEW, Phase.FINAL_REVIEW):
+        elif timeout_phase in (Phase.INTEGRATION_REVIEW, Phase.QA_REVIEW):
             wo_id = state.integration_wo_id or (state.worker_wo_ids[0] if state.worker_wo_ids else "WO-001")
             reworks = state.qa_reworks.get(wo_id, 0) + 1
             state.qa_reworks[wo_id] = reworks
@@ -447,6 +447,16 @@ class LifecycleSupervisor(
                 self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
             else:
                 state.error = f"QA_TIMEOUT: Review timed out after {timeout_val:.1f}s (round {reworks}/{state.max_qa_reworks})"
+            return AdvanceResult.TRANSITIONED
+
+        elif timeout_phase == Phase.FINAL_REVIEW:
+            state.final_review_rounds += 1
+            if state.final_review_rounds > state.max_final_review_rounds:
+                state.error = f"FINAL_REVIEW_BUDGET_EXHAUSTED: Final review turn timed out after {timeout_val:.1f}s"
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+            else:
+                state.error = f"FINAL_REVIEW_TIMEOUT: Final review turn timed out after {timeout_val:.1f}s (round {state.final_review_rounds}/{state.max_final_review_rounds})"
             return AdvanceResult.TRANSITIONED
 
         elif timeout_phase == Phase.GITOPS:

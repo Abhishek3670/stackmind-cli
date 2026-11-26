@@ -60,6 +60,11 @@ class _GitopsMixin:
         # boundary, but this argument lets tests (and a real release pipeline)
         # pass the accumulated test/integration evidence through the same path
         # the evaluator consumes.
+        ws = Path(state.workspace)
+        has_release_docs = ((ws / "VERSION.md").is_file() or (ws / "VERSION").is_file()) and (ws / "CHANGELOG.md").is_file()
+        if not state.gitops_operation_id and has_release_docs:
+            return self._finalize_gitops_release(state, ws, integration_op=integration_op)
+
         if state.gitops_operation_id:
             op = self._get_operation(state.gitops_operation_id)
             if op is None:
@@ -183,182 +188,8 @@ class _GitopsMixin:
                 self._transition(state, Phase.WAITING_FOR_HUMAN)
                 return AdvanceResult.WAITING_FOR_HUMAN
 
-            # GitOps completed — mandatory run-completion invariant. A successful
-            # release requires a valid plan, completed+QA-passed work orders and a
-            # fresh Architect final-review PASS. Work-order COMPLETED status alone
-            # is explicitly insufficient.
-            ws = Path(state.workspace)
-            (
-                acceptance_ok,
-                _acceptance_report,
-                acceptance_why,
-            ) = self._final_acceptance_status(state, ws)
+            return self._finalize_gitops_release(state, ws, integration_op=integration_op)
 
-            self._ensure_release_documentation(ws, state)
-
-            # ── Authoritative delivery-integrity release gate (SDP-FIX-009) ──
-            # Final acceptance is necessary but not sufficient. Planning
-            # completeness, artifact integrity, revision-bound QA, combined
-            # integration evidence, stale/contradictory evidence, blockers,
-            # contract identity and documentation are re-evaluated from source
-            # at the actual release boundary, and the exact decision snapshot is
-            # persisted so later claims are bound to it.  Imported lazily to keep
-            # the supervisor package free of a harness/kernel import cycle.
-            from validators.harness.delivery_integrity import (
-                decision_is_current,
-                evaluate_release_readiness,
-                persist_release_decision,
-                structured_blockers,
-            )
-
-            release_decision = evaluate_release_readiness(
-                ws, state, require_documentation=True, integration_op=integration_op
-            )
-            persist_release_decision(
-                ws,
-                release_decision,
-                run_id=state.run_id,
-                phase=state.phase.value,
-                source="gitops_completion",
-            )
-            state.delivery_blockers = structured_blockers(release_decision)
-            state.delivery_evidence_sha256 = release_decision.evidence.get("evidence_sha256")
-            state.delivery_decision_passed = release_decision.passed
-            state.delivery_evaluated_at = _now()
-            events = getattr(self, "events", getattr(getattr(self, "manager", None), "events", None))
-            if events is not None:
-                events.publish(
-                    "delivery.readiness_evaluated",
-                    state.session_id,
-                    run_id=state.run_id,
-                    passed=release_decision.passed,
-                    evidence_sha256=state.delivery_evidence_sha256,
-                    blockers=state.delivery_blockers,
-                    issues=list(release_decision.issues),
-                    phase=state.phase.value,
-                )
-            if not release_decision.passed:
-                state.error = "DELIVERY_INTEGRITY_BLOCKED: " + "; ".join(
-                    release_decision.issues[:5]
-                )
-                state.final_review_history.append(
-                    {
-                        "event": "release_integrity_blocked",
-                        "evidence_sha256": release_decision.evidence.get("evidence_sha256"),
-                        "blocker_codes": [
-                            blocker["code"]
-                            for blocker in structured_blockers(release_decision)
-                        ],
-                        "reasons": list(release_decision.issues),
-                        "source": "gitops_completion",
-                        "timestamp": _now(),
-                    }
-                )
-                # Bounded retry: if gitops retries exhausted, halt at WAITING_FOR_HUMAN
-                if state.gitops_retries < state.max_gitops_retries:
-                    state.gitops_retries += 1
-                    # Invalidate cached final review verdict so FINAL_REVIEW re-audits
-                    final_verdict_file = ws / ".sync" / "reviews" / "architect" / f"{state.run_id}.json"
-                    if final_verdict_file.is_file():
-                        try:
-                            final_verdict_file.unlink()
-                        except Exception:
-                            pass
-                    self._transition(state, Phase.FINAL_REVIEW)
-                    return AdvanceResult.TRANSITIONED
-                else:
-                    state.error = (
-                        f"{state.error} — release readiness retries exhausted "
-                        f"({state.gitops_retries}/{state.max_gitops_retries})"
-                    )
-                    state.exit_code = 3
-                    self._transition(state, Phase.WAITING_FOR_HUMAN)
-                    return AdvanceResult.WAITING_FOR_HUMAN
-
-            # Guard against a time-of-check/time-of-use gap: the evidence that
-            # authorized release must still be the evidence on disk now.
-            current, why = decision_is_current(
-                ws, state, release_decision, require_documentation=True, integration_op=integration_op
-            )
-            if not current:
-                state.delivery_decision_passed = False
-                state.delivery_blockers = [
-                    {
-                        "code": "STALE_EVIDENCE",
-                        "phase": state.phase.value,
-                        "affected_target": "evidence",
-                        "requirement": "Release decision must remain current at release boundary",
-                        "evidence": why,
-                        "is_blocking": True,
-                        "evidence_defect": "stale",
-                        "remediation": "Re-evaluate release readiness against current workspace evidence",
-                        "reevaluation_required": True,
-                    }
-                ]
-                state.error = f"RELEASE_EVIDENCE_CHANGED: {why}"
-                state.final_review_history.append(
-                    {
-                        "event": "release_integrity_stale",
-                        "reason": why,
-                        "timestamp": _now(),
-                    }
-                )
-                if state.gitops_retries < state.max_gitops_retries:
-                    state.gitops_retries += 1
-                    final_verdict_file = ws / ".sync" / "reviews" / "architect" / f"{state.run_id}.json"
-                    if final_verdict_file.is_file():
-                        try:
-                            final_verdict_file.unlink()
-                        except Exception:
-                            pass
-                    self._transition(state, Phase.FINAL_REVIEW)
-                    return AdvanceResult.TRANSITIONED
-                else:
-                    state.error = (
-                        f"{state.error} — release readiness retries exhausted "
-                        f"({state.gitops_retries}/{state.max_gitops_retries})"
-                    )
-                    state.exit_code = 3
-                    self._transition(state, Phase.WAITING_FOR_HUMAN)
-                    return AdvanceResult.WAITING_FOR_HUMAN
-
-            # Before committing, archive completed work orders to .sync/work-orders/COMPLETED/
-            to_archive = list(state.completed_wo_ids)
-            if state.planning_wo_id and state.planning_wo_id not in to_archive:
-                to_archive.append(state.planning_wo_id)
-            if state.integration_wo_id and state.integration_wo_id not in to_archive:
-                to_archive.append(state.integration_wo_id)
-            if state.gitops_wo_id and state.gitops_wo_id not in to_archive:
-                to_archive.append(state.gitops_wo_id)
-            try:
-                archive_completed_work_orders(ws, to_archive)
-            except Exception:
-                pass
-            if (ws / ".git").is_dir():
-                try:
-                    sha = create_gitops_commit(
-                        workspace=ws,
-                        work_order_id=state.gitops_wo_id or "WO-GITOPS",
-                        summary=f"feat(release): release product goal '{state.product_goal}'",
-                        released_by="local-llm",
-                        approved_by="gemma",
-                        architect="claude",
-                        target_work_orders=state.completed_wo_ids,
-                    )
-                    state.release_commit_sha = sha
-                except Exception:
-                    pass
-            try:
-                from validators.kernel.sync_git import commit_sync_governance
-                commit_sync_governance(
-                    ws,
-                    f"chore(governance): release goal '{state.product_goal}'",
-                    author="supervisor",
-                )
-            except Exception:
-                pass
-            self._transition(state, Phase.COMPLETE)
-            return AdvanceResult.COMPLETE
         # Dispatch GitOps turn
 
         # Dispatch GitOps turn
@@ -434,6 +265,178 @@ class _GitopsMixin:
             state.error = f"GitOps dispatch blocked: {exc}"
             self._transition(state, Phase.BLOCKED)
             return AdvanceResult.BLOCKED
+
+    def _finalize_gitops_release(
+        self, state: RunState, ws: Path, *, integration_op: dict[str, Any] | None = None
+    ) -> AdvanceResult:
+        """GitOps completed — mandatory run-completion invariant. A successful
+        release requires a valid plan, completed+QA-passed work orders and a
+        fresh Architect final-review PASS. Work-order COMPLETED status alone
+        is explicitly insufficient.
+        """
+        (
+            acceptance_ok,
+            _acceptance_report,
+            acceptance_why,
+        ) = self._final_acceptance_status(state, ws)
+
+        self._ensure_release_documentation(ws, state)
+
+        # ── Authoritative delivery-integrity release gate (SDP-FIX-009) ──
+        from validators.harness.delivery_integrity import (
+            decision_is_current,
+            evaluate_release_readiness,
+            persist_release_decision,
+            structured_blockers,
+        )
+
+        release_decision = evaluate_release_readiness(
+            ws, state, require_documentation=True, integration_op=integration_op
+        )
+        persist_release_decision(
+            ws,
+            release_decision,
+            run_id=state.run_id,
+            phase=state.phase.value,
+            source="gitops_completion",
+        )
+        state.delivery_blockers = structured_blockers(release_decision)
+        state.delivery_evidence_sha256 = release_decision.evidence.get("evidence_sha256")
+        state.delivery_decision_passed = release_decision.passed
+        state.delivery_evaluated_at = _now()
+        events = getattr(self, "events", getattr(getattr(self, "manager", None), "events", None))
+        if events is not None:
+            events.publish(
+                "delivery.readiness_evaluated",
+                state.session_id,
+                run_id=state.run_id,
+                passed=release_decision.passed,
+                evidence_sha256=state.delivery_evidence_sha256,
+                blockers=state.delivery_blockers,
+                issues=list(release_decision.issues),
+                phase=state.phase.value,
+            )
+        if not release_decision.passed:
+            state.error = "DELIVERY_INTEGRITY_BLOCKED: " + "; ".join(
+                release_decision.issues[:5]
+            )
+            state.final_review_history.append(
+                {
+                    "event": "release_integrity_blocked",
+                    "evidence_sha256": release_decision.evidence.get("evidence_sha256"),
+                    "blocker_codes": [
+                        blocker["code"]
+                        for blocker in structured_blockers(release_decision)
+                    ],
+                    "reasons": list(release_decision.issues),
+                    "source": "gitops_completion",
+                    "timestamp": _now(),
+                }
+            )
+            # Bounded retry: if gitops retries exhausted, halt at WAITING_FOR_HUMAN
+            if state.gitops_retries < state.max_gitops_retries:
+                state.gitops_retries += 1
+                final_verdict_file = ws / ".sync" / "reviews" / "architect" / f"{state.run_id}.json"
+                if final_verdict_file.is_file():
+                    try:
+                        final_verdict_file.unlink()
+                    except Exception:
+                        pass
+                self._transition(state, Phase.FINAL_REVIEW)
+                return AdvanceResult.TRANSITIONED
+            else:
+                state.error = (
+                    f"{state.error} — release readiness retries exhausted "
+                    f"({state.gitops_retries}/{state.max_gitops_retries})"
+                )
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN
+
+        # Guard against a time-of-check/time-of-use gap: the evidence that
+        # authorized release must still be the evidence on disk now.
+        current, why = decision_is_current(
+            ws, state, release_decision, require_documentation=True, integration_op=integration_op
+        )
+        if not current:
+            state.delivery_decision_passed = False
+            state.delivery_blockers = [
+                {
+                    "code": "STALE_EVIDENCE",
+                    "phase": state.phase.value,
+                    "affected_target": "evidence",
+                    "requirement": "Release decision must remain current at release boundary",
+                    "evidence": why,
+                    "is_blocking": True,
+                    "evidence_defect": "stale",
+                    "remediation": "Re-evaluate release readiness against current workspace evidence",
+                    "reevaluation_required": True,
+                }
+            ]
+            state.error = f"RELEASE_EVIDENCE_CHANGED: {why}"
+            state.final_review_history.append(
+                {
+                    "event": "release_integrity_stale",
+                    "reason": why,
+                    "timestamp": _now(),
+                }
+            )
+            if state.gitops_retries < state.max_gitops_retries:
+                state.gitops_retries += 1
+                final_verdict_file = ws / ".sync" / "reviews" / "architect" / f"{state.run_id}.json"
+                if final_verdict_file.is_file():
+                    try:
+                        final_verdict_file.unlink()
+                    except Exception:
+                        pass
+                self._transition(state, Phase.FINAL_REVIEW)
+                return AdvanceResult.TRANSITIONED
+            else:
+                state.error = (
+                    f"{state.error} — release readiness retries exhausted "
+                    f"({state.gitops_retries}/{state.max_gitops_retries})"
+                )
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN
+
+        # Before committing, archive completed work orders to .sync/work-orders/COMPLETED/
+        to_archive = list(state.completed_wo_ids)
+        if state.planning_wo_id and state.planning_wo_id not in to_archive:
+            to_archive.append(state.planning_wo_id)
+        if state.integration_wo_id and state.integration_wo_id not in to_archive:
+            to_archive.append(state.integration_wo_id)
+        if state.gitops_wo_id and state.gitops_wo_id not in to_archive:
+            to_archive.append(state.gitops_wo_id)
+        try:
+            archive_completed_work_orders(ws, to_archive)
+        except Exception:
+            pass
+        if (ws / ".git").is_dir():
+            try:
+                sha = create_gitops_commit(
+                    workspace=ws,
+                    work_order_id=state.gitops_wo_id or "WO-GITOPS",
+                    summary=f"feat(release): release product goal '{state.product_goal}'",
+                    released_by="local-llm",
+                    approved_by="gemma",
+                    architect="claude",
+                    target_work_orders=state.completed_wo_ids,
+                )
+                state.release_commit_sha = sha
+            except Exception:
+                pass
+        try:
+            from validators.kernel.sync_git import commit_sync_governance
+            commit_sync_governance(
+                ws,
+                f"chore(governance): release goal '{state.product_goal}'",
+                author="supervisor",
+            )
+        except Exception:
+            pass
+        self._transition(state, Phase.COMPLETE)
+        return AdvanceResult.COMPLETE
 
     def _ensure_release_documentation(self, ws: Path, state: RunState) -> None:
         """Ensure README.md and CHANGELOG.md are populated with real product documentation,

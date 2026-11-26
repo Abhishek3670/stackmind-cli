@@ -2951,7 +2951,15 @@ class ProviderGateway:
 
             # 1b. Anti-Stagnation Circuit Breaker: detect consecutive passive inspection/reads
             READ_TOOLS = {"read_file", "list_directory", "glob", "grep", "read_many_files", "get_symbol"}
-            if len(recent_signatures) >= 4:
+            is_audit_or_review = (
+                getattr(self, "is_architecture", False)
+                or any(
+                    kw in str(getattr(msg, "content", "")).lower()
+                    for msg in messages[:4]
+                    for kw in ("final acceptance review", "acceptance audit", "audit the actual implementation", "integration review")
+                )
+            )
+            if not is_audit_or_review and len(recent_signatures) >= 4:
                 last_4_tools = [s[0] for s in recent_signatures[-4:]]
                 if all(t in READ_TOOLS for t in last_4_tools):
                     if loop_nudges < max_loop_nudges:

@@ -5,6 +5,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.20.0] - 2026-11-26
+
+### Added
+- **Full-Stack Unified Entrypoint Governance & Cross-Tier Routing**:
+  - In `validators/harness/runner/prompts.py` (`LEAD_ARCHITECT_SYSTEM_PROMPT`), mandated the *Full-Stack Runnable Integration Invariant*: whenever an architecture plan specifies frontend UI communicating with backend API routes, the Lead Architect must author an executable integration work order (`type: code`) delivering a unified entrypoint runner (`run_app.py`, `server.py`, or static mounts `StaticFiles` / `express.static`) and explicit backend CORS (`allow_origins=['*']`).
+  - In `validators/harness/runner/completion.py`, expanded `SYSTEM INTEGRATION RULE` to require an executable entrypoint deliverable (`run_app.py`, `server.py`, or static files mounting) for full-stack architectures.
+  - In `validators/harness/integration_gate.py`, implemented `_check_fullstack_entrypoint_integrity` to deterministically verify that full-stack projects declare unified entrypoints (`run_app.py`, `server.py`, `main.py`, `package.json` start scripts, or static mount calls) before approving integration review.
+  - In `validators/harness/delivery_integrity.py`, dynamically inspects and loads non-superseded work orders, eliminating hardcoded work order ID sets and preventing false-positive duplicate work-order rejections across planning and release evaluations.
+- **Full-Stack Live Integration QA Testing Doctrine**:
+  - In `validators/harness/runner/models.py` (`QA_SYSTEM_PROMPT`), instructed QA agents to author integration test suites verifying unified application entrypoints and live endpoint behavior using `TestClient` (FastAPI/Starlette) or `test_client()` (Flask), ensuring both API routes (HTTP 200/201) and static files (HTML/JS) resolve without 404 or cross-origin relative path errors.
+- **TUI Settings Panel Model Browser & Provider Key Discovery**:
+  - In `cli/tui/settings_panel.py`, implemented full interactive model switching and custom base URL discovery for Ollama and local OpenAI-compatible endpoints (`/v1/models`).
+  - Added visual model list picker and dedicated provider configuration menus.
+
+### Fixed
+- **Architect Authoring & Supervisor Recovery Loop Hardening**:
+  - In `validators/kernel/daemon/supervisor/recovery.py`, enhanced `_apply_architect_fix` to auto-bump revisions, safely clear blocked markers, and prevent false-positive `MAX_AUTHORING_REPAIRS_EXHAUSTED` loops.
+  - In `validators/kernel/daemon/supervisor/review.py`, synthesized canonical passing verdicts when the architect successfully completes integration reviews on disk.
+  - In `validators/kernel/daemon/supervisor/phases.py`, ensured QA verdict archiving uses `rejected` suffix during QA defect routing, ensuring fresh review dispatch after developer repairs.
+  - In `validators/harness/delivery_integrity.py`, removed static `KNOWN_SUPERSEDED_WO_IDS` constant that erroneously masked active work orders in clean workspaces.
+
 ## [3.19.0] - 2026-11-23
 
 ### Added

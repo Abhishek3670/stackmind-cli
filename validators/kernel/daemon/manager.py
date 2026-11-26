@@ -2286,6 +2286,12 @@ class SessionManager:
             if active_dir.is_dir():
                 for wo_file in sorted(active_dir.glob("*.yaml")):
                     wo_id = wo_file.stem
+                    try:
+                        wdata = yaml.safe_load(wo_file.read_text(encoding="utf-8")) or {}
+                        if str(wdata.get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                            continue
+                    except Exception:
+                        pass
                     if completed_dir.is_dir() and (completed_dir / wo_file.name).is_file():
                         try:
                             wo_file.unlink()

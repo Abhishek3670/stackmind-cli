@@ -2,7 +2,7 @@
 
 Compiler-backed multi-agent engineering runtime — governed CLI, local JSON-RPC daemon, and deterministic knowledge compiler. One engine repo, many project instances via `.sync/`.
 
-> **Version:** `3.19.0` · Python `>=3.10` · License MIT · See [`STACKMIND-CLI.md`](docs/governance/STACKMIND-CLI.md), [`docs/STACKMIND_ARCHITECTURE.md`](docs/architectures/STACKMIND_ARCHITECTURE.md), [`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md)
+> **Version:** `3.20.0` · Python `>=3.10` · License MIT · See [`STACKMIND-CLI.md`](docs/governance/STACKMIND-CLI.md), [`docs/STACKMIND_ARCHITECTURE.md`](docs/architectures/STACKMIND_ARCHITECTURE.md), [`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md)
 
 ## Install
 
@@ -143,6 +143,8 @@ The TUI (`cli/tui/`) is a control surface over daemon+supervisor — `:goal`, `:
 - **Role-Deliverable Invariants & Self-Healing Reconciliation**: Inverted authoring gate to strictly enforce agent-deliverable mapping (backend deliverables `.py`/`.sql` to `codex`, frontend `.html`/`.css` to `gemini`, tests to `gemma`), auto-clearing `BLOCKED` states on disk when reassignments resolve.
 - **SGR Mouse Mode Eradication & Clean Redraw**: Comprehensive terminal mouse mode disabling (`1000`..`1015`), input pipe drain grace periods, unclicked hover filtering (`btn == 35`), and line-erase rendering (`\r\x1b[2K...`) preventing escape sequences from polluting prompts.
 - **Supervisor 429 Rate Limit Backoff**: Exponential backoff and jitter for transient provider rate limits, isolating temporary capacity errors from permanent repair attempt exhaustion.
+- **Full-Stack Unified Entrypoint Governance & Cross-Tier Routing**: Architecture planning, delivery integrity, and integration review enforce unified application entrypoints (`run_app.py`, `server.py`, or static mounts `StaticFiles` / `express.static`) and explicit backend CORS for multi-tier projects where frontend UI calls backend API routes, eliminating relative URL routing failures when frontend assets are viewed without live backend hosting.
+- **Full-Stack Live Integration QA Policy**: QA test authoring doctrine mandates authoring integration tests verifying both API endpoints and static file routes using `TestClient` (FastAPI) or `test_client()` (Flask) to guarantee end-to-end routing without 404/501 errors.
 
 ## Docs
 
@@ -154,6 +156,6 @@ The TUI (`cli/tui/`) is a control surface over daemon+supervisor — `:goal`, `:
 
 ## Versioning
 
-- Package/release: `VERSION` / `pyproject.toml` / `cli/__init__.py` — currently `3.19.0`
+- Package/release: `VERSION` / `pyproject.toml` / `cli/__init__.py` — currently `3.20.0`
 - Runtime protocol: `.sync/RUNTIME_VERSION` — currently `3.1.0` (separate from package version)
 - `stackmind migrate --check` / `stackmind graph versions` to inspect

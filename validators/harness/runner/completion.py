@@ -355,8 +355,10 @@ class _CompletionMixin:
                 "You operate in a governed environment where all file I/O, graph queries, and web research MUST be performed through provided tools (query_graph, read_file, write_file, web_search, web_fetch).\n"
                 "WORKFLOW RULE: In your first action, you MUST call the `query_graph` tool to inspect existing project architecture. "
                 "Only after receiving the graph research results should you call `write_file` to write PLAN.md.\n"
-                "SYSTEM INTEGRATION RULE: Plan end-to-end integration: if a milestone produces frontend assets (HTML/CSS/JS), "
-                "sequence them with explicit interface and DOM contracts so the assembled page delivers every element and text string requested in the product goal.\n"
+                "SYSTEM INTEGRATION RULE: Plan end-to-end integration: if a project produces both frontend assets (HTML/CSS/JS) and backend APIs, "
+                "you MUST author an executable integration deliverable (type: 'code', e.g. mounting static files or providing a unified entrypoint runner) "
+                "and ensure backend CORS is enabled, so the application runs seamlessly from a single origin without port mismatches or 404/501 errors on relative API paths. "
+                "Sequence frontend components with explicit interface and DOM contracts so the assembled page delivers every element requested in the product goal.\n"
                 "Return the final HarnessDecision as JSON."
             )
             try:

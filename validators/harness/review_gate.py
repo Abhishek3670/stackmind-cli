@@ -854,17 +854,21 @@ def required_wo_ids_for_run(state: Any, workspace: Path | str) -> list[str]:
         str(getattr(state, "integration_wo_id", None) or ""),
     }
     out: list[str] = []
-    ids = list(getattr(state, "worker_wo_ids", []) or []) + list(
-        getattr(state, "published_wo_ids", []) or []
+    ids = (
+        list(getattr(state, "worker_wo_ids", []) or [])
+        + list(getattr(state, "published_wo_ids", []) or [])
+        + list(getattr(state, "completed_wo_ids", []) or [])
     )
     for wo_id in ids:
         wo_id = str(wo_id)
         if not wo_id or wo_id in superseded or wo_id in excluded:
             continue
         data = load_wo(workspace, wo_id)
-        if not data and wo_id not in (getattr(state, "completed_wo_ids", []) or []):
+        if not data:
             continue
         if is_gitops_work_order(data):
+            continue
+        if data and str(data.get("status", "")).upper() in ("SUPERSEDED", "CANCELLED"):
             continue
         if wo_id not in out:
             out.append(wo_id)
@@ -911,8 +915,11 @@ def evaluate_final_acceptance(state: Any, workspace: Path | str) -> FinalAccepta
     if blocked:
         reasons.append(f"work orders remain blocked: {', '.join(blocked)}")
 
+    completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    completed_wos = set(getattr(state, "completed_wo_ids", []) or [])
     pending_qa = [
-        str(k) for k, v in (getattr(state, "qa_rework_targets", {}) or {}).items() if v
+        str(k) for k, v in (getattr(state, "qa_rework_targets", {}) or {}).items()
+        if v and k not in completed_wos and not (completed_dir / f"{k}.yaml").is_file()
     ]
     if pending_qa:
         reasons.append(f"QA rework is still pending for: {', '.join(pending_qa)}")
