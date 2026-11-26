@@ -151,6 +151,18 @@ def verify_post_execution(
     peer_owned = _collect_peer_owned_deliverables(
         project_path, getattr(task, "work_order_id", None), agent
     )
+    norm_agent = str(agent or "").lower().strip()
+    is_validation = (
+        norm_agent in ("gemma", "qa", "validation")
+        or getattr(task, "is_validation", False)
+        or getattr(task, "is_qa_review", False)
+        or getattr(task, "role", "") in ("qa", "validation")
+    )
+    dec_modified = {
+        str(f).replace("\\", "/").lstrip("/")
+        for f in (getattr(decision, "modified_files", []) or [])
+        if f
+    }
     for file_path in files_to_check:
         norm_fp = file_path.replace("\\", "/").lstrip("/")
         if norm_fp.startswith("./"):
@@ -159,6 +171,12 @@ def verify_post_execution(
         if any(norm_fp.startswith(p) for p in ("node_modules/", ".next/", ".turbo/", "dist/", "build/")):
             continue
         if _is_ephemeral_test_file(norm_fp):
+            continue
+        # For validation / QA review tasks, process side-effects from test runners
+        # (e.g. database/store mutations, coverage, cache) that are NOT claimed
+        # by the agent in decision.modified_files and NOT review artifacts
+        # should not be treated as contract scope violations.
+        if is_validation and norm_fp not in dec_modified and not norm_fp.startswith((".sync/reviews/", ".sync/inbox/")):
             continue
 
         # Cross-worker modification guard: workers cannot modify each other's work

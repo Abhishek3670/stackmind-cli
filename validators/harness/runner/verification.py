@@ -68,6 +68,13 @@ class _VerificationMixin:
             and not (relative_path.startswith('.sync/work-orders/') and relative_path not in dec_norm)
             and not (relative_path in bookkeeping_exact and relative_path not in dec_norm)
         )
+        is_validation = getattr(task, 'is_validation', False) or getattr(task, 'is_qa_review', False) or getattr(task, 'role', '') in ('qa', 'validation') or str(self.agent or '').lower().strip() in ('gemma', 'qa', 'validation')
+        if is_validation:
+            task_changed_files = tuple(
+                p for p in task_changed_files
+                if (norm_p := Path(p).as_posix().lstrip('/')) in dec_norm
+                or norm_p.startswith(('.sync/reviews/', '.sync/inbox/'))
+            )
         scope_verified = declaration_matches
         # Include tool-written files for scope verification
         files_for_scope = list(task_changed_files)

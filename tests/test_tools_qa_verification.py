@@ -364,9 +364,10 @@ budget:
         modified_files=[".sync/reviews/qa/WO-026.json"],
     )
 
-    # QA's observed files only include .sync/reviews/qa/WO-026.json after side effect filtering
-    observed = (".sync/reviews/qa/WO-026.json",)
-    verify_post_execution(tmp_path, "gemma", task, decision, observed_files=observed)
+    # QA's observed files may include process side effects like data/cards.json
+    # verify_post_execution must safely ignore undeclared non-review files during QA validation
+    observed_with_side_effects = (".sync/reviews/qa/WO-026.json", "data/cards.json")
+    verify_post_execution(tmp_path, "gemma", task, decision, observed_files=observed_with_side_effects)
 
 
 
