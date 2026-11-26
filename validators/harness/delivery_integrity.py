@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1078,17 +1079,19 @@ def _interface_mismatches(workspace: Path) -> list[str]:
     """Static frontend-call/backend-route consistency for the combined product."""
     frontend: set[str] = set()
     backend: set[str] = set()
-    for path in workspace.rglob("*"):
-        if not path.is_file() or any(part in _SKIP_DIRS for part in path.parts):
-            continue
-        if path.suffix.lower() not in {".js", ".jsx", ".ts", ".tsx", ".html", ".py"}:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        frontend.update(_FETCH_RE.findall(text))
-        backend.update(_ROUTE_RE.findall(text))
+    valid_exts = {".js", ".jsx", ".ts", ".tsx", ".html", ".py"}
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        root_path = Path(root)
+        for f in files:
+            ext = "." + f.rsplit(".", 1)[-1].lower() if "." in f else ""
+            if ext in valid_exts:
+                try:
+                    text = (root_path / f).read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    continue
+                frontend.update(_FETCH_RE.findall(text))
+                backend.update(_ROUTE_RE.findall(text))
     if not frontend or not backend:
         return []
 

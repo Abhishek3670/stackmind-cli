@@ -225,19 +225,7 @@ class _RecoveryMixin:
                     state.architect_repair_operation_id = None
                     state.authoring_repair_attempts = 0
                     self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
-                    # Reconcile blocked_wo_ids: unblock any work orders whose dependencies are satisfied
-                    for b_wo in list(state.blocked_wo_ids):
-                        deps = state.wo_dependencies.get(b_wo)
-                        if deps is None:
-                            wo_f = ws / ".sync" / "work-orders" / "ACTIVE" / f"{b_wo}.yaml"
-                            if wo_f.is_file():
-                                try:
-                                    w_data = yaml.safe_load(wo_f.read_text(encoding="utf-8"))
-                                    deps = w_data.get("dependencies") or []
-                                except Exception:
-                                    deps = []
-                        if deps is not None and all(d in state.completed_wo_ids for d in deps):
-                            state.blocked_wo_ids.remove(b_wo)
+                    self._reconcile_satisfied_blocked_wos(state, ws)
                     dest = resolve_next_execution_phase(state)
                     self._transition(state, dest, authorized_override=True)
                     return AdvanceResult.TRANSITIONED
@@ -276,19 +264,7 @@ class _RecoveryMixin:
                     state.architect_repair_operation_id = None
                     state.authoring_repair_attempts = 0
                     self._clear_worker_blocker(state, ws, str(wo_id), redispatch=True)
-                    # Reconcile blocked_wo_ids: unblock any work orders whose dependencies are satisfied
-                    for b_wo in list(state.blocked_wo_ids):
-                        deps = state.wo_dependencies.get(b_wo)
-                        if deps is None:
-                            wo_f = ws / ".sync" / "work-orders" / "ACTIVE" / f"{b_wo}.yaml"
-                            if wo_f.is_file():
-                                try:
-                                    w_data = yaml.safe_load(wo_f.read_text(encoding="utf-8"))
-                                    deps = w_data.get("dependencies") or []
-                                except Exception:
-                                    deps = []
-                        if deps is not None and all(d in state.completed_wo_ids for d in deps):
-                            state.blocked_wo_ids.remove(b_wo)
+                    self._reconcile_satisfied_blocked_wos(state, ws)
                     dest = resolve_next_execution_phase(state)
                     self._transition(state, dest, authorized_override=True)
                     return AdvanceResult.TRANSITIONED
@@ -2225,6 +2201,21 @@ class _RecoveryMixin:
             dest = resolve_next_execution_phase(state)
             self._transition(state, dest, authorized_override=True)
             return AdvanceResult.TRANSITIONED
+
+    def _reconcile_satisfied_blocked_wos(self, state: RunState, ws: Path) -> None:
+        """Unblock any work orders whose dependencies are now satisfied."""
+        for b_wo in list(state.blocked_wo_ids):
+            deps = state.wo_dependencies.get(b_wo)
+            if deps is None:
+                wo_f = ws / ".sync" / "work-orders" / "ACTIVE" / f"{b_wo}.yaml"
+                if wo_f.is_file():
+                    try:
+                        w_data = yaml.safe_load(wo_f.read_text(encoding="utf-8"))
+                        deps = (w_data or {}).get("dependencies") or []
+                    except Exception:
+                        deps = []
+            if deps is not None and all(d in state.completed_wo_ids for d in deps):
+                state.blocked_wo_ids.remove(b_wo)
 
     def _add_work_order_dependency(self, ws: Path, wo_id: str, dep_id: str) -> None:
         """Deterministically append a prerequisite dependency to a work order file."""

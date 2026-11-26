@@ -1347,53 +1347,61 @@ class IntegrationGate:
                 {"is_fullstack": False},
             )
 
-        # Inspect workspace for unified entrypoints and static mounts
+        # Fast direct check: standard root and first-tier folder locations (O(1) checks, 0 tree walks)
         entrypoint_names = {
             "run_app.py", "run.py", "serve.py", "server.py", "app.py", "main.py", "api.py",
             "server.js", "index.js", "app.js", "index.html", "Procfile", "docker-compose.yml",
             "start.sh", "run.sh",
         }
-        found_entrypoints: list[str] = []
-        for p in self.workspace.rglob("*"):
-            if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "__pycache__", "venv", ".venv")):
-                continue
-            if p.is_file() and p.name in entrypoint_names:
-                found_entrypoints.append(p.relative_to(self.workspace).as_posix())
+        candidate_paths = [self.workspace / name for name in entrypoint_names] + [
+            self.workspace / sub / name
+            for sub in ("src", "backend", "frontend", "client", "ui", "app")
+            for name in entrypoint_names
+        ]
+        found_entrypoints = [
+            p.relative_to(self.workspace).as_posix()
+            for p in candidate_paths
+            if p.is_file()
+        ]
 
-        # Check if any Python or JS file in workspace mounts static files or configures CORS
-        has_static_mount = False
-        has_cors = False
-        server_files: list[str] = []
-
-        code_exts = ("*.py", "*.js", "*.ts")
-        for ext in code_exts:
-            for p in self.workspace.rglob(ext):
-                if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "__pycache__")):
-                    continue
-                try:
-                    text = p.read_text(encoding="utf-8", errors="replace")
-                    rel_f = p.relative_to(self.workspace).as_posix()
-                    # Static mount detection
-                    if any(pat in text for pat in ("StaticFiles", "mount(", "express.static", "send_from_directory", "sendFile")):
-                        has_static_mount = True
-                        server_files.append(rel_f)
-                    # CORS detection
-                    if any(pat in text for pat in ("CORSMiddleware", "allow_origins", "cors(", "CORS(", "flask_cors")):
-                        has_cors = True
-                except Exception:
-                    pass
-
-        # Also check package.json for start scripts
+        # Check package.json for start scripts
         pkg_json = self.workspace / "package.json"
         has_pkg_start = False
         if pkg_json.is_file():
             try:
                 pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
-                scripts = pkg_data.get("scripts") or {}
-                if any(s in scripts for s in ("start", "dev", "serve")):
-                    has_pkg_start = True
+                has_pkg_start = any(s in (pkg_data.get("scripts") or {}) for s in ("start", "dev", "serve"))
             except Exception:
                 pass
+
+        has_static_mount = False
+        has_cors = False
+        server_files: list[str] = []
+
+        # Only walk the filesystem if an entrypoint wasn't directly found in standard locations
+        if not (found_entrypoints or has_pkg_start):
+            import os
+            skip_parts = {".git", ".sync", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
+            code_exts = {".py", ".js", ".ts"}
+            for root, dirs, files in os.walk(self.workspace):
+                dirs[:] = [d for d in dirs if d not in skip_parts and not d.startswith(".")]
+                root_path = Path(root)
+                for f in files:
+                    ext = "." + f.rsplit(".", 1)[-1].lower() if "." in f else ""
+                    if ext in code_exts:
+                        p = root_path / f
+                        if f in entrypoint_names:
+                            found_entrypoints.append(p.relative_to(self.workspace).as_posix())
+                        try:
+                            text = p.read_text(encoding="utf-8", errors="replace")
+                            rel_f = p.relative_to(self.workspace).as_posix()
+                            if any(pat in text for pat in ("StaticFiles", "mount(", "express.static", "send_from_directory", "sendFile")):
+                                has_static_mount = True
+                                server_files.append(rel_f)
+                            if any(pat in text for pat in ("CORSMiddleware", "allow_origins", "cors(", "CORS(", "flask_cors")):
+                                has_cors = True
+                        except Exception:
+                            pass
 
         has_entrypoint = bool(found_entrypoints or has_static_mount or has_pkg_start)
 
