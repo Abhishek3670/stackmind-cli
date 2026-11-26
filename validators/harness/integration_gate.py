@@ -10,8 +10,10 @@ Ensures integration approval depends on deterministic, inspectable evidence:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -32,6 +34,178 @@ def content_hash_16(path: Path) -> str | None:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
     except OSError:
         return None
+
+
+# In-memory route and source file analysis cache: (path_str, mtime_ns, size_bytes) -> dict
+_ROUTE_ANALYSIS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _get_cached_route_analysis(path: Path) -> dict[str, Any] | None:
+    """Retrieve cached route/endpoint analysis if file on disk has not changed."""
+    try:
+        st = path.stat()
+        return _ROUTE_ANALYSIS_CACHE.get((str(path), st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+
+
+def _set_cached_route_analysis(path: Path, data: dict[str, Any]) -> None:
+    """Store route/endpoint analysis in in-memory cache keyed by path and mtime."""
+    try:
+        st = path.stat()
+        _ROUTE_ANALYSIS_CACHE[(str(path), st.st_mtime_ns, st.st_size)] = data
+    except OSError:
+        pass
+
+
+def _extract_python_routes_ast(text: str, rel_f: str) -> list[dict[str, Any]]:
+    """Extract FastAPI, Flask, Starlette routes via AST, resolving APIRouter and Blueprint prefixes."""
+    routes: list[dict[str, Any]] = []
+    try:
+        tree = ast.parse(text)
+    except Exception:
+        return []
+
+    # Map variable names to prefixes: router = APIRouter(prefix="/auth")
+    router_prefixes: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if isinstance(node.value, ast.Call):
+                func_name = ""
+                if isinstance(node.value.func, ast.Name):
+                    func_name = node.value.func.id
+                elif isinstance(node.value.func, ast.Attribute):
+                    func_name = node.value.func.attr
+                if func_name in ("APIRouter", "Blueprint"):
+                    prefix = ""
+                    for kw in node.value.keywords:
+                        if kw.arg in ("prefix", "url_prefix") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            prefix = kw.value.value
+                    if prefix:
+                        for name in target_names:
+                            router_prefixes[name] = prefix
+
+    # Find functions decorated with route definitions
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute):
+                    continue
+                caller_obj = dec.func.value
+                caller_name = caller_obj.id if isinstance(caller_obj, ast.Name) else ""
+                method_attr = dec.func.attr.lower()
+
+                path_val = None
+                if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                    path_val = dec.args[0].value
+                if not path_val:
+                    for kw in dec.keywords:
+                        if kw.arg in ("path", "rule") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            path_val = kw.value.value
+
+                if not path_val or not isinstance(path_val, str) or not path_val.startswith("/"):
+                    continue
+
+                prefix = router_prefixes.get(caller_name, "")
+                if prefix:
+                    p_clean = prefix.rstrip("/")
+                    r_clean = path_val.lstrip("/")
+                    full_path = f"{p_clean}/{r_clean}" if p_clean else f"/{r_clean}"
+                    if not full_path.startswith("/"):
+                        full_path = "/" + full_path
+                else:
+                    full_path = path_val
+
+                methods: set[str] = set()
+                if method_attr in ("get", "post", "put", "delete", "patch", "options", "head"):
+                    methods.add(method_attr.upper())
+                elif method_attr == "route":
+                    for kw in dec.keywords:
+                        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                            for elt in kw.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    methods.add(elt.value.upper())
+                    if not methods:
+                        methods.add("GET")
+                else:
+                    continue
+
+                norm_p = str(full_path).strip().split("?")[0].split("#")[0].rstrip("/")
+                if not norm_p.startswith("/"):
+                    norm_p = "/" + norm_p
+                routes.append({
+                    "path": norm_p,
+                    "methods": methods,
+                    "file": rel_f,
+                    "raw_route": full_path,
+                })
+
+    return routes
+
+
+def _detect_reverse_proxies_and_orchestration(workspace: Path) -> list[str]:
+    """Detect reverse proxy configs, bundler dev server proxies, and container topologies."""
+    detected: list[str] = []
+
+    # 1. Bundler dev server proxies
+    bundler_files = [
+        "vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.cjs",
+        "webpack.config.js", "webpack.config.ts", "vue.config.js",
+        "setupProxy.js", "setupProxy.ts", "next.config.js", "next.config.mjs", "nuxt.config.ts",
+    ]
+    for b_name in bundler_files:
+        b_path = workspace / b_name
+        if b_path.is_file():
+            try:
+                b_text = b_path.read_text(encoding="utf-8", errors="replace")
+                if any(k in b_text for k in ("proxy", "devServer", "rewrites")):
+                    detected.append(f"{b_name} (bundler proxy)")
+            except Exception:
+                pass
+
+    # 2. Reverse proxies (Nginx, Caddy, HAProxy)
+    proxy_names = ["nginx.conf", "Caddyfile", "haproxy.cfg"]
+    for p_name in proxy_names:
+        p_path = workspace / p_name
+        if p_path.is_file():
+            try:
+                p_text = p_path.read_text(encoding="utf-8", errors="replace")
+                if any(k in p_text for k in ("proxy_pass", "reverse_proxy", "backend", "location")):
+                    detected.append(f"{p_name} (reverse proxy)")
+            except Exception:
+                pass
+
+    for conf_dir in (workspace / "nginx", workspace / "conf.d"):
+        if conf_dir.is_dir():
+            for conf_f in conf_dir.glob("*.conf"):
+                try:
+                    c_text = conf_f.read_text(encoding="utf-8", errors="replace")
+                    if "proxy_pass" in c_text or "location" in c_text:
+                        rel = conf_f.relative_to(workspace).as_posix()
+                        detected.append(f"{rel} (reverse proxy)")
+                        break
+                except Exception:
+                    pass
+
+    # 3. Multi-container Compose & process managers
+    compose_names = ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml", "Procfile"]
+    for c_name in compose_names:
+        c_path = workspace / c_name
+        if c_path.is_file():
+            try:
+                c_text = c_path.read_text(encoding="utf-8", errors="replace")
+                if c_name == "Procfile":
+                    if any(proc in c_text for proc in ("web:", "api:", "server:")):
+                        detected.append(f"{c_name} (process manager)")
+                else:
+                    c_data = yaml.safe_load(c_text)
+                    if isinstance(c_data, dict) and isinstance(c_data.get("services"), dict) and len(c_data["services"]) >= 1:
+                        detected.append(f"{c_name} (container topology)")
+            except Exception:
+                pass
+
+    return detected
 
 
 def detect_build_requirement(workspace: Path) -> dict[str, Any] | None:
@@ -1056,9 +1230,19 @@ class IntegrationGate:
         for p in self.workspace.rglob("*.py"):
             if any(part in p.parts for part in (".git", ".sync", "__pycache__", "tests", "test", ".venv", "venv")):
                 continue
+            cached = _get_cached_route_analysis(p)
+            if cached and "backend_routes" in cached:
+                backend_routes.extend(cached["backend_routes"])
+                continue
             try:
                 text = p.read_text(encoding="utf-8", errors="replace")
                 rel_f = p.relative_to(self.workspace).as_posix()
+                file_routes: list[dict[str, Any]] = []
+
+                # AST extraction first (resolves APIRouter and Blueprint prefixes)
+                ast_routes = _extract_python_routes_ast(text, rel_f)
+                file_routes.extend(ast_routes)
+                seen_routes = {(r["path"], tuple(sorted(r["methods"]))) for r in ast_routes}
 
                 # Specific HTTP method decorators: @app.get('/path'), @router.post('/path')
                 method_matches = re.findall(
@@ -1067,12 +1251,14 @@ class IntegrationGate:
                     re.IGNORECASE,
                 )
                 for meth, path in method_matches:
-                    backend_routes.append({
-                        "path": self._normalize_route(path),
-                        "methods": {meth.upper()},
-                        "file": rel_f,
-                        "raw_route": path,
-                    })
+                    norm = self._normalize_route(path)
+                    if (norm, (meth.upper(),)) not in seen_routes:
+                        file_routes.append({
+                            "path": norm,
+                            "methods": {meth.upper()},
+                            "file": rel_f,
+                            "raw_route": path,
+                        })
 
                 # Flask @app.route('/path', methods=['GET', 'POST'])
                 route_matches = re.finditer(
@@ -1088,12 +1274,14 @@ class IntegrationGate:
                         found_methods = re.findall(r"""['"]([a-zA-Z]+)['"]""", meth_arg.group(1))
                         if found_methods:
                             methods = {m.upper() for m in found_methods}
-                    backend_routes.append({
-                        "path": self._normalize_route(path),
-                        "methods": methods,
-                        "file": rel_f,
-                        "raw_route": path,
-                    })
+                    norm = self._normalize_route(path)
+                    if (norm, tuple(sorted(methods))) not in seen_routes:
+                        file_routes.append({
+                            "path": norm,
+                            "methods": methods,
+                            "file": rel_f,
+                            "raw_route": path,
+                        })
 
                 # Flask-RESTful api.add_resource(ResourceClass, '/path')
                 restful_matches = re.findall(
@@ -1101,12 +1289,15 @@ class IntegrationGate:
                     text,
                 )
                 for path in restful_matches:
-                    backend_routes.append({
+                    file_routes.append({
                         "path": self._normalize_route(path),
                         "methods": {"*"},
                         "file": rel_f,
                         "raw_route": path,
                     })
+
+                _set_cached_route_analysis(p, {"backend_routes": file_routes})
+                backend_routes.extend(file_routes)
             except Exception:
                 pass
 
@@ -1114,9 +1305,14 @@ class IntegrationGate:
         for p in list(self.workspace.rglob("*.js")) + list(self.workspace.rglob("*.ts")):
             if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "public", "static", "dist")):
                 continue
+            cached = _get_cached_route_analysis(p)
+            if cached and "backend_routes" in cached:
+                backend_routes.extend(cached["backend_routes"])
+                continue
             try:
                 text = p.read_text(encoding="utf-8", errors="replace")
                 rel_f = p.relative_to(self.workspace).as_posix()
+                file_routes = []
 
                 # app.get('/path'), router.post('/path')
                 matches = re.findall(
@@ -1125,7 +1321,7 @@ class IntegrationGate:
                     re.IGNORECASE,
                 )
                 for meth, path in matches:
-                    backend_routes.append({
+                    file_routes.append({
                         "path": self._normalize_route(path),
                         "methods": {meth.upper()},
                         "file": rel_f,
@@ -1139,12 +1335,14 @@ class IntegrationGate:
                     re.IGNORECASE,
                 )
                 for _, path in wildcard_matches:
-                    backend_routes.append({
+                    file_routes.append({
                         "path": self._normalize_route(path),
                         "methods": {"*"},
                         "file": rel_f,
                         "raw_route": path,
                     })
+                _set_cached_route_analysis(p, {"backend_routes": file_routes})
+                backend_routes.extend(file_routes)
             except Exception:
                 pass
 
@@ -1154,18 +1352,23 @@ class IntegrationGate:
             for p in self.workspace.rglob(ext):
                 if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "__pycache__")):
                     continue
+                cached = _get_cached_route_analysis(p)
+                if cached and "frontend_calls" in cached:
+                    frontend_calls.extend(cached["frontend_calls"])
+                    continue
                 try:
                     text = p.read_text(encoding="utf-8", errors="replace")
                     rel_f = p.relative_to(self.workspace).as_posix()
+                    file_calls = []
 
                     # axios.get('/api/...'), axios.post('/api/...')
                     axios_meth = re.findall(
-                        r"""axios\.(get|post|put|delete|patch)\s*\(\s*['"`](/api/[^'"`?#\s]+)""",
+                        r"""axios\.(get|post|put|delete|patch)\s*\(\s*['"`](/api/[^'"`?#\s$]+)""",
                         text,
                         re.IGNORECASE,
                     )
                     for meth, path in axios_meth:
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth.upper(),
                             "file": rel_f,
@@ -1174,12 +1377,12 @@ class IntegrationGate:
 
                     # $.get('/api/...'), $.post('/api/...')
                     jq_meth = re.findall(
-                        r"""\$\.(get|post)\s*\(\s*['"`](/api/[^'"`?#\s]+)""",
+                        r"""\$\.(get|post)\s*\(\s*['"`](/api/[^'"`?#\s$]+)""",
                         text,
                         re.IGNORECASE,
                     )
                     for meth, path in jq_meth:
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth.upper(),
                             "file": rel_f,
@@ -1194,7 +1397,7 @@ class IntegrationGate:
                         m = re.search(r"""method\s*=\s*['"]([a-zA-Z]+)['"]""", attrs, re.IGNORECASE)
                         if m:
                             meth = m.group(1).upper()
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth,
                             "file": rel_f,
@@ -1203,7 +1406,7 @@ class IntegrationGate:
 
                     # fetch('/api/...', { method: 'POST' }) or fetch('/api/...')
                     for fetch_match in re.finditer(
-                        r"""fetch\s*\(\s*['"`](/api/[^'"`?#\s]+)['"`](?:\s*,\s*\{([^}]*)\})?""",
+                        r"""fetch\s*\(\s*['"`](/api/[^'"`?#\s$]+)['"`](?:\s*,\s*\{([^}]*)\})?""",
                         text,
                     ):
                         path = fetch_match.group(1)
@@ -1212,7 +1415,7 @@ class IntegrationGate:
                         m = re.search(r"""method\s*:\s*['"]([a-zA-Z]+)['"]""", opts, re.IGNORECASE)
                         if m:
                             meth = m.group(1).upper()
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth,
                             "file": rel_f,
@@ -1221,16 +1424,18 @@ class IntegrationGate:
 
                     # axios('/api/...') generic or $.ajax({url: '/api/...'})
                     generic_axios = re.findall(
-                        r"""axios\s*\(\s*['"`](/api/[^'"`?#\s]+)['"`]""",
+                        r"""axios\s*\(\s*['"`](/api/[^'"`?#\s$]+)['"`]""",
                         text,
                     )
                     for path in generic_axios:
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": "*",
                             "file": rel_f,
                             "raw_endpoint": path,
                         })
+                    _set_cached_route_analysis(p, {"frontend_calls": file_calls})
+                    frontend_calls.extend(file_calls)
                 except Exception:
                     pass
 
@@ -1403,6 +1608,11 @@ class IntegrationGate:
                         except Exception:
                             pass
 
+        # Check reverse proxies (Nginx, Caddy, HAProxy), bundler dev server proxies, and container topologies
+        proxy_configs = _detect_reverse_proxies_and_orchestration(self.workspace)
+        if proxy_configs:
+            found_entrypoints.extend(proxy_configs)
+
         has_entrypoint = bool(found_entrypoints or has_static_mount or has_pkg_start)
 
         evidence = {
@@ -1411,6 +1621,7 @@ class IntegrationGate:
             "has_static_mount": has_static_mount,
             "has_cors": has_cors,
             "has_pkg_start": has_pkg_start,
+            "proxy_orchestrations": proxy_configs,
             "mount_files": server_files,
         }
 
