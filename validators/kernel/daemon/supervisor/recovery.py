@@ -772,9 +772,10 @@ class _RecoveryMixin:
                             else (
                                 f"Target deliverable: {ctx.get('deliverable_path') or 'declared deliverables'}\n"
                                 "Under StackMind governance invariants, you cannot directly write application source or test files. "
-                                "To resolve this blocker, either amend the work order, contract, or dependencies in .sync/work-orders/ or .sync/contracts/, "
+                                "To resolve this blocker, either amend the work order, contract, or dependencies in .sync/work-orders/ACTIVE/ or .sync/contracts/, "
                                 "or delegate the deliverable authoring to the assigned specialist agent (Frontend, Backend, or QA) via "
                                 "`delegate_task(target_agent=..., instructions=..., target_files=[...])`.\n"
+                                "CRITICAL IMMUTABILITY RULE: Work order files in .sync/work-orders/COMPLETED/ are terminal and immutable. NEVER attempt to write directly to .sync/work-orders/COMPLETED/. Author active work orders in .sync/work-orders/ACTIVE/ only.\n"
                             )
                         )
                     )
@@ -1394,6 +1395,22 @@ class _RecoveryMixin:
         }
 
         if action in ("architect_fix", "resolve_blocker"):
+            # ponytail: if the work order is ALREADY terminal in COMPLETED/, it cannot and must not be rewritten in place.
+            # Avoid sending the architect on an impossible repair turn that trips the Authoring Gate; auto-close and proceed!
+            completed_wo_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
+            if completed_wo_file.is_file():
+                self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
+                if str(wo_id) not in state.completed_wo_ids:
+                    state.completed_wo_ids.append(str(wo_id))
+                if str(wo_id) in state.failed_wo_ids:
+                    state.failed_wo_ids.remove(str(wo_id))
+                if str(wo_id) in state.blocked_wo_ids:
+                    state.blocked_wo_ids.remove(str(wo_id))
+                state.repair_context = {}
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED, None
+
             original_contract: dict[str, Any] = {}
             contract_file = ws / ".sync" / "contracts" / f"{wo_id}.yaml"
             if contract_file.is_file():
