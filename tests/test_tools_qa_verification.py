@@ -317,4 +317,57 @@ def test_extract_unstructured_fallback_qa_history_handling(tmp_path):
     assert ".sync/reviews/qa/WO-006.json" in written2
 
 
+def test_qa_test_side_effects_excluded_from_scope_gate(tmp_path):
+    """Verify test side effects (like data/cards.json) are not treated as QA scope violations."""
+    from validators.harness.contract_gate import verify_post_execution, _is_ephemeral_test_file
+    from validators.harness.runner.models import HarnessTask, HarnessDecision
+
+    # 1. Ephemeral path check
+    assert _is_ephemeral_test_file(".pytest_cache/v/cache") is True
+    assert _is_ephemeral_test_file("__pycache__/foo.cpython-312.pyc") is True
+    assert _is_ephemeral_test_file("coverage/lcov.info") is True
+
+    # 2. Setup QA contract allowing only .sync/reviews/**
+    contract_dir = tmp_path / ".sync" / "contracts"
+    contract_dir.mkdir(parents=True, exist_ok=True)
+    contract_yaml = """
+schema_version: 1
+work_order_id: WO-026
+agent: gemma
+write_mode: read-write
+scope:
+  allow:
+    - .sync/reviews/**
+budget:
+  max_files_touched: 5
+"""
+    (contract_dir / "WO-026.yaml").write_text(contract_yaml, encoding="utf-8")
+
+    task = HarnessTask(
+        identifier="WO-026",
+        title="Mandatory QA review for work order WO-026",
+        kind="validation",
+        work_order_id="WO-026",
+        work_order_type="QA",
+        path=tmp_path / ".sync" / "work-orders" / "ACTIVE" / "WO-026.yaml",
+        body="Verify deliverables",
+        query="",
+    )
+    decision = HarnessDecision(
+        status="completed",
+        summary="QA passed",
+        report_markdown="QA passed",
+        blockers=(),
+        release_target=None,
+        retrieval_queries=(),
+        uncertainty=None,
+        modified_files=[".sync/reviews/qa/WO-026.json"],
+    )
+
+    # QA's observed files only include .sync/reviews/qa/WO-026.json after side effect filtering
+    observed = (".sync/reviews/qa/WO-026.json",)
+    verify_post_execution(tmp_path, "gemma", task, decision, observed_files=observed)
+
+
+
 

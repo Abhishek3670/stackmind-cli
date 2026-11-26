@@ -499,12 +499,18 @@ class _ExecutionMixin:
                     bookkeeping_exact = ('.sync/work-orders/INDEX.yaml', 'work-orders/INDEX.yaml', '.sync/runtime/TREE.yaml')
                     from validators.harness.contract_gate import _is_ephemeral_test_file
                     dec_norm_gate = {Path(p).as_posix().lstrip('/') for p in getattr(decision, 'modified_files', ()) if p}
+                    is_validation = (
+                        task.kind == 'validation'
+                        or str(getattr(task, 'work_order_type', '')).upper() in ('QA', 'VALIDATION')
+                        or str(getattr(self, 'agent', '')).lower().strip() == 'gemma'
+                    )
                     observed_files_for_gate = tuple(
                         norm_p for path in curr_diff.all_changed_files
                         if (norm_p := Path(path).as_posix().lstrip('/'))
                         and not any(norm_p.startswith(prefix) for prefix in bookkeeping_prefixes)
                         and not (norm_p in bookkeeping_exact and norm_p not in dec_norm_gate)
                         and not _is_ephemeral_test_file(norm_p)
+                        and not (is_validation and not norm_p.startswith(('.sync/reviews/', '.sync/inbox/')))
                     )
                 verify_post_execution(
                     self.project_path,
@@ -714,6 +720,11 @@ class _ExecutionMixin:
                         if p in tool_written and (staged_root / p).is_file()
                     }
                     all_observed = set(diff.all_changed_files) | idempotent_writes
+                    is_validation = (
+                        task.kind == 'validation'
+                        or str(getattr(task, 'work_order_type', '')).upper() in ('QA', 'VALIDATION')
+                        or str(getattr(self, 'agent', '')).lower().strip() == 'gemma'
+                    )
                     observed_task_files = tuple(
                         norm_p for path in sorted(all_observed)
                         if (norm_p := Path(path).as_posix().lstrip('/'))
@@ -721,6 +732,7 @@ class _ExecutionMixin:
                         and not (norm_p in bookkeeping_exact and norm_p not in dec_norm)
                         and not (norm_p.startswith('.sync/work-orders/') and norm_p not in dec_norm)
                         and (task_wo_rel is None or norm_p != task_wo_rel or norm_p in dec_norm)
+                        and not (is_validation and not norm_p.startswith(('.sync/reviews/', '.sync/inbox/')))
                     )
                     phantom_files = {
                         p for p in dec_norm

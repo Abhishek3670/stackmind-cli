@@ -268,6 +268,8 @@ def _is_ephemeral_test_file(path_str: str) -> bool:
         return True
     if p.startswith("tests/") and (name.startswith("_") or name.endswith("_log.txt")):
         return True
+    if any(p.startswith(prefix) for prefix in (".pytest_cache/", ".nyc_output/", "coverage/", "__pycache__/")):
+        return True
     return False
 
 def verify_post_execution(
