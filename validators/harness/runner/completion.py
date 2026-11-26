@@ -5,6 +5,7 @@ Part of the :mod:`validators.harness.runner` package.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -775,6 +776,7 @@ class _CompletionMixin:
                 written_files=written_files,
                 guard_trip=guard_trip,
                 is_delivery_status=is_delivery_status,
+                history=history,
             )
         else:
             if guard_trip:
@@ -858,6 +860,7 @@ class _CompletionMixin:
         written_files: list[str],
         guard_trip: str | None = None,
         is_delivery_status: bool = False,
+        history: list[Any] | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Fallback synthesis when model outputs unstructured text or tool loop ends without JSON."""
         written_files = list(written_files or [])
@@ -954,7 +957,7 @@ class _CompletionMixin:
             target_dir = tool_runtime.workspace.root if tool_runtime is not None else self.project_path
 
             # 1. Check tool calls in history for explicit passing verdict
-            for msg in history:
+            for msg in (history or []):
                 for tc in getattr(msg, 'tool_calls', ()) or ():
                     if tc.name == 'submit_qa_verdict':
                         tc_args = getattr(tc, 'arguments', None) or {}

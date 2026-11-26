@@ -260,3 +260,61 @@ def test_compute_file_hash(tmp_path):
     assert res_missing["exists"] is False
 
 
+def test_extract_unstructured_fallback_qa_history_handling(tmp_path):
+    """Verify _extract_unstructured_fallback handles QA review tasks without NameError on history."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from validators.harness.runner.completion import _CompletionMixin
+    from validators.harness.runner.models import HarnessTask, LLMRequest
+
+    class DummyMixin(_CompletionMixin):
+        def __init__(self, project_path):
+            self.project_path = project_path
+
+    mixin = DummyMixin(tmp_path)
+    task = HarnessTask(
+        identifier="WO-006",
+        title="Mandatory QA review for work order WO-006",
+        kind="validation",
+        work_order_id="WO-006",
+        work_order_type="QA",
+        path=tmp_path / ".sync" / "work-orders" / "ACTIVE" / "WO-006.yaml",
+        body="Verify deliverables",
+        query="",
+    )
+    req = LLMRequest(
+        agent="gemma",
+        session_count=1,
+        task=task,
+        context=MagicMock(),
+        retrieval=MagicMock(),
+    )
+
+    # 1. history=None (must not raise NameError)
+    payload, written = mixin._extract_unstructured_fallback(
+        request=req,
+        raw_text="Finished checking tests.",
+        tool_runtime=None,
+        written_files=[],
+        history=None,
+    )
+    assert payload["status"] in ("completed", "blocked")
+
+    # 2. history with submit_qa_verdict tool call
+    tc = SimpleNamespace(
+        name="submit_qa_verdict",
+        arguments={"wo_id": "WO-006", "verdict": "PASS"},
+    )
+    msg = SimpleNamespace(role="assistant", tool_calls=[tc])
+    payload2, written2 = mixin._extract_unstructured_fallback(
+        request=req,
+        raw_text="All tests pass.",
+        tool_runtime=None,
+        written_files=[],
+        history=[msg],
+    )
+    assert payload2["status"] == "completed"
+    assert ".sync/reviews/qa/WO-006.json" in written2
+
+
+
