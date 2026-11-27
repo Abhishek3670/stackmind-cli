@@ -429,7 +429,13 @@ class _RecoveryMixin:
             if state.recovery_wo_id:
                 state.repair_context = {"work_order_id": state.recovery_wo_id}
             elif state.worker_blockers:
-                state.repair_context = {"work_order_id": next(iter(state.worker_blockers.keys()))}
+                unresolved = [
+                    w for w in state.worker_blockers.keys()
+                    if w not in getattr(state, "completed_wo_ids", [])
+                    and w not in getattr(state, "superseded_wo_ids", [])
+                ]
+                if unresolved:
+                    state.repair_context = {"work_order_id": unresolved[0]}
             else:
                 blocked_dir = ws / ".sync" / "work-orders" / "BLOCKED"
                 if blocked_dir.exists():
@@ -581,8 +587,14 @@ class _RecoveryMixin:
                 wo_id = str(state.repair_context["work_order_id"])
                 state.recovery_wo_id = wo_id
             elif state.worker_blockers:
-                wo_id = next(iter(state.worker_blockers.keys()))
-                state.recovery_wo_id = wo_id
+                unresolved = [
+                    w for w in state.worker_blockers.keys()
+                    if w not in getattr(state, "completed_wo_ids", [])
+                    and w not in getattr(state, "superseded_wo_ids", [])
+                ]
+                if unresolved:
+                    wo_id = unresolved[0]
+                    state.recovery_wo_id = wo_id
             else:
                 blocked_dir = ws / ".sync" / "work-orders" / "BLOCKED"
                 if blocked_dir.exists():

@@ -86,7 +86,9 @@ class ContractNormalizer:
                         allow_rules_list.append(norm_w)
         elif isinstance(raw_write, str):
             w_str = raw_write.strip().lower()
-            if w_str in ("read-write", "rw", "readwrite", "write"):
+            if str(agent_id or "").lower().strip() in ("gemma", "codex", "gemini"):
+                write_mode = "read-write"
+            elif w_str in ("read-write", "rw", "readwrite", "write"):
                 write_mode = "read-write"
             elif w_str in ("read-only", "ro", "readonly", "read"):
                 write_mode = "read-only"

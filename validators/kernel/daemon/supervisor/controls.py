@@ -80,6 +80,7 @@ class _ControlsMixin:
     def unblock_in_flight_work_orders(self, state: RunState) -> None:
         """Reset non-completed work orders on disk back to ACTIVE when resuming a run."""
         state.stall_ticks = 0
+        state.authoring_repair_attempts = 0
         state.blocked_wo_ids.clear()
         state.recovery_wo_id = None
         state.recovery_decision_operation_id = None
@@ -163,6 +164,8 @@ class _ControlsMixin:
             if w not in state.completed_wo_ids and w not in superseded_set
         ]
         state.blocked_wo_ids = [w for w in state.blocked_wo_ids if w not in state.completed_wo_ids]
+        for comp_wo in list(state.completed_wo_ids) + list(superseded_set):
+            state.worker_blockers.pop(comp_wo, None)
 
     # ── P0-5 Human Override, Escalation, and Exit Codes ─────────────────
 
@@ -433,6 +436,7 @@ class _ControlsMixin:
         state.error = None
         state.exit_code = EXIT_SUCCESS
         state.stall_ticks = 0
+        state.authoring_repair_attempts = 0
         state.blocked_wo_ids.clear()
         state.worker_blockers.clear()
         state.failed_wo_ids.clear()

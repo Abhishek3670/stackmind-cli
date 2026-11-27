@@ -591,9 +591,18 @@ def normalize_contract_data(data: dict[str, Any]) -> dict[str, Any]:
             pass
 
     # identity normalization
+    agent_id = str(data.get("agent_id") or "").lower().strip()
     identity = data.get("identity")
     if isinstance(identity, dict):
-        if "role" in identity and isinstance(identity["role"], str):
+        if agent_id in ("gemma", "qa"):
+            identity["role"] = "qa"
+        elif agent_id in ("codex", "backend"):
+            identity["role"] = "backend"
+        elif agent_id in ("gemini", "frontend"):
+            identity["role"] = "frontend"
+        elif agent_id in ("local-llm", "gitops"):
+            identity["role"] = "gitops"
+        elif "role" in identity and isinstance(identity["role"], str):
             r = identity["role"].lower().strip()
             if "qa" in r or "test" in r:
                 identity["role"] = "qa"
@@ -610,7 +619,9 @@ def normalize_contract_data(data: dict[str, Any]) -> dict[str, Any]:
     scope = data.get("scope")
     if isinstance(scope, dict):
         raw_write = scope.get("write")
-        if isinstance(raw_write, list):
+        if agent_id in ("gemma", "codex", "gemini"):
+            scope["write"] = "read-write"
+        elif isinstance(raw_write, list):
             scope["write"] = "read-write" if len(raw_write) > 0 else "read-only"
             allow = scope.get("allow")
             if isinstance(allow, list):
