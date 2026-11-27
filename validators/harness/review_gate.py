@@ -1162,6 +1162,13 @@ def required_wo_ids_for_run(state: Any, workspace: Path | str) -> list[str]:
             continue
         if is_gitops_work_order(data):
             continue
+        # Architect orchestration / integration review work orders are not implementation deliverables
+        assigned = [str(a).lower().strip() for a in (data.get("assigned_agents") or [])]
+        if "claude" in assigned or "architecture" in assigned:
+            continue
+        wo_title = str(data.get("title") or "").lower()
+        if "integration review" in wo_title or str(data.get("type", "")).upper() in ("RESEARCH", "ORCHESTRATION"):
+            continue
         if data and str(data.get("status", "")).upper() in ("SUPERSEDED", "CANCELLED"):
             continue
         if wo_id not in out:

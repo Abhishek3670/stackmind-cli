@@ -916,3 +916,34 @@ def test_architect_recovery_from_supervisor_decision_file(tmp_path: Path) -> Non
     decision = review_gate.evaluate_qa_gate(ws, "WO-005")
     assert decision.passed is True
     assert "Architect recovery" in decision.reason
+
+
+def test_required_wo_ids_excludes_architect_orchestration_orders(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    # WO-001 is a normal feature work order assigned to codex
+    write_wo(ws, wo_id="WO-001", path="src/core.py")
+    # WO-035 is an integration review work order assigned to claude
+    wo35_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    wo35_file = wo35_dir / "WO-035.yaml"
+    wo35_file.write_text(
+        yaml.safe_dump({
+            "id": "WO-035",
+            "type": "VALIDATION",
+            "title": "Integration Review",
+            "status": "ACTIVE",
+            "assigned_agents": ["claude"],
+            "deliverable": {
+                "type": "doc",
+                "path": ".sync/decisions/recovery/WO-021.decision.json",
+                "description": "Integration review decision",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    state = accept_ready_state(ws)
+    state.worker_wo_ids = ["WO-001", "WO-035"]
+    required = review_gate.required_wo_ids_for_run(state, ws)
+
+    assert "WO-001" in required
+    assert "WO-035" not in required
