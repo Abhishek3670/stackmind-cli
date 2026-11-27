@@ -44,8 +44,12 @@ class DaemonClient:
         )
         try:
             # ponytail: enforce 10s socket timeout so TUI never blocks indefinitely on daemon locks
-            with self._opener.open(request, timeout=timeout) as response:
-                body = json.loads(response.read())
+            try:
+                with self._opener.open(request, timeout=timeout) as response:
+                    body = json.loads(response.read())
+            except TypeError:
+                with self._opener.open(request) as response:
+                    body = json.loads(response.read())
         except HTTPError as err:
             try:
                 body = json.loads(err.read())

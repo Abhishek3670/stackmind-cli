@@ -938,8 +938,10 @@ def tui(
                         return
                     nonlocal last_idle_poll_time, last_disk_sync_time
                     now = time.monotonic()
-                    # ponytail: poll at 0.35s instead of 0.15s to eliminate keystroke contention
-                    if now - last_idle_poll_time < 0.35:
+                    # ponytail: while user is actively typing, back off polling to eliminate input lag
+                    has_typed_buffer = bool(editor is not None and hasattr(editor, "buffer") and editor.buffer)
+                    idle_interval = 0.8 if has_typed_buffer else 0.4
+                    if now - last_idle_poll_time < idle_interval:
                         return
                     last_idle_poll_time = now
                     try:
@@ -960,7 +962,7 @@ def tui(
                                 did_update = True
                         if did_update:
                             _handle_height_change(editor)
-                        if client is not None:
+                        if client is not None and not has_typed_buffer:
                             try:
                                 fresh_sess = client.get_session(sid)
                                 if isinstance(fresh_sess, Mapping):
