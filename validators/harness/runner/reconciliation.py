@@ -238,6 +238,9 @@ class _ReconciliationMixin:
                         if c_entry.get("dependencies") is None:
                             c_entry["dependencies"] = list(comp_data.get("dependencies") or [])
                             updated_index = True
+                        if not c_entry.get("deliverable") and comp_data.get("deliverable"):
+                            c_entry["deliverable"] = comp_data["deliverable"]
+                            updated_index = True
                     else:
                         c_entry = {
                             "id": c_id,
@@ -337,6 +340,9 @@ class _ReconciliationMixin:
                         if b_entry.get("dependencies") is None:
                             b_entry["dependencies"] = list(b_data.get("dependencies") or [])
                             updated_index = True
+                        if not b_entry.get("deliverable") and b_data.get("deliverable"):
+                            b_entry["deliverable"] = b_data["deliverable"]
+                            updated_index = True
                     else:
                         b_entry = {
                             "id": b_id,
@@ -354,6 +360,43 @@ class _ReconciliationMixin:
                             b_entry["deliverable"] = b_data["deliverable"]
                         orders.append(b_entry)
                         existing_orders[b_id] = b_entry
+                        updated_index = True
+
+            cancelled_dir = sync_dir / "work-orders" / "CANCELLED"
+            if cancelled_dir.is_dir():
+                for can_file in sorted(cancelled_dir.glob("*.yaml")):
+                    can_data = yaml.safe_load(can_file.read_text(encoding="utf-8")) or {}
+                    can_id = can_data.get("id") or can_file.stem
+                    can_rel = f"work-orders/CANCELLED/{can_file.name}"
+                    can_status = str(can_data.get("status") or "CANCELLED").upper()
+                    if can_id in existing_orders:
+                        can_entry = existing_orders[can_id]
+                        if can_entry.get("status") != can_status:
+                            can_entry["status"] = can_status
+                            updated_index = True
+                        if can_entry.get("file") != can_rel:
+                            can_entry["file"] = can_rel
+                            updated_index = True
+                        if not can_entry.get("deliverable") and can_data.get("deliverable"):
+                            can_entry["deliverable"] = can_data["deliverable"]
+                            updated_index = True
+                    else:
+                        can_entry = {
+                            "id": can_id,
+                            "type": can_data.get("type", "FEATURE"),
+                            "title": can_data.get("title", f"Work order {can_id}"),
+                            "status": can_status,
+                            "priority": can_data.get("priority", "P1"),
+                            "assigned_agents": can_data.get("assigned_agents", ["codex"]),
+                            "dependencies": can_data.get("dependencies", []),
+                            "created": str(can_data.get("created") or now_iso),
+                            "updated": str(can_data.get("updated") or now_iso),
+                            "file": can_rel,
+                        }
+                        if can_data.get("deliverable"):
+                            can_entry["deliverable"] = can_data["deliverable"]
+                        orders.append(can_entry)
+                        existing_orders[can_id] = can_entry
                         updated_index = True
 
             # Prune orphan work orders from INDEX.yaml that have no file in any bucket

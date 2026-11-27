@@ -776,6 +776,7 @@ class _RecoveryMixin:
                                 "or delegate the deliverable authoring to the assigned specialist agent (Frontend, Backend, or QA) via "
                                 "`delegate_task(target_agent=..., instructions=..., target_files=[...])`.\n"
                                 "CRITICAL IMMUTABILITY RULE: Work order files in .sync/work-orders/COMPLETED/ are terminal and immutable. NEVER attempt to write directly to .sync/work-orders/COMPLETED/. Author active work orders in .sync/work-orders/ACTIVE/ only.\n"
+                                "AUTOMATIC INDEX RECONCILIATION: Do not edit or rewrite .sync/work-orders/INDEX.yaml or .sync/runtime/TREE.yaml. The system automatically maintains and syncs INDEX.yaml and TREE.yaml from the work order files.\n"
                             )
                         )
                     )

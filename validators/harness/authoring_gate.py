@@ -311,7 +311,8 @@ class AuthoringGate:
 
         deliverable = data.get("deliverable")
         wo_type = str(data.get("type", "")).upper().strip()
-        if wo_type in {"FEATURE", "BUGFIX", "HOTFIX", "REFACTOR", "FIX"}:
+        status = str(data.get("status", "")).upper().strip()
+        if status != "CANCELLED" and wo_type in {"FEATURE", "BUGFIX", "HOTFIX", "REFACTOR", "FIX"}:
             if not deliverable and not data.get("deliverables") and not data.get("files_created"):
                 errors.append(
                     f"Work order '{wo_id}' (type={wo_type}) requires a deliverable field with type ('code', 'doc', 'config', 'module') and description"
