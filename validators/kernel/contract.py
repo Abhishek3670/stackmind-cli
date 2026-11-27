@@ -214,18 +214,25 @@ class ContractEvaluator:
             return False, "target path traversal is forbidden"
         if operation_type in self._SESSION_OPERATIONS or target.startswith("session/"):
             return True, "authorized"
+        role_str = str(getattr(contract, "role", "") or "").lower()
+        is_qa = str(getattr(contract, "agent_id", "")).lower() in {"gemma", "qa"} or role_str in {"qa", "quality"}
         if (
             operation_type in self._WRITE_OPERATIONS
             and operation_type not in self._PROTOCOL_REPORTING_OPERATIONS
             and contract.write_mode != "read-write"
         ):
-            return False, "contract is read-only"
+            norm_w = target.replace("\\", "/").strip("/").lower()
+            if "workspace/" in norm_w:
+                norm_w = norm_w.split("workspace/", 1)[1]
+            if is_qa and (norm_w.startswith("tests/") or norm_w.startswith(".sync/reviews/qa/")):
+                pass
+            else:
+                return False, "contract is read-only"
         normalized = target.replace("\\", "/").strip("/")
         is_protocol_target = any(
             normalized == p.strip("/") or normalized.startswith(p.strip("/") + "/")
             for p in self._PROTOCOL_TARGET_PREFIXES
         )
-        role_str = str(getattr(contract, "role", "") or "").lower()
         is_architect = (
             str(getattr(contract, "agent_id", "")).lower() in {"claude", "architecture", "architect"}
             or role_str in {"claude", "architecture", "architect"}
@@ -300,6 +307,10 @@ class ContractEvaluator:
                 if norm_target in doc_names or norm_target.startswith((".sync/decisions/", ".sync/work-orders/", ".sync/contracts/")):
                     return True, "authorized"
 
+            if is_qa:
+                if norm_target.startswith("tests/") or norm_target.startswith(".sync/reviews/qa/") or norm_target.startswith(".sync/inbox/claude/"):
+                    return True, "authorized"
+
         if not any(self._matches(target, rule) for rule in contract.allow):
             # For read-only operations (reading code, docs, assets, or directory enumeration), permit
             # read-only access so specialists can inspect existing deliverables, requirements, and brand assets
@@ -327,6 +338,10 @@ class ContractEvaluator:
                 )
                 if any(self._matches(target, sp) for sp in secret_patterns):
                     return False, "target is explicitly denied"
+
+                if operation_type in ("list_directory", "glob"):
+                    if not is_qa and not is_architect:
+                        return False, "target is outside allowed scope"
 
                 # UNIVERSAL READ-ONLY ACCESS ACROSS APPLICATION WORKSPACE:
                 # Engineering specialists (Frontend, Backend, QA, Architecture, GitOps) are granted

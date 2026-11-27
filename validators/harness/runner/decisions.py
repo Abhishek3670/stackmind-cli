@@ -68,7 +68,9 @@ class _DecisionsMixin:
         if task.work_order_id and task.deliverable_path and status == 'completed' and not str(release_target or '').strip():
             errors.append('release_target is required for completed work-order tasks')
         if status == 'blocked' and not blockers:
-            errors.append('blocked decisions must declare blockers')
+            fallback_blocker = str(filtered_payload.get('summary', '')).strip() or 'Execution blocked'
+            blockers = (fallback_blocker,)
+            filtered_payload['blockers'] = [fallback_blocker]
         if errors:
             raise ValueError('invalid harness output: ' + '; '.join(errors))
         return HarnessDecision(

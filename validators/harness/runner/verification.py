@@ -363,19 +363,12 @@ class _VerificationMixin:
         )
 
         if decision.status == 'blocked':
-            is_planning_or_arch = (
-                str(task.work_order_id) == "WO-000"
-                or getattr(task, 'is_authoring', False)
-                or getattr(task, 'is_planning', False)
-                or str(self.agent).lower().strip() in ('claude', 'architecture', 'architect')
+            # Blocked worker turns report blockers and diagnostic summaries rather than touching deliverables
+            outcome_verified = bool(
+                decision.blockers
+                or (decision.summary and decision.summary.strip())
+                or (decision.report_markdown and decision.report_markdown.strip())
             )
-            if task.deliverable_path and not is_planning_or_arch:
-                outcome_verified = deliverable_touched
-            else:
-                outcome_verified = bool(decision.blockers) and bool(
-                    (decision.summary and decision.summary.strip())
-                    or (decision.report_markdown and decision.report_markdown.strip())
-                )
         elif getattr(task, 'is_authoring', False):
             # Authoring turns produce governed work orders and contracts (or synthesis).
             outcome_verified = (

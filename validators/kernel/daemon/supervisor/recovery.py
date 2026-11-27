@@ -995,6 +995,11 @@ class _RecoveryMixin:
             # Operation contention or session lock - clear any orphaned/stale active operation and retry once
             try:
                 sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
+                if sess is None and hasattr(self.manager, "get_session"):
+                    try:
+                        sess = self.manager.get_session(state.session_id)
+                    except Exception:
+                        sess = None
                 if sess and sess.get("state") in {"CANCELLED", "PAUSED", "WAITING", "BLOCKED", "FAILED"}:
                     sess["state"] = "RUNNING"
                     sess["updated_at"] = _now()
