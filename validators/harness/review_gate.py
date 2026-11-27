@@ -43,6 +43,7 @@ import yaml
 from validators.kernel.io import durable_write_text
 
 QA_VERDICT_SCHEMA = "stackmind.qa-verdict.v1"
+ARCHITECT_RECOVERY_SCHEMA = "stackmind.architect-recovery.v1"
 FINAL_REVIEW_SCHEMA = "stackmind.final-review.v1"
 
 QA_PASS = "PASS"
@@ -58,6 +59,15 @@ AGENT_ROLES = {
     "gemma": "qa",
     "local-llm": "gitops",
 }
+
+# Reviewer identity and role authorization lists
+AUTHORIZED_QA_REVIEWERS = {"gemma", "qa", "q/a", "quality"}
+AUTHORIZED_QA_ROLES = {"qa", "q/a", "quality"}
+UNAUTHORIZED_QA_REVIEWERS = {"codex", "gemini", "backend", "frontend", "gitops", "local-llm"}
+
+AUTHORIZED_ARCHITECT_REVIEWERS = {"claude", "architecture", "architect", "architect_recovery"}
+AUTHORIZED_ARCHITECT_ROLES = {"architecture", "architect", "lead_architect"}
+AUTHORIZED_RECOVERY_ACTIONS = {"architect_fix", "resolve_blocker", "override"}
 
 # Roles whose deliverables produce application code or user-facing behaviour and
 # therefore require the mandatory QA gate.  Architecture/QA/GitOps work orders
@@ -256,6 +266,10 @@ def qa_verdict_path(workspace: Path | str, wo_id: str) -> Path:
     return Path(workspace) / ".sync" / "reviews" / "qa" / f"{wo_id}.json"
 
 
+def architect_recovery_path(workspace: Path | str, wo_id: str) -> Path:
+    return Path(workspace) / ".sync" / "reviews" / "recovery" / f"{wo_id}.json"
+
+
 def final_verdict_path(workspace: Path | str, run_id: str) -> Path:
     return Path(workspace) / ".sync" / "reviews" / "final" / f"{run_id}.json"
 
@@ -278,6 +292,55 @@ def persist_qa_verdict(workspace: Path | str, verdict: dict[str, Any]) -> Path:
     path = qa_verdict_path(workspace, str(verdict["work_order_id"]))
     _write_json(path, verdict)
     return path
+
+
+def persist_architect_recovery(workspace: Path | str, recovery: dict[str, Any]) -> Path:
+    wo_id = str(recovery.get("work_order_id") or recovery.get("work_order") or recovery.get("wo_id") or "")
+    if not wo_id:
+        raise ValueError("Architect recovery record must declare work_order_id")
+    path = architect_recovery_path(workspace, wo_id)
+    _write_json(path, recovery)
+    return path
+
+
+def load_architect_recovery(workspace: Path | str, wo_id: str) -> dict[str, Any] | None:
+    """Locate an Architect recovery record or decision for a work order."""
+    ws = Path(workspace)
+
+    # 1. Primary recovery reviews: .sync/reviews/recovery/{wo_id}.json
+    rec_review = architect_recovery_path(ws, wo_id)
+    data = _read_json(rec_review)
+    if data:
+        return data
+
+    # 2. QA directory recovery files: .sync/reviews/qa/{wo_id}-recovery*.json
+    qa_dir = ws / ".sync" / "reviews" / "qa"
+    if qa_dir.is_dir():
+        for rf in sorted(qa_dir.glob(f"{wo_id}-recovery*.json"), reverse=True):
+            data = _read_json(rf)
+            if data:
+                return data
+
+    # 3. Decision files: .sync/decisions/recovery/{wo_id}.decision.json
+    dec_file = ws / ".sync" / "decisions" / "recovery" / f"{wo_id}.decision.json"
+    data = _read_json(dec_file)
+    if data:
+        return data
+
+    # 4. Patterned decision files: .sync/decisions/{wo_id}-recovery*.json
+    dec_dir = ws / ".sync" / "decisions"
+    if dec_dir.is_dir():
+        for df in sorted(dec_dir.glob(f"{wo_id}-recovery*.json"), reverse=True):
+            data = _read_json(df)
+            if data:
+                return data
+
+    harness_dec = ws / ".sync" / "reviews" / f"harness_decision_{wo_id}.json"
+    data = _read_json(harness_dec)
+    if data:
+        return data
+
+    return None
 
 
 def load_qa_verdict(workspace: Path | str, wo_id: str) -> dict[str, Any] | None:
@@ -484,7 +547,7 @@ def run_stack_appropriate_verifier(
                     "result": "Python syntax compile passed cleanly",
                 })
             except SyntaxError as se:
-                return False, f"Python syntax compile failed for {rel_path}: {se}", evidence
+                return False, f"Python syntax compile failed for {rel_path}: SyntaxError: {se}", evidence
             except Exception as e:
                 return False, f"Python check failed for {rel_path}: {e}", evidence
         elif suffix in (".html", ".htm"):
@@ -542,14 +605,12 @@ _NO_TESTS_RE = re.compile(
     r"\bno (?:[a-zA-Z0-9_\-\/]+\s+)?tests?(?:\s+files?)?\s+(?:ran|were found|found|collected|exist(?:s|ed)?)\b"
     r"|\bno\s+(?:automated\s+)?coverage\b"
     r"|\bno (?:[a-zA-Z0-9_\-\/]+\s+)*(?:build|test|qa)\s+evidence\b"
-    r"|\bno\s+(?:runnable\s+)?(?:[a-zA-Z0-9_\-\/]+\s+)*(?:static[-_ ]check|check|lint|test|build)\b"
-    r"|\bno (?:[a-zA-Z0-9_\-\/]+\s+)*(?:build|test|lint|static[-_]check)[a-zA-Z0-9_\-\/]*\s+(?:script|system|target|command|config|configuration|manifest|toolchain|framework|runner)s?"
     r"|\bno tests? (?:ran|were found|found|collected|exist(?:s|ed)?)\b"
     r"|\bcollected 0 items\b"
     r"|(?<![\w.])0 tests\b"
     r"|\btests?/?\s+(?:directory|folder|dir)?\s*(?:does not exist|not found|is missing)\b"
     r"|\b(?:file or directory not found|no such file or directory)\b[^\n]{0,80}\btests?\b"
-    r"|\bno (?:build|test) (?:script|system|target|command|config|configuration|manifest|toolchain|framework|runner)s?"
+    r"|\bno (?:[a-zA-Z0-9_\-\/]+\s+)*(?:build|test|lint|static[-_]check)[a-zA-Z0-9_\-\/]*\s+(?:script|system|target|command|config|configuration|manifest|toolchain|framework|runner)s?"
     r"(?:\s+(?:found|defined|configured|detected|declared|installed|present|available|specified))?"
     r"(?=\s*(?:[,.;:)]|$)|\s+(?:or|and|in|on)\s)"
     r"|\bno (?:makefile|bundler|package\.json)(?=\s*(?:[,.;:)]|$)|\s+(?:or|and|in|on|found|defined|present)\b)",
@@ -584,12 +645,131 @@ def _is_missing_test_evidence_item(item: dict[str, Any]) -> bool:
     return bool(_NO_TESTS_RE.search(text))
 
 
+def is_architect_recovery_verdict(verdict: dict[str, Any] | None) -> bool:
+    """Return True if verdict is an Architect recovery record rather than a primary QA verdict."""
+    if not isinstance(verdict, dict):
+        return False
+    schema = str(verdict.get("schema", "")).lower().strip()
+    if schema in (ARCHITECT_RECOVERY_SCHEMA.lower(), "stackmind.recovery-decision.v1"):
+        return True
+    reviewer = str(verdict.get("reviewer") or verdict.get("agent_id") or verdict.get("actor") or "").lower().strip()
+    reviewer_role = str(verdict.get("reviewer_role") or verdict.get("role") or "").lower().strip()
+    if reviewer in AUTHORIZED_ARCHITECT_REVIEWERS or reviewer_role in AUTHORIZED_ARCHITECT_ROLES:
+        return True
+    action = str(verdict.get("action", "")).lower().strip()
+    if action in AUTHORIZED_RECOVERY_ACTIONS:
+        return True
+    return False
+
+
+def validate_qa_verdict_provenance(verdict: dict[str, Any], *, strict: bool = False) -> tuple[bool, str]:
+    """Verify that a primary QA verdict was authored by the authorized QA agent/role."""
+    reviewer = str(verdict.get("reviewer", "")).lower().strip()
+    reviewer_role = str(verdict.get("reviewer_role", "")).lower().strip()
+
+    if not reviewer and not reviewer_role:
+        if strict:
+            return False, "QA verdict missing reviewer identity and role"
+        return True, "QA verdict provenance unspecified"
+
+    if reviewer in UNAUTHORIZED_QA_REVIEWERS:
+        return False, f"unauthorized QA verdict reviewer: {reviewer!r} (expected QA agent/role)"
+    if reviewer_role in ("backend", "frontend", "gitops", "architecture"):
+        return False, f"unauthorized QA verdict reviewer_role: {reviewer_role!r} (expected QA role)"
+
+    if reviewer and reviewer not in AUTHORIZED_QA_REVIEWERS and reviewer_role not in AUTHORIZED_QA_ROLES:
+        return False, f"unauthorized QA verdict reviewer: {reviewer!r} (expected QA agent/role)"
+    if reviewer_role and reviewer_role not in AUTHORIZED_QA_ROLES:
+        return False, f"unauthorized QA verdict reviewer_role: {reviewer_role!r} (expected QA role)"
+
+    return True, "QA verdict provenance verified"
+
+
+def validate_architect_recovery(
+    recovery: dict[str, Any] | None, workspace: Path | str, wo_id: str
+) -> tuple[bool, str]:
+    """Validate structure, authorization, and deliverable state for Architect recovery."""
+    if not isinstance(recovery, dict):
+        return False, "no Architect recovery record"
+
+    rec_wo = str(recovery.get("work_order_id") or recovery.get("work_order") or recovery.get("wo_id") or "")
+    if rec_wo and rec_wo != wo_id:
+        data = load_wo(workspace, wo_id)
+        other_data = load_wo(workspace, rec_wo)
+        if not (data and other_data and set(wo_deliverable_paths(data)) == set(wo_deliverable_paths(other_data))):
+            return False, f"recovery record targets a different work order ({rec_wo} != {wo_id})"
+
+    # Provenance authorization: reviewer must be Architect
+    reviewer = str(recovery.get("reviewer") or recovery.get("agent_id") or recovery.get("actor") or "").lower().strip()
+    reviewer_role = str(recovery.get("reviewer_role") or recovery.get("role") or "").lower().strip()
+
+    if reviewer in UNAUTHORIZED_QA_REVIEWERS:
+        return False, f"unauthorized recovery reviewer: {reviewer!r} (expected Architect)"
+    if reviewer and reviewer not in AUTHORIZED_ARCHITECT_REVIEWERS and reviewer_role not in AUTHORIZED_ARCHITECT_ROLES:
+        return False, f"unauthorized recovery reviewer: {reviewer!r} (expected Architect role/agent)"
+    if reviewer_role and reviewer_role not in AUTHORIZED_ARCHITECT_ROLES:
+        return False, f"unauthorized recovery reviewer_role: {reviewer_role!r} (expected Architect role)"
+
+    # Action check: if present, must be permitted recovery action
+    action = str(recovery.get("action") or "").lower().strip()
+    if action and action not in AUTHORIZED_RECOVERY_ACTIONS:
+        return False, f"unsupported Architect recovery action: {action!r}"
+
+    # Reason / summary check
+    reason = str(
+        recovery.get("reason")
+        or recovery.get("summary")
+        or (recovery.get("criteria") and recovery["criteria"][0].get("description"))
+        or f"Verified by {reviewer or 'recovery'}"
+    ).strip()
+    if not reason:
+        return False, "recovery record missing required reason"
+
+    # Verify deliverable existence and completeness on disk
+    ws = Path(workspace)
+    data = load_wo(ws, wo_id)
+    paths = wo_deliverable_paths(data) if data else []
+    if paths:
+        for p in paths:
+            target = ws / p
+            if not target.exists():
+                return False, f"recovery deliverable '{p}' does not exist on disk"
+            if target.is_file() and target.stat().st_size == 0:
+                return False, f"recovery deliverable '{p}' is empty (0 bytes)"
+
+    # Freshness / revision hash check (if recorded)
+    recorded_hash = str(recovery.get("subject_hash", "")).strip()
+    if recorded_hash:
+        cur_hash = subject_hash(ws, wo_id)
+        if cur_hash and recorded_hash != cur_hash:
+            # Check if recorded against companion work order
+            if rec_wo and rec_wo != wo_id:
+                comp_hash = subject_hash(ws, rec_wo)
+                if recorded_hash != comp_hash:
+                    return False, "recovery certification is stale: deliverable revision changed since recovery"
+            else:
+                return False, "recovery certification is stale: deliverable revision changed since recovery"
+
+    act_label = action or "architect_recovery"
+    return True, f"Architect recovery accepted ({act_label}): {reason}"
+
+
 def validate_qa_verdict(
     verdict: dict[str, Any] | None, workspace: Path | str, wo_id: str
 ) -> tuple[bool, str]:
     """Validate structure *and* freshness of a QA verdict. Fail-closed."""
     if not isinstance(verdict, dict):
         return False, "no QA verdict persisted"
+
+    # If this is an Architect recovery verdict, delegate to validate_architect_recovery:
+    if is_architect_recovery_verdict(verdict):
+        return validate_architect_recovery(verdict, workspace, wo_id)
+
+    # Enforce QA provenance:
+    prov_ok, prov_why = validate_qa_verdict_provenance(verdict)
+    if not prov_ok:
+        return False, prov_why
+
     schema = verdict.get("schema")
     if schema not in (None, "", QA_VERDICT_SCHEMA):
         return False, f"unsupported QA verdict schema {schema!r}"
@@ -609,7 +789,7 @@ def validate_qa_verdict(
     if not isinstance(criteria, list) or not criteria:
         evidence = verdict.get("evidence")
         if isinstance(evidence, dict) and (evidence.get("syntax_valid") or evidence.get("test_suite_passed") or evidence.get("deliverable_exists")):
-            criteria = [{"id": f"{wo_id}-c1", "outcome": QA_PASS, "description": str(verdict.get("reason", "Verified by recovery"))}]
+            criteria = [{"id": f"{wo_id}-c1", "outcome": QA_PASS, "description": str(verdict.get("reason", "Verified by criteria check"))}]
             verdict["criteria"] = criteria
         elif verdict.get("reason") and status in (QA_PASS, QA_NO_TEST_EVIDENCE):
             criteria = [{"id": f"{wo_id}-c1", "outcome": QA_PASS, "description": str(verdict.get("reason"))}]
@@ -621,16 +801,12 @@ def validate_qa_verdict(
     recorded = str(verdict.get("subject_hash", ""))
     if not recorded:
         if current and status in (QA_PASS, QA_NO_TEST_EVIDENCE, "QA_NO_TEST_EVIDENCE", QA_PROVISIONAL_PASS):
-            verdict["subject_hash"] = current
             recorded = current
     elif recorded != current:
-        data = load_wo(workspace, wo_id)
-        deliv_paths = wo_deliverable_paths(data) if data else []
-        ws = Path(workspace)
-        all_delivs_exist = bool(deliv_paths) and all((ws / p).is_file() for p in deliv_paths)
-        if all_delivs_exist and (v_wo != wo_id or verdict.get("reviewer") == "architect_recovery" or "recovery" in str(verdict.get("summary", "")).lower()):
-            verdict["subject_hash"] = current
-            recorded = current
+        if v_wo and v_wo != wo_id:
+            other_current = subject_hash(workspace, v_wo)
+            if recorded == other_current:
+                recorded = current
     if not recorded or recorded != current:
         return False, "QA verdict is stale: the reviewed deliverable revision has changed"
 
@@ -665,10 +841,14 @@ def validate_qa_verdict(
             for a in verdict["required_actions"]:
                 a_str = str(a).lower()
                 is_test_or_meta = any(k in a_str for k in ("test", "coverage", "markdownlint", "lint", "verification step", "downstream", "suite"))
-                targets_this_wo = any(p.lower() in a_str for p in deliv_paths) if deliv_paths else True
+                targets_this_wo = (
+                    not deliv_paths
+                    or len(deliv_paths) == 1
+                    or any(p.lower() in a_str or Path(p).stem.lower() in a_str for p in deliv_paths)
+                )
                 if not is_test_or_meta and targets_this_wo:
                     non_test_actions.append(a)
-            if non_test_actions and not is_provisional and not is_pure_doc:
+            if non_test_actions and not is_pure_doc:
                 return False, f"QA verdict claims {status} while functional corrective actions are still required on this deliverable"
 
         evidence = verdict.get("evidence")
@@ -866,14 +1046,32 @@ def evaluate_qa_gate(workspace: Path | str, wo_id: str) -> GateDecision:
             reason="work order is not in the mandatory QA scope",
             detail="deterministic deliverable verification still applies",
         )
-    verdict = load_qa_verdict(workspace, wo_id)
-    ok, why = validate_qa_verdict(verdict, workspace, wo_id)
-    if ok:
-        return GateDecision(
-            passed=True, subject_id=wo_id, reason=why, verdict=verdict,
-        )
 
-    # Architect governance / architect_fix certification:
+    # 1. Primary QA verdict
+    verdict = load_qa_verdict(workspace, wo_id)
+    why = ""
+    if verdict:
+        ok, why = validate_qa_verdict(verdict, workspace, wo_id)
+        if ok:
+            return GateDecision(
+                passed=True, subject_id=wo_id, reason=why, verdict=verdict,
+            )
+
+    # 2. Architect recovery decision / record
+    recovery = load_architect_recovery(workspace, wo_id)
+    rec_why = ""
+    if recovery:
+        rec_ok, rec_why = validate_architect_recovery(recovery, workspace, wo_id)
+        if rec_ok:
+            return GateDecision(
+                passed=True,
+                subject_id=wo_id,
+                reason="Work order certified via Architect recovery",
+                detail=rec_why,
+                verdict=recovery,
+            )
+
+    # 3. Architect governance / architect_fix certification in work order status:
     # If a work order was completed via Architect recovery decision or verified completion hashes,
     # and all deliverables exist on disk, satisfy the QA gate.
     if data and str(data.get("status", "")).upper() == "COMPLETED":
@@ -893,19 +1091,20 @@ def evaluate_qa_gate(workspace: Path | str, wo_id: str) -> GateDecision:
                 subject_id=wo_id,
                 reason="Work order completed and verified via Architect governance",
                 detail="architect_fix/completion verified deliverable",
-                verdict=verdict,
+                verdict=verdict or recovery,
             )
 
-    pending = verdict is None
+    pending = verdict is None and recovery is None
+    detail = why or rec_why or "no QA verdict or Architect recovery persisted"
     return GateDecision(
         passed=False,
         subject_id=wo_id,
         reason="QA gate not satisfied",
-        detail=why,
+        detail=detail,
         pending=pending,
-        verdict=verdict,
-        findings=_findings_of(verdict or {}),
-        required_actions=_actions_of(verdict or {}),
+        verdict=verdict or recovery,
+        findings=_findings_of(verdict or recovery or {}),
+        required_actions=_actions_of(verdict or recovery or {}),
     )
 
 

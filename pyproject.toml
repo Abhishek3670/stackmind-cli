@@ -65,3 +65,6 @@ select = ["E", "F", "I", "W"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "p1_1: Priority 1.1 test marker",
+]

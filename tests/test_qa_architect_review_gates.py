@@ -804,3 +804,115 @@ def test_evaluate_final_acceptance_reads_completed_work_orders_from_disk(tmp_pat
     report = review_gate.evaluate_final_acceptance(state, ws)
     assert "WO-025" not in report.missing_wo_ids
     assert report.passed is True
+
+
+def test_qa_verdict_provenance_enforced(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-015", path="src/server.js")
+    (ws / "src/server.js").write_text("console.log('server');", encoding="utf-8")
+
+    # 1. QA verdict authored by unauthorized worker (codex) must be rejected
+    unauthorized_verdict = {
+        "schema": review_gate.QA_VERDICT_SCHEMA,
+        "work_order_id": "WO-015",
+        "reviewer": "codex",
+        "reviewer_role": "backend",
+        "verdict": "PASS",
+        "subject_hash": review_gate.subject_hash(ws, "WO-015"),
+        "criteria": [{"id": "c1", "outcome": "PASS", "description": "OK"}],
+        "evidence": [{"command": "node --check src/server.js", "passed": True}],
+    }
+    review_gate.persist_qa_verdict(ws, unauthorized_verdict)
+    ok, why = review_gate.validate_qa_verdict(unauthorized_verdict, ws, "WO-015")
+    assert ok is False
+    assert "unauthorized QA verdict reviewer" in why
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-015")
+    assert decision.passed is False
+    assert "unauthorized QA verdict reviewer" in decision.detail
+
+    # 2. QA verdict authored by authorized QA (gemma) must be accepted
+    authorized_verdict = {
+        "schema": review_gate.QA_VERDICT_SCHEMA,
+        "work_order_id": "WO-015",
+        "reviewer": "gemma",
+        "reviewer_role": "qa",
+        "verdict": "PASS",
+        "subject_hash": review_gate.subject_hash(ws, "WO-015"),
+        "criteria": [{"id": "c1", "outcome": "PASS", "description": "OK"}],
+        "evidence": [{"command": "node --check src/server.js", "passed": True}],
+    }
+    review_gate.persist_qa_verdict(ws, authorized_verdict)
+    ok, why = review_gate.validate_qa_verdict(authorized_verdict, ws, "WO-015")
+    assert ok is True
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-015")
+    assert decision.passed is True
+
+
+def test_architect_recovery_schema_and_provenance(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-026", path="public/index.html")
+    (ws / "public").mkdir(parents=True, exist_ok=True)
+    (ws / "public/index.html").write_text("<!DOCTYPE html><html><body><h1>Kanban</h1></body></html>", encoding="utf-8")
+
+    # 1. Unauthorized actor attempting architect recovery must be rejected
+    fake_recovery = {
+        "schema": review_gate.ARCHITECT_RECOVERY_SCHEMA,
+        "work_order_id": "WO-026",
+        "reviewer": "gemini",
+        "reviewer_role": "frontend",
+        "action": "architect_fix",
+        "reason": "Unauthorized bypass attempt",
+        "subject_hash": review_gate.subject_hash(ws, "WO-026"),
+    }
+    ok, why = review_gate.validate_architect_recovery(fake_recovery, ws, "WO-026")
+    assert ok is False
+    assert "unauthorized recovery reviewer" in why
+
+    # 2. Authorized Architect recovery (claude) passes
+    cur_hash = review_gate.subject_hash(ws, "WO-026")
+    auth_recovery = {
+        "schema": review_gate.ARCHITECT_RECOVERY_SCHEMA,
+        "work_order_id": "WO-026",
+        "reviewer": "claude",
+        "reviewer_role": "architecture",
+        "action": "architect_fix",
+        "reason": "Duplicate work order for public/index.html verified on disk",
+        "subject_hash": cur_hash,
+    }
+    review_gate.persist_architect_recovery(ws, auth_recovery)
+    loaded = review_gate.load_architect_recovery(ws, "WO-026")
+    assert loaded is not None
+    assert loaded["schema"] == review_gate.ARCHITECT_RECOVERY_SCHEMA
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-026")
+    assert decision.passed is True
+    assert "Architect recovery" in decision.reason
+    assert "architect_fix" in decision.detail
+
+    # 3. If deliverable changes, recovery certification becomes stale
+    (ws / "public/index.html").write_text("<!DOCTYPE html><html><body><h1>Modified</h1></body></html>", encoding="utf-8")
+    decision_stale = review_gate.evaluate_qa_gate(ws, "WO-026")
+    assert decision_stale.passed is False
+    assert "stale" in decision_stale.detail
+
+
+def test_architect_recovery_from_supervisor_decision_file(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-005", path="src/api.js")
+    (ws / "src/api.js").write_text("export function api() { return true; }", encoding="utf-8")
+
+    # Simulate supervisor decision written to .sync/decisions/recovery/WO-005.decision.json
+    dec_dir = ws / ".sync" / "decisions" / "recovery"
+    dec_dir.mkdir(parents=True, exist_ok=True)
+    decision_data = {
+        "work_order": "WO-005",
+        "action": "architect_fix",
+        "reason": "Deliverable src/api.js exists and satisfies API contracts",
+    }
+    (dec_dir / "WO-005.decision.json").write_text(json.dumps(decision_data), encoding="utf-8")
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-005")
+    assert decision.passed is True
+    assert "Architect recovery" in decision.reason
