@@ -1666,6 +1666,9 @@ class _ExecutionMixin:
 
         for wo_id in to_remove:
             state.dependency_waits.pop(wo_id, None)
+            state.worker_blockers.pop(wo_id, None)
+            if wo_id in state.blocked_wo_ids:
+                state.blocked_wo_ids.remove(wo_id)
 
         for wo_id in to_invalidate:
             wait_record = state.dependency_waits.pop(wo_id, None)
