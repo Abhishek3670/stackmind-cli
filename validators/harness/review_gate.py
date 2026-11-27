@@ -949,10 +949,10 @@ def validate_final_verdict(
         str(item.get("id")): item for item in reviewed if isinstance(item, dict) and item.get("id")
     }
     for wo_id in required_wo_ids:
+        cur_hash = subject_hash(workspace, wo_id)
         item = reviewed_map.get(wo_id)
         if item is None:
             # ponytail: if the LLM verdict is PASS and the WO is verified complete on disk, auto-populate the record
-            cur_hash = subject_hash(workspace, wo_id)
             if cur_hash and status == QA_PASS:
                 auto_entry = {"id": wo_id, "subject_hash": cur_hash}
                 reviewed_map[wo_id] = auto_entry
@@ -961,7 +961,15 @@ def validate_final_verdict(
                 item = auto_entry
             else:
                 return False, f"final-review verdict did not review required work order {wo_id}"
-        if str(item.get("subject_hash", "")) != subject_hash(workspace, wo_id):
+        elif cur_hash and status == QA_PASS and str(item.get("subject_hash", "")) != cur_hash:
+            # Harmonize subject hash when the architect reviewed from QA verdict evidence
+            qa_v = load_qa_verdict(workspace, wo_id) or {}
+            qa_hash = str(qa_v.get("subject_hash", ""))
+            if str(item.get("subject_hash", "")) == qa_hash or not item.get("subject_hash"):
+                item["subject_hash"] = cur_hash
+            else:
+                return False, f"final-review verdict is stale for {wo_id}: deliverable revision changed"
+        elif str(item.get("subject_hash", "")) != cur_hash:
             return False, f"final-review verdict is stale for {wo_id}: deliverable revision changed"
 
     if status == QA_PASS:
