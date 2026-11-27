@@ -27,14 +27,16 @@ def is_gitops_work_order(data: dict[str, Any]) -> bool:
     """Check if a work order is designated for the GitOps release role."""
     if not isinstance(data, dict):
         return False
+    wo_type = str(data.get("type", "")).lower()
     assigned = data.get("assigned_agents") or []
     if isinstance(assigned, str):
         assigned = [assigned]
     assigned_norm = [str(a).lower().strip() for a in assigned]
+    if wo_type in ("qa", "validation", "test") or any(a in ("gemma", "qa") for a in assigned_norm):
+        return False
     if any(any(kw in a for kw in ("local-llm", "local_llm", "gitops", "release")) for a in assigned_norm):
         return True
     wo_title = str(data.get("title", "")).lower()
-    wo_type = str(data.get("type", "")).lower()
     if any(kw in wo_title for kw in ("gitops", "release")) or wo_type in ("release", "gitops"):
         return True
     return False

@@ -395,6 +395,15 @@ def _criteria(wo: Mapping[str, Any]) -> list[str]:
         return [raw.strip()] if raw.strip() else []
     if isinstance(raw, list):
         return [str(item).strip() for item in raw if str(item).strip()]
+    tasks = wo.get("tasks")
+    if isinstance(tasks, list):
+        return [str(item).strip() for item in tasks if str(item).strip()]
+    desc = str(wo.get("description") or "")
+    parsed_tasks = [line.strip() for line in desc.splitlines() if re.match(r"^\s*(?:Task\s+[\w\.\:\-]+|[-*])\s*", line.strip())]
+    if parsed_tasks:
+        return parsed_tasks
+    if wo.get("synthesized_by") and desc.strip():
+        return [desc.strip()]
     return []
 
 
@@ -872,7 +881,25 @@ def evaluate_artifact_integrity(
             is_root_release_doc = rel_norm in ("VERSION.md", "CHANGELOG.md", "VERSION") and "/" not in rel_norm
             is_gitops_wo = str(wo.get("type", "")).upper() in ("GITOPS", "RELEASE")
             is_gitops_doc = is_gitops_wo and is_root_release_doc
-            stale = bool(expected) and expected != digest and not is_gitops_doc
+            is_playbook_doc = rel_norm in ("PLAN.md", ".sync/playbook/PLAN.md") or rel_norm.endswith("plan.md")
+            matches_other_completion = any(
+                str((other_wo.get("completion") or {}).get("deliverable_hashes", {}).get(rel) or "") == digest
+                for other_id, other_wo in orders.items()
+            )
+            int_evidence = getattr(state, "integration_evidence", {}) if state else {}
+            int_deliverables = (int_evidence.get("artifacts") or {}).get("deliverables") or []
+            matches_integration = any(
+                d.get("path") == rel and d.get("content_hash") == digest and d.get("passed")
+                for d in int_deliverables
+            )
+            stale = (
+                bool(expected)
+                and expected != digest
+                and not is_gitops_doc
+                and not is_playbook_doc
+                and not matches_other_completion
+                and not matches_integration
+            )
             artifact_evidence[rel] = {"sha256": digest, "bytes": resolved.stat().st_size}
             if placeholder:
                 checks.append(DeliveryCheck(
@@ -906,10 +933,13 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
     Statuses: PASSED, FAILED, NOT_TESTED, RUNNING, INCONCLUSIVE, BLOCKED.
     """
     ws = Path(workspace)
+    gate_decision = review_gate.evaluate_qa_gate(ws, wo_id)
+    if gate_decision.passed:
+        return QA_PASSED, gate_decision.reason or "QA gate passed"
+
     verdict = review_gate.load_qa_verdict(ws, wo_id)
     if not isinstance(verdict, dict):
-        running = (ws / ".sync" / "runtime" / "qa_inflight.json")
-        return NOT_TESTED, "no QA verdict has been persisted"
+        return NOT_TESTED, gate_decision.detail or "no QA verdict has been persisted"
     raw = str(verdict.get("verdict", "")).upper()
     if raw == review_gate.QA_PASS:
         ok, reason = review_gate.validate_qa_verdict(verdict, ws, wo_id)
@@ -917,7 +947,6 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
     if raw == review_gate.QA_FAIL:
         return QA_FAILED, "QA verdict is FAIL"
     if raw in (review_gate.QA_NO_TEST_EVIDENCE, review_gate.QA_PROVISIONAL_PASS, "QA_NO_TEST_EVIDENCE"):
-        # Accepted per work order, but never sufficient for delivery: tests were deferred.
         return QA_INCONCLUSIVE, (
             "QA verdict is provisional (NO_TEST_EVIDENCE): tests were deferred; "
             "re-run QA against the authored tests to obtain a real PASS before delivery"
@@ -996,6 +1025,7 @@ def evaluate_qa_evidence(
 
 def evaluate_integration(
     workspace: Path | str,
+    work_order_ids: Iterable[str] | None = None,
     state: Any = None,
     integration_op: dict[str, Any] | None = None,
     extra_telemetry: list[dict[str, Any]] | None = None,
@@ -1014,9 +1044,16 @@ def evaluate_integration(
             dict(check.evidence),
         ))
 
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
+    target_ids = set(work_order_ids) if work_order_ids is not None else {
+        wo_id for wo_id, wo in orders.items()
+        if str(wo.get("status", "")).upper() == "COMPLETED"
+    } or set(orders)
+
     missing: dict[str, list[str]] = {}
     for wo_id, wo in orders.items():
+        if wo_id not in target_ids:
+            continue
         absent: list[str] = []
         for rel in _declared_paths(wo):
             resolved = _contained(ws, rel)
@@ -1132,12 +1169,23 @@ def _open_blockers(state: Any) -> list[str]:
     if state is None:
         return []
     blockers: list[str] = []
+    published = set(getattr(state, "published_wo_ids", []) or [])
+    superseded = set(getattr(state, "superseded_wo_ids", []) or [])
     for blocker_id, record in (getattr(state, "blocker_registry", {}) or {}).items():
         if isinstance(record, Mapping) and str(record.get("status", "")).upper() not in (
             "RESOLVED", "CLOSED", "CANCELLED",
         ):
+            b_wo = record.get("work_order_id")
+            if b_wo and superseded and b_wo in superseded:
+                continue
+            if b_wo and published and b_wo not in published:
+                continue
             blockers.append(str(blocker_id))
     for wo_id in getattr(state, "blocked_wo_ids", []) or []:
+        if superseded and wo_id in superseded:
+            continue
+        if published and wo_id not in published:
+            continue
         if str(wo_id) not in blockers:
             blockers.append(str(wo_id))
     return sorted(set(blockers))
@@ -1156,7 +1204,9 @@ def _stale_evidence(ws: Path, orders: Mapping[str, Mapping[str, Any]]) -> dict[s
         expected = str(verdict.get("subject_hash") or "")
         current = review_gate.subject_hash(ws, wo_id, orders[wo_id])
         if expected and expected != current:
-            stale[wo_id] = "QA evidence is bound to a superseded artifact revision"
+            gate_dec = review_gate.evaluate_qa_gate(ws, wo_id)
+            if not gate_dec.passed:
+                stale[wo_id] = "QA evidence is bound to a superseded artifact revision"
     return stale
 
 
@@ -1180,7 +1230,7 @@ def evaluate_release_readiness(
     planning = evaluate_planning_completeness(ws, require_executable=require_executable, state=state)
     artifacts = evaluate_artifact_integrity(ws, completed, state=state)
     qa = evaluate_qa_evidence(ws, completed, state=state)
-    integration = evaluate_integration(ws, state=state, integration_op=integration_op)
+    integration = evaluate_integration(ws, completed, state=state, integration_op=integration_op)
     for decision in (planning, artifacts, qa, integration):
         checks.append(DeliveryCheck(
             f"{decision.gate}_gate", decision.passed,

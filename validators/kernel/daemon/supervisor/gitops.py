@@ -601,18 +601,19 @@ class _GitopsMixin:
                             continue
                 if isinstance(data, dict):
                     assigned = data.get("assigned_agents", [])
-                    is_gitops = False
-                    if isinstance(assigned, list):
-                        is_gitops = any(
-                            any(kw in str(a).lower().strip() for kw in ("local-llm", "local_llm", "gitops", "release"))
-                            for a in assigned
-                        )
-                    elif isinstance(assigned, str):
-                        is_gitops = any(kw in str(assigned).lower().strip() for kw in ("local-llm", "local_llm", "gitops", "release"))
-                    
+                    assigned_list = assigned if isinstance(assigned, list) else [assigned]
+                    assigned_norm = [str(a).lower().strip() for a in assigned_list]
                     wo_title = str(data.get("title", "")).lower()
                     wo_type = str(data.get("type", "")).lower()
-                    if any(kw in wo_title for kw in ("gitops", "release")) or wo_type in ("release", "gitops"):
+
+                    # QA and validation tasks must never be classified as GitOps release tasks
+                    if wo_type in ("qa", "validation", "test") or any(a in ("gemma", "qa") for a in assigned_norm):
+                        continue
+
+                    is_gitops = False
+                    if any(any(kw in a for kw in ("local-llm", "local_llm", "gitops")) for a in assigned_norm):
+                        is_gitops = True
+                    elif any(kw in wo_title for kw in ("gitops", "release")) or wo_type in ("release", "gitops"):
                         is_gitops = True
 
                     if is_gitops:

@@ -188,6 +188,11 @@ def is_qa_work_order(data: dict[str, Any]) -> bool:
 
 
 def is_gitops_work_order(data: dict[str, Any]) -> bool:
+    if not isinstance(data, dict):
+        return False
+    wo_type = str(data.get("type", "")).lower()
+    if wo_type in ("qa", "validation", "test"):
+        return False
     if str(data.get("role", "")).lower().strip() == "gitops":
         return True
     return any(role_for_agent(a) == "gitops" for a in wo_agents(data))
