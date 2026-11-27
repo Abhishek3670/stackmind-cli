@@ -3748,20 +3748,21 @@ class SessionManager:
 
                 # Autonomous Multi-Agent Dispatch from Architect (Hybrid Pattern)
                 triggered_goal = res_meta.get("triggered_goal") or res_payload.get("triggered_goal")
-                if triggered_goal and isinstance(triggered_goal, dict) and triggered_goal.get("goal"):
-                    goal_text = str(triggered_goal["goal"]).strip()
-                    if goal_text:
-                        self.events.publish(
-                            "goal.auto_triggered",
-                            session_id,
-                            goal=goal_text,
-                            parent_operation_id=operation_id,
-                            triggered_by=agent,
-                        )
-                        try:
-                            self.start_turn(session_id, f":goal {goal_text}", is_goal=True)
-                        except Exception as e:
-                            self.events.publish("error", session_id, message=f"Failed to auto-trigger goal: {e}")
+                if triggered_goal and isinstance(triggered_goal, dict):
+                    goal_text = str(triggered_goal.get("goal") or "").strip()
+                    if not goal_text:
+                        goal_text = "Deliver approved work orders"
+                    self.events.publish(
+                        "goal.auto_triggered",
+                        session_id,
+                        goal=goal_text,
+                        parent_operation_id=operation_id,
+                        triggered_by=agent,
+                    )
+                    try:
+                        self.start_turn(session_id, f":goal {goal_text}", is_goal=True)
+                    except Exception as e:
+                        self.events.publish("error", session_id, message=f"Failed to auto-trigger goal: {e}")
 
                 delegated_tasks = res_meta.get("delegated_tasks") or res_payload.get("delegated_tasks") or []
                 if isinstance(delegated_tasks, dict):

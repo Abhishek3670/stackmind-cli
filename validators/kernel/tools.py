@@ -3908,8 +3908,21 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, f"Dispatched to {agent_name}")
         return {"dispatched": True, "path": str(dispatch_path.relative_to(self.workspace.root))}
 
-    def trigger_goal(self, goal: str, rationale: str = "") -> dict[str, Any]:
-        clean_goal = str(goal).strip()
+    def trigger_goal(self, goal: str = "", rationale: str = "") -> dict[str, Any]:
+        clean_goal = str(goal or "").strip()
+        if not clean_goal:
+            try:
+                ws_root = getattr(getattr(self, "workspace", None), "root", None)
+                if ws_root and (ws_root / ".sync" / "playbook" / "PLAN.md").is_file():
+                    plan_text = (ws_root / ".sync" / "playbook" / "PLAN.md").read_text(encoding="utf-8")
+                    for line in plan_text.splitlines():
+                        if line.startswith("# "):
+                            clean_goal = line.lstrip("# ").strip()
+                            break
+            except Exception:
+                pass
+            if not clean_goal:
+                clean_goal = "Deliver approved work orders"
         record = self._authorize(OperationType.TRIGGER_GOAL, "workspace/goal")
         if not record.authorized:
             raise PermissionError(record.reason)

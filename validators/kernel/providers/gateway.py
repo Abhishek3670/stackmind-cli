@@ -2319,8 +2319,8 @@ class ProviderGateway:
                         kwargs[param_name] = args.get("version")
                     elif param_name == "entry" and any(k in args for k in ("changelog", "text", "content")):
                         kwargs[param_name] = args.get("changelog") or args.get("text") or args.get("content")
-                    elif param_name == "goal" and any(k in args for k in ("prompt", "description", "task", "text")):
-                        kwargs[param_name] = args.get("goal") or args.get("prompt") or args.get("description") or args.get("task") or args.get("text")
+                    elif param_name == "goal":
+                        kwargs[param_name] = args.get("goal") or args.get("prompt") or args.get("description") or args.get("task") or args.get("text") or ""
                     elif param_name == "target_agent" and any(k in args for k in ("agent", "agent_name", "role", "target")):
                         kwargs[param_name] = args.get("target_agent") or args.get("agent") or args.get("agent_name") or args.get("role") or args.get("target")
                     elif param_name == "target_files" and any(k in args for k in ("files", "target_file", "file", "paths")):
