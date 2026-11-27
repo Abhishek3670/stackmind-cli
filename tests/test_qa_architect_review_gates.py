@@ -7,8 +7,11 @@ operations, exactly like the existing SDP-FIX-006 harness tests do.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
 from validators.harness import review_gate
@@ -710,3 +713,94 @@ def test_end_to_end_mandatory_gates(tmp_path: Path) -> None:
     state.phase = Phase.COMPLETE
     assert sup._advance_complete(state) in (AdvanceResult.TRANSITIONED, AdvanceResult.FAILED)
     assert state.phase in (Phase.FINAL_REVIEW, Phase.FAILED)
+
+
+def test_qa_verdict_alternate_locations_and_recovery(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-002", path="src/client.js")
+    (ws / "src/client.js").write_text("console.log('client');", encoding="utf-8")
+
+    # 1. Test alternate path: .sync/qa/verdicts/
+    alt_qa_dir = ws / ".sync" / "qa" / "verdicts"
+    alt_qa_dir.mkdir(parents=True, exist_ok=True)
+    alt_verdict = {
+        "work_order_id": "WO-002",
+        "verdict": "PASS",
+        "evidence": {"syntax_valid": True, "deliverable_exists": True},
+        "reason": "Recovery repair verified client.js",
+    }
+    (alt_qa_dir / "WO-002.json").write_text(json.dumps(alt_verdict), encoding="utf-8")
+
+    loaded = review_gate.load_qa_verdict(ws, "WO-002")
+    assert loaded is not None
+    assert loaded["work_order_id"] == "WO-002"
+    ok, why = review_gate.validate_qa_verdict(loaded, ws, "WO-002")
+    assert ok, why
+
+    # 2. Test recovery path: .sync/reviews/qa/{wo_id}-recovery*.json
+    write_wo(ws, wo_id="WO-003", path="src/ui.html")
+    (ws / "src/ui.html").write_text("<div>UI</div>", encoding="utf-8")
+    qa_dir = ws / ".sync" / "reviews" / "qa"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    rec_verdict = {
+        "work_order_id": "WO-003",
+        "reviewer": "architect_recovery",
+        "verdict": "PASS",
+        "criteria": [{"id": "c1", "outcome": "PASS", "description": "UI verified"}],
+        "evidence": [{"command": "check:html", "passed": True}],
+    }
+    (qa_dir / "WO-003-recovery-20261127.json").write_text(json.dumps(rec_verdict), encoding="utf-8")
+
+    loaded_rec = review_gate.load_qa_verdict(ws, "WO-003")
+    assert loaded_rec is not None
+    ok_rec, why_rec = review_gate.validate_qa_verdict(loaded_rec, ws, "WO-003")
+    assert ok_rec, why_rec
+
+
+def test_architect_governance_satisfies_qa_gate(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    (ws / "src/app.js").write_text("console.log('app');", encoding="utf-8")
+    comp_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    wo_data = {
+        "id": "WO-010",
+        "type": "FEATURE",
+        "status": "COMPLETED",
+        "deliverable": {"path": "src/app.js", "type": "code"},
+        "amendments": [{"reason": "Applied architect_fix recovery decision", "revision": 2}],
+        "completion": {"deliverable_hashes": {"src/app.js": "some-hash"}},
+    }
+    (comp_dir / "WO-010.yaml").write_text(yaml.safe_dump(wo_data), encoding="utf-8")
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-010")
+    assert decision.passed is True
+    assert "Architect governance" in decision.reason
+
+
+def test_evaluate_final_acceptance_reads_completed_work_orders_from_disk(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    (ws / "src/mod.js").write_text("export const x = 1;", encoding="utf-8")
+    comp_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    wo_data = {
+        "id": "WO-025",
+        "type": "FEATURE",
+        "status": "COMPLETED",
+        "deliverable": {"path": "src/mod.js", "type": "code"},
+        "completion": {"deliverable_hashes": {"src/mod.js": "hash"}},
+    }
+    (comp_dir / "WO-025.yaml").write_text(yaml.safe_dump(wo_data), encoding="utf-8")
+
+    from types import SimpleNamespace
+    state = SimpleNamespace(
+        workspace=str(ws),
+        plan_id="PLAN-001",
+        completed_wo_ids=[],  # Memory is empty (simulating daemon restart before re-population)
+        worker_wo_ids=["WO-025"],
+        blocked_wo_ids=[],
+        published_wo_ids=[],
+        integration_evidence={"passed": True},
+    )
+    report = review_gate.evaluate_final_acceptance(state, ws)
+    assert "WO-025" not in report.missing_wo_ids
+    assert report.passed is True

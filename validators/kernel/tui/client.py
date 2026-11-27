@@ -187,7 +187,7 @@ class DaemonClient:
         tok = auth_token or self.auth_token
         if tok is not None:
             params["auth_token"] = tok
-        return self.call("run.resume", **params)
+        return self.call("run.resume", timeout=45.0, **params)
 
     def approve(self, session_id: str, approved: bool, reason: str = "") -> dict[str, Any]:
         return self.call(
