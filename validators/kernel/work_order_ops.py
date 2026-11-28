@@ -932,23 +932,13 @@ class WorkOrderGraph:
                 role = str(agents[0]) if agents else ""
 
                 raw_deps = data.get("dependencies")
-                deps: list[str] = []
-                if isinstance(raw_deps, list):
-                    deps = [str(d).strip() for d in raw_deps if str(d).strip()]
+                deps = [str(d).strip() for d in raw_deps if str(d).strip()] if isinstance(raw_deps, list) else []
 
-                deliv = data.get("deliverable")
-                deliv_path = None
-                deliv_type = None
-                if isinstance(deliv, dict):
-                    deliv_path = deliv.get("path")
-                    deliv_type = deliv.get("type")
-                elif isinstance(data.get("deliverables"), list) and data["deliverables"]:
-                    first = data["deliverables"][0]
-                    if isinstance(first, dict):
-                        deliv_path = first.get("path")
-                        deliv_type = first.get("type")
+                # ponytail: compact deliverable spec extraction
+                deliv = data.get("deliverable") or (data.get("deliverables") or [None])[0]
+                deliv_path = deliv.get("path") if isinstance(deliv, dict) else None
+                deliv_type = deliv.get("type") if isinstance(deliv, dict) else None
 
-                rev = 1
                 try:
                     rev = int(data.get("revision", 1))
                 except (ValueError, TypeError):
@@ -981,43 +971,31 @@ class WorkOrderGraph:
         # Build dependents (out-edges)
         for wo_id, node in graph.nodes.items():
             for dep_id in node.dependencies:
-                if dep_id in graph.nodes:
-                    if wo_id not in graph.nodes[dep_id].dependents:
-                        graph.nodes[dep_id].dependents.append(wo_id)
+                if dep_id in graph.nodes and wo_id not in graph.nodes[dep_id].dependents:
+                    graph.nodes[dep_id].dependents.append(wo_id)
 
         return graph
 
     def ready_nodes(self) -> list[str]:
         """Return active/blocked work orders whose dependencies are all completed."""
-        ready: list[str] = []
-        for wo_id, node in sorted(self.nodes.items()):
-            if node.bucket not in ("ACTIVE", "BLOCKED") or node.is_terminal:
-                continue
-            all_satisfied = True
-            for dep_id in node.dependencies:
-                dep_node = self.nodes.get(dep_id)
-                if not dep_node or not dep_node.is_completed:
-                    all_satisfied = False
-                    break
-            if all_satisfied:
-                ready.append(wo_id)
-        return ready
+        # ponytail: single-pass generator filtering ready nodes
+        return [
+            wo_id for wo_id, node in sorted(self.nodes.items())
+            if node.bucket in ("ACTIVE", "BLOCKED") and not node.is_terminal
+            and all(self.nodes.get(d) and self.nodes[d].is_completed for d in node.dependencies)
+        ]
 
     def find_superseder(self, cancelled_id: str) -> str | None:
         """Find the superseding work order if declared or discoverable."""
         node = self.nodes.get(cancelled_id)
         if not node:
             return None
-        cand = node.data.get("superseded_by")
-        if cand and str(cand).strip() in self.nodes:
-            return str(cand).strip()
+        cand = str(node.data.get("superseded_by") or "").strip().upper()
+        if cand and cand in self.nodes:
+            return cand
         reason = str(node.data.get("cancellation_reason") or node.data.get("error") or "")
         m = re.search(r'(?:superseded|replaced)\s+by\s+(?:completed\s+)?(WO-\d+)', reason, re.I)
-        if m:
-            cand = m.group(1).upper()
-            if cand in self.nodes:
-                return cand
-        return None
+        return m.group(1).upper() if m and m.group(1).upper() in self.nodes else None
 
     def would_create_cycle(self, src: str, candidate: str) -> bool:
         """Check if adding edge src -> candidate creates a cycle in current dependencies."""
@@ -1126,6 +1104,10 @@ class WorkOrderGraph:
                     })
                 durable_write_yaml(node.path, node.data)
                 healed_ids.append(wo_id)
+
+        # ponytail: skip disk and index updates if graph is already clean
+        if not healed_ids:
+            return []
 
         # Re-link dependents
         for wo_id, node in self.nodes.items():
