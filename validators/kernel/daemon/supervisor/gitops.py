@@ -61,7 +61,9 @@ class _GitopsMixin:
         # pass the accumulated test/integration evidence through the same path
         # the evaluator consumes.
         ws = Path(state.workspace)
-        has_release_docs = ((ws / "VERSION.md").is_file() or (ws / "VERSION").is_file()) and (ws / "CHANGELOG.md").is_file()
+        readme_file = ws / "README.md"
+        readme_ok = readme_file.is_file() and len(readme_file.read_text(encoding="utf-8", errors="ignore").strip()) > 30
+        has_release_docs = ((ws / "VERSION.md").is_file() or (ws / "VERSION").is_file()) and (ws / "CHANGELOG.md").is_file() and readme_ok
         if not state.gitops_operation_id and has_release_docs:
             return self._finalize_gitops_release(state, ws, integration_op=integration_op)
 
@@ -105,7 +107,7 @@ class _GitopsMixin:
                                 c_data = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
                                 if isinstance(c_data, dict):
                                     budget = c_data.setdefault("budget", {})
-                                    needed = max(2, observed_count)
+                                    needed = max(3, observed_count)
                                     current = budget.get("max_files_touched")
                                     if not isinstance(current, int) or current < needed:
                                         budget["max_files_touched"] = needed
@@ -215,21 +217,24 @@ class _GitopsMixin:
                                     updated = True
                             budget = c_data.setdefault("budget", {})
                             current_budget = budget.get("max_files_touched")
-                            if not isinstance(current_budget, int) or current_budget < 2:
-                                budget["max_files_touched"] = 2
+                            if not isinstance(current_budget, int) or current_budget < 3:
+                                budget["max_files_touched"] = 3
                                 updated = True
                             if updated:
                                 contract_file.write_text(yaml.safe_dump(c_data, sort_keys=False), encoding="utf-8")
                     except Exception:
                         pass
 
+            deliverables = self._collect_completed_deliverables(state, ws)
+            deliv_summary = ", ".join(f"`{d}`" for d in deliverables) if deliverables else "verified deliverables"
             gitops_prompt = (
                 "All implementation work orders are complete, QA-approved, and integration-reviewed.\n\n"
                 "As GitOps Release Lead, finalize the release documentation:\n"
-                "1. Write VERSION.md with version '0.1.0'.\n"
-                "2. Write CHANGELOG.md summarizing the completed deliverables and the release.\n"
-                "3. Ensure deployment manifests (e.g. docker-compose.yml, Dockerfile) contain NO hardcoded passwords, secrets, or keys — use environment variables (e.g. '${POSTGRES_PASSWORD:-postgres}') or placeholder values (e.g. 'dev_password', 'change-me').\n"
-                "4. Return the final HarnessDecision JSON with status 'completed'. Do not run git commands; the supervisor creates the release commit automatically."
+                "1. Write VERSION.md with version '0.1.0' (or appropriate semantic version).\n"
+                "2. Write CHANGELOG.md summarizing the completed milestones and verified deliverables.\n"
+                f"3. Write or update README.md documenting the project overview, verified deliverables ({deliv_summary}), prerequisites, and accurate execution/test instructions based on actual files.\n"
+                "4. Ensure deployment manifests (e.g. docker-compose.yml, Dockerfile) contain NO hardcoded passwords, secrets, or keys — use environment variables (e.g. '${POSTGRES_PASSWORD:-postgres}') or placeholder values (e.g. 'dev_password', 'change-me').\n"
+                "5. Return the final HarnessDecision JSON with status 'completed'. Do not run git commands; the supervisor creates the release commit automatically."
             )
             feedback = getattr(state, "gitops_feedback", None)
             if feedback:
@@ -443,17 +448,22 @@ class _GitopsMixin:
 
         clearing release packaging blockers and boilerplate templates autonomously.
         """
+        import re
         goal = state.product_goal or "Product delivery"
+        clean_goal = re.sub(r"^:\w+\s*", "", goal).strip() if goal else "Product delivery"
         version = "0.1.0"
+        raw_version = ""
         v_file = ws / "VERSION.md"
         if not v_file.is_file():
             v_file = ws / "VERSION"
         if v_file.is_file():
             try:
-                version = v_file.read_text(encoding="utf-8").strip() or version
+                raw_version = v_file.read_text(encoding="utf-8").strip()
             except Exception:
                 pass
-        else:
+        v_match = re.search(r"\b(\d+\.\d+\.\d+)\b", raw_version)
+        version = v_match.group(1) if v_match else (raw_version.splitlines()[-1].strip() if raw_version else "0.1.0")
+        if not (ws / "VERSION").is_file():
             try:
                 (ws / "VERSION").write_text(f"{version}\n", encoding="utf-8")
             except Exception:
@@ -476,7 +486,7 @@ class _GitopsMixin:
 
         if f"[{version}]" not in changelog_content:
             deliverables = self._collect_completed_deliverables(state, ws)
-            added_lines = [f"- Initial {version} release for product goal: {goal}"]
+            added_lines = [f"- Initial {version} release for product goal: {clean_goal}"]
             for d in deliverables:
                 added_lines.append(f"- Verified component deliverable: `{d}`")
             for wo_id in state.completed_wo_ids:
@@ -516,17 +526,33 @@ class _GitopsMixin:
             or "TODO: Add project description" in readme_content
             or "scaffold template" in readme_content.lower()
             or "# clean_test" in readme_content
+            or readme_content.startswith("# :goal")
         )
 
         if is_boilerplate:
             deliverables = self._collect_completed_deliverables(state, ws)
             deliv_list = "\n".join(f"- `{d}`" for d in deliverables) if deliverables else "- Core application modules"
-            first_line = goal.splitlines()[0].strip() if goal else "Application"
+            first_line = clean_goal.splitlines()[0].strip() if clean_goal else "Application"
+            
+            # Detect actual application runner
+            if (ws / "src" / "backend.py").is_file():
+                run_cmd = "python src/backend.py"
+            elif (ws / "app.py").is_file():
+                run_cmd = "python app.py"
+            elif (ws / "main.py").is_file():
+                run_cmd = "python main.py"
+            elif (ws / "server" / "app.py").is_file():
+                run_cmd = "python server/app.py"
+            elif (ws / "index.html").is_file():
+                run_cmd = "# Open index.html directly in a browser"
+            else:
+                run_cmd = "python src/backend.py"
+
             readme_text = (
                 f"# {first_line}\n\n"
                 f"**Version**: {version}\n\n"
                 f"## Overview\n\n"
-                f"{goal}\n\n"
+                f"{clean_goal}\n\n"
                 f"## Architecture & Verified Deliverables\n\n"
                 f"The following application components have been integrated and verified by QA:\n\n"
                 f"{deliv_list}\n\n"
@@ -537,8 +563,8 @@ class _GitopsMixin:
                 f"### Running the Application\n"
                 f"Follow the execution guide for the verified deliverables:\n"
                 f"```bash\n"
-                f"# Run backend service (if present)\n"
-                f"python server/app.py\n\n"
+                f"# Run application service\n"
+                f"{run_cmd}\n\n"
                 f"# Or open index.html directly in a browser\n"
                 f"```\n\n"
                 f"### Running Tests\n"
@@ -563,7 +589,7 @@ class _GitopsMixin:
                             hashes = wo_data["completion"].setdefault("deliverable_hashes", {})
                             declared_deliv = wo_data.get("deliverable")
                             deliv_path = str(declared_deliv.get("path", "")).replace("\\", "/").strip().lstrip("./") if isinstance(declared_deliv, dict) else ""
-                            allowed_docs = {"VERSION.md", "CHANGELOG.md", "VERSION"}
+                            allowed_docs = {"VERSION.md", "CHANGELOG.md", "VERSION", "README.md"}
                             target_docs = [deliv_path] if deliv_path in allowed_docs else list(allowed_docs)
                             for doc in target_docs:
                                 doc_p = ws / doc

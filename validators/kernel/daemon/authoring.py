@@ -430,7 +430,7 @@ def determine_assigned_agent(
         return "gemini", "frontend"
 
     # GitOps checks
-    if re.search(r"\b(?:release|git|deploy|packaging|version|gitops|changelog)\b", combined):
+    if re.search(r"\b(?:release|git|deploy|packaging|version|gitops|changelog|readme)\b", combined):
         return "local-llm", "gitops"
 
     # Implementation / backend logic belongs to Codex (even if tasks include unit tests)
@@ -1295,12 +1295,12 @@ def synthesize_child_work_orders(
         else:
             implementation_estimate = dict(implementation_estimate)
         if primary_agent in ("local-llm", "gitops") and implementation_estimate:
-            # The release flow always writes the release documentation pair.
-            for rel in ("VERSION.md", "CHANGELOG.md"):
+            # The release flow always writes release documentation deliverables.
+            for rel in ("VERSION.md", "CHANGELOG.md", "README.md"):
                 if rel not in implementation_estimate["expected_files"]:
                     implementation_estimate["expected_files"].append(rel)
-            implementation_estimate["max_files_touched"] = len(
-                implementation_estimate["expected_files"]
+            implementation_estimate["max_files_touched"] = max(
+                3, len(implementation_estimate["expected_files"])
             )
 
         # Resolve skills: preserve Architect's explicit designation if provided,
@@ -2409,10 +2409,10 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                         stack=tech_stack,
                     )
                     if primary_agent in ("local-llm", "gitops") and impl_est:
-                        for rel in ("VERSION.md", "CHANGELOG.md"):
+                        for rel in ("VERSION.md", "CHANGELOG.md", "README.md"):
                             if rel not in impl_est["expected_files"]:
                                 impl_est["expected_files"].append(rel)
-                        impl_est["max_files_touched"] = len(impl_est["expected_files"])
+                        impl_est["max_files_touched"] = max(3, len(impl_est["expected_files"]))
 
                     resolved_skills = select_skills_for_task(
                         title=w_title,
