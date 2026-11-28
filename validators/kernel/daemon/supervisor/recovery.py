@@ -231,7 +231,12 @@ class _RecoveryMixin:
                     return AdvanceResult.TRANSITIONED
                 else:
                     # Deliverable was not directly authored on disk (e.g. delegated to worker or work order amended)
-                    # Re-discover worker work orders (including any newly delegated ones)
+                    # Reconcile surviving work orders (pruning cancelled dependencies) and rediscover
+                    try:
+                        from ..authoring import reconcile_active_work_orders_with_plan
+                        reconcile_active_work_orders_with_plan(ws)
+                    except Exception:
+                        pass
                     self._discover_worker_wos(state)
                     gate_result = self._run_readiness_gate(state, ws)
                     relevant_wos = {str(wo_id)} | set(str(w) for w in state.repair_context.get("replacement_work_orders") or ())
@@ -821,8 +826,8 @@ class _RecoveryMixin:
                 if action == "create_dependency_work_order" else ""
             )
             + ("\nDo not modify unrelated work orders or contracts.\n" if action in ("architect_fix", "resolve_blocker") else "\nDo not modify unrelated work orders, contracts, or application code.\n")
-            + "Return the final HarnessDecision JSON with status 'completed' and modified_files "
-            "listing every file you wrote."
+            + "Return the final HarnessDecision JSON in your response text with status 'completed' and modified_files "
+            "listing every file you wrote. Do NOT write a .harness_decision.json file to disk."
         )
 
     def _authoring_repair_prompt(self, state: RunState) -> str:
@@ -957,8 +962,8 @@ class _RecoveryMixin:
             f"4. Every code deliverable must declare a `test_plan` mapping it to test "
             f"artifact(s) (e.g. tests/test_<stem>.py, or a consolidated suite listing "
             f"the sources it covers).\n"
-            f"5. Return the final HarnessDecision JSON with status 'completed' and modified_files "
-            f"listing the files you wrote."
+            f"5. Return the final HarnessDecision JSON in your response text with status 'completed' and modified_files "
+            f"listing the files you wrote. Do NOT write a .harness_decision.json file to disk."
         )
 
     def _architect_turn(
