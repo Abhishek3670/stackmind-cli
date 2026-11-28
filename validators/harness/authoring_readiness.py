@@ -681,6 +681,11 @@ def validate_authoring_readiness(
     validation findings.  Only unexpected I/O problems degrade gracefully.
     """
     ws = Path(workspace)
+    try:
+        from validators.kernel.work_order_ops import heal_work_order_graph
+        heal_work_order_graph(ws)
+    except Exception:
+        pass
     issues: list[ReadinessIssue] = []
     warnings: list[str] = []
     artifact_paths: list[str] = []

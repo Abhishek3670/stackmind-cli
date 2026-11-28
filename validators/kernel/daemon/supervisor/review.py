@@ -1749,6 +1749,12 @@ class _ReviewMixin:
         )
         plan_milestones = load_plan_milestones(ws)
 
+        try:
+            from validators.kernel.work_order_ops import heal_work_order_graph
+            heal_work_order_graph(ws)
+        except Exception:
+            pass
+
         # Deterministic preflight/normalization pass (SYSTEM-NORMALIZABLE
         # fixes are applied in place; ARCHITECT-DECISION-REQUIRED findings
         # short-circuit into a targeted repair turn).

@@ -878,6 +878,17 @@ class _RecoveryMixin:
         except Exception:
             pass
 
+        dag_tree_block = ""
+        try:
+            from validators.kernel.work_order_ops import WorkOrderGraph
+
+            graph = WorkOrderGraph.load(Path(state.workspace))
+            dag_tree = graph.to_ascii_tree()
+            if dag_tree:
+                dag_tree_block = f"{dag_tree}\n\n"
+        except Exception:
+            pass
+
         collision_directive = ""
         is_collision = False
         if state.error and ("multiple state directories" in state.error or "does not match INDEX.yaml" in state.error or "exists in multiple" in state.error):
@@ -926,6 +937,7 @@ class _RecoveryMixin:
             f"{collision_directive}"
             f"{ownership_directive}"
             f"{milestone_table_block}"
+            f"{dag_tree_block}"
             f"Readiness diagnostics (bounded):\n{issue_lines or '- (operation-level failure; no artifact diagnostics)'}\n\n"
             f"{affected_intro}\n{affected_lines}\n\n"
             f"CRITICAL REVISION & SCHEMA SHAPES (follow exactly):\n"

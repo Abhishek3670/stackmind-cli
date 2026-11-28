@@ -2502,6 +2502,15 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
         pass
 
     try:
+        from validators.kernel.work_order_ops import heal_work_order_graph
+        healed = heal_work_order_graph(ws)
+        for h in healed:
+            if h not in reconciled_ids:
+                reconciled_ids.append(h)
+    except Exception:
+        pass
+
+    try:
         from validators.harness.runner import HarnessRunner
         HarnessRunner._sync_index_and_tree_yaml(ws)
     except Exception:

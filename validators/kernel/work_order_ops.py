@@ -28,8 +28,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -847,6 +848,351 @@ def blocking_operation_for(root: Path, wo_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _parse_wo_index(wo_id: str | None) -> int | None:
+    if not wo_id:
+        return None
+    m = re.match(r"^WO-([0-9]+)$", str(wo_id).strip())
+    return int(m.group(1)) if m else None
+
+
+@dataclass
+class WorkOrderNode:
+    """A node in the WorkOrderGraph representing a single governed work order."""
+
+    wo_id: str
+    bucket: str  # "ACTIVE", "BLOCKED", "COMPLETED", "CANCELLED"
+    status: str
+    title: str = ""
+    role: str = ""
+    assigned_agents: list[str] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
+    dependents: list[str] = field(default_factory=list)
+    deliverable_path: str | None = None
+    deliverable_type: str | None = None
+    revision: int = 1
+    data: dict[str, Any] = field(default_factory=dict)
+    path: Path = field(default_factory=Path)
+
+    @property
+    def is_completed(self) -> bool:
+        return (
+            self.status.upper() == "COMPLETED"
+            or self.bucket == "COMPLETED"
+            or bool(self.data.get("completion"))
+        )
+
+    @property
+    def is_cancelled(self) -> bool:
+        return (
+            self.status.upper() in ("CANCELLED", "SUPERSEDED")
+            or self.bucket == "CANCELLED"
+            or bool(self.data.get("cancellation_reason"))
+        )
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.is_completed or self.is_cancelled or self.status.upper() in ("FAILED",)
+
+
+class WorkOrderGraph:
+    """Authoritative in-memory DAG for work orders across all state buckets.
+
+    Provides topological traversal, dependency resolution, cycle detection,
+    and automatic self-healing (pruning dead dependencies, rewiring superseded ones,
+    and synchronizing INDEX.yaml / on-disk YAMLs).
+    """
+
+    def __init__(self, root: Path, nodes: dict[str, WorkOrderNode] | None = None):
+        self.root = Path(root).resolve()
+        self.nodes: dict[str, WorkOrderNode] = nodes or {}
+
+    @classmethod
+    def load(cls, root: Path | str) -> WorkOrderGraph:
+        """Scan all work order buckets (ACTIVE, BLOCKED, COMPLETED, CANCELLED) and build the graph."""
+        ws = Path(root).resolve()
+        graph = cls(ws)
+        buckets = ("ACTIVE", "BLOCKED", "COMPLETED", "CANCELLED")
+
+        for b in buckets:
+            b_dir = ws / ".sync" / "work-orders" / b
+            if not b_dir.is_dir():
+                continue
+            for f in sorted(b_dir.glob("*.yaml")):
+                try:
+                    data = yaml.safe_load(f.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        continue
+                except Exception:
+                    continue
+
+                wo_id = str(data.get("id") or f.stem).strip()
+                status = str(data.get("status") or b).strip().upper()
+                title = str(data.get("title") or "")
+                agents = [str(a).strip() for a in (data.get("assigned_agents") or []) if str(a).strip()]
+                role = str(agents[0]) if agents else ""
+
+                raw_deps = data.get("dependencies")
+                deps: list[str] = []
+                if isinstance(raw_deps, list):
+                    deps = [str(d).strip() for d in raw_deps if str(d).strip()]
+
+                deliv = data.get("deliverable")
+                deliv_path = None
+                deliv_type = None
+                if isinstance(deliv, dict):
+                    deliv_path = deliv.get("path")
+                    deliv_type = deliv.get("type")
+                elif isinstance(data.get("deliverables"), list) and data["deliverables"]:
+                    first = data["deliverables"][0]
+                    if isinstance(first, dict):
+                        deliv_path = first.get("path")
+                        deliv_type = first.get("type")
+
+                rev = 1
+                try:
+                    rev = int(data.get("revision", 1))
+                except (ValueError, TypeError):
+                    rev = 1
+
+                # If already exists from higher-precedence bucket (e.g. COMPLETED vs ACTIVE), COMPLETED wins
+                if wo_id in graph.nodes:
+                    existing = graph.nodes[wo_id]
+                    if existing.bucket == "COMPLETED" and b != "COMPLETED":
+                        continue
+                    if b != "COMPLETED" and existing.bucket == "ACTIVE" and b == "CANCELLED":
+                        continue
+
+                graph.nodes[wo_id] = WorkOrderNode(
+                    wo_id=wo_id,
+                    bucket=b,
+                    status=status,
+                    title=title,
+                    role=role,
+                    assigned_agents=agents,
+                    dependencies=deps,
+                    dependents=[],
+                    deliverable_path=deliv_path,
+                    deliverable_type=deliv_type,
+                    revision=rev,
+                    data=data,
+                    path=f,
+                )
+
+        # Build dependents (out-edges)
+        for wo_id, node in graph.nodes.items():
+            for dep_id in node.dependencies:
+                if dep_id in graph.nodes:
+                    if wo_id not in graph.nodes[dep_id].dependents:
+                        graph.nodes[dep_id].dependents.append(wo_id)
+
+        return graph
+
+    def ready_nodes(self) -> list[str]:
+        """Return active/blocked work orders whose dependencies are all completed."""
+        ready: list[str] = []
+        for wo_id, node in sorted(self.nodes.items()):
+            if node.bucket not in ("ACTIVE", "BLOCKED") or node.is_terminal:
+                continue
+            all_satisfied = True
+            for dep_id in node.dependencies:
+                dep_node = self.nodes.get(dep_id)
+                if not dep_node or not dep_node.is_completed:
+                    all_satisfied = False
+                    break
+            if all_satisfied:
+                ready.append(wo_id)
+        return ready
+
+    def find_superseder(self, cancelled_id: str) -> str | None:
+        """Find the superseding work order if declared or discoverable."""
+        node = self.nodes.get(cancelled_id)
+        if not node:
+            return None
+        cand = node.data.get("superseded_by")
+        if cand and str(cand).strip() in self.nodes:
+            return str(cand).strip()
+        reason = str(node.data.get("cancellation_reason") or node.data.get("error") or "")
+        m = re.search(r'(?:superseded|replaced)\s+by\s+(?:completed\s+)?(WO-\d+)', reason, re.I)
+        if m:
+            cand = m.group(1).upper()
+            if cand in self.nodes:
+                return cand
+        return None
+
+    def would_create_cycle(self, src: str, candidate: str) -> bool:
+        """Check if adding edge src -> candidate creates a cycle in current dependencies."""
+        if src == candidate:
+            return True
+        visited = set()
+        q = [candidate]
+        while q:
+            curr = q.pop(0)
+            if curr == src:
+                return True
+            if curr in visited:
+                continue
+            visited.add(curr)
+            curr_node = self.nodes.get(curr)
+            if curr_node:
+                for d in curr_node.dependencies:
+                    if d not in visited:
+                        q.append(d)
+        return False
+
+    def heal(self) -> list[str]:
+        """Self-heal the graph:
+        1. Prune missing or cancelled dependencies from active/blocked nodes.
+        2. Rewire superseded dependencies to their replacements.
+        3. Eliminate self-dependencies and detected cycles.
+        4. Persist healed YAML files atomically.
+        5. Synchronize .sync/work-orders/INDEX.yaml if it exists.
+
+        Returns list of healed work order IDs.
+        """
+        healed_ids: list[str] = []
+
+        for wo_id, node in sorted(self.nodes.items()):
+            if node.bucket not in ("ACTIVE", "BLOCKED") or node.is_terminal:
+                continue
+
+            new_deps: list[str] = []
+            changed = False
+            node_agents = [a.lower() for a in node.assigned_agents]
+            is_gitops = any(a in ("local-llm", "gitops") for a in node_agents)
+
+            for dep_id in node.dependencies:
+                dep_id = dep_id.strip()
+                if not dep_id:
+                    changed = True
+                    continue
+
+                # 1. Self dependency
+                if dep_id == wo_id:
+                    changed = True
+                    continue
+
+                # 2. Check if dependency exists in graph
+                dep_node = self.nodes.get(dep_id)
+                if not dep_node:
+                    # Missing entirely from all buckets -> unauthored reference,
+                    # not a cancelled node. Leave it for readiness gate to flag DEPENDENCY_MISSING.
+                    if dep_id not in new_deps:
+                        new_deps.append(dep_id)
+                    continue
+
+                # 3. Check if dependency is cancelled or superseded
+                if dep_node.is_cancelled:
+                    superseder = self.find_superseder(dep_id)
+                    if superseder and superseder != wo_id and superseder in self.nodes:
+                        # Rewire to superseder if not cyclical
+                        if not self.would_create_cycle(wo_id, superseder):
+                            if superseder not in new_deps:
+                                new_deps.append(superseder)
+                            changed = True
+                            continue
+                    # No valid superseder -> prune cancelled dependency
+                    changed = True
+                    continue
+
+                # 4. Inverted GitOps dependency: worker cannot depend on GitOps
+                dep_agents = [a.lower() for a in dep_node.assigned_agents]
+                is_dep_gitops = any(a in ("local-llm", "gitops") for a in dep_agents)
+                if not is_gitops and is_dep_gitops:
+                    changed = True
+                    continue
+
+                if dep_id not in new_deps:
+                    new_deps.append(dep_id)
+                else:
+                    changed = True
+
+            if changed:
+                node.dependencies = new_deps
+                node.data["dependencies"] = new_deps
+                # Increment revision if healing modified the work order
+                rev = node.revision
+                try:
+                    rev = int(node.data.get("revision", rev)) + 1
+                except (ValueError, TypeError):
+                    rev = rev + 1
+                node.revision = rev
+                node.data["revision"] = rev
+                amendments = node.data.setdefault("amendments", [])
+                if isinstance(amendments, list):
+                    amendments.append({
+                        "revision": rev,
+                        "reason": "Self-heal work order graph: pruned dead/cancelled dependencies",
+                        "timestamp": utc_now(),
+                    })
+                durable_write_yaml(node.path, node.data)
+                healed_ids.append(wo_id)
+
+        # Re-link dependents
+        for wo_id, node in self.nodes.items():
+            node.dependents = []
+        for wo_id, node in self.nodes.items():
+            for dep_id in node.dependencies:
+                if dep_id in self.nodes:
+                    if wo_id not in self.nodes[dep_id].dependents:
+                        self.nodes[dep_id].dependents.append(wo_id)
+
+        # Synchronize INDEX.yaml if it exists
+        index_path = self.root / ".sync" / "work-orders" / "INDEX.yaml"
+        if index_path.is_file():
+            try:
+                index_data = yaml.safe_load(index_path.read_text(encoding="utf-8"))
+                if isinstance(index_data, dict) and isinstance(index_data.get("orders"), list):
+                    for order in index_data["orders"]:
+                        if not isinstance(order, dict):
+                            continue
+                        o_id = str(order.get("id", ""))
+                        if o_id in self.nodes:
+                            n = self.nodes[o_id]
+                            order["status"] = n.status
+                            order["dependencies"] = list(n.dependencies)
+                    index_data["total_active"] = sum(
+                        1 for n in self.nodes.values() if n.bucket == "ACTIVE" and not n.is_terminal
+                    )
+                    index_data["total_completed"] = sum(
+                        1 for n in self.nodes.values() if n.is_completed
+                    )
+                    index_data["total_blocked"] = sum(
+                        1 for n in self.nodes.values() if n.bucket == "BLOCKED" and not n.is_terminal
+                    )
+                    index_data["last_updated"] = utc_now()
+                    durable_write_yaml(index_path, index_data)
+            except Exception:
+                pass
+
+        return healed_ids
+
+    def to_ascii_tree(self) -> str:
+        """Render an ASCII DAG hierarchy representation for agent turn prompts."""
+        lines = ["Work Order DAG:"]
+        sorted_nodes = sorted(
+            self.nodes.values(),
+            key=lambda n: (_parse_wo_index(n.wo_id) or 0, n.wo_id),
+        )
+        for idx, node in enumerate(sorted_nodes):
+            is_last = (idx == len(sorted_nodes) - 1)
+            prefix = "└── " if is_last else "├── "
+            deliv_info = f", deliv: {node.deliverable_path}" if node.deliverable_path else ""
+            agent_info = f", agent: {node.role}" if node.role else ""
+            status_tag = f"[{node.status}]".ljust(12)
+            lines.append(f"{prefix}{status_tag} {node.wo_id}: {node.title}{agent_info}{deliv_info}")
+            if node.dependencies:
+                dep_prefix = "    └── " if is_last else "│   └── "
+                lines.append(f"{dep_prefix}depends on: {', '.join(node.dependencies)}")
+        return "\n".join(lines)
+
+
+def heal_work_order_graph(root: Path | str) -> list[str]:
+    """Load, self-heal, and synchronize the work order graph for a workspace."""
+    ws = Path(root).resolve()
+    graph = WorkOrderGraph.load(ws)
+    return graph.heal()
+
+
 def cancel_work_order(
     root: Path,
     wo_id: str,
@@ -901,6 +1247,13 @@ def cancel_work_order(
         actor=actor,
         session_id=session_id,
     )
+
+    # Self-heal graph: prune cancelled wo_id from any dependent nodes
+    try:
+        heal_work_order_graph(root)
+    except Exception:
+        pass
+
     return ref.path
 
 
@@ -961,6 +1314,8 @@ __all__ = [
     "Dependent",
     "JOURNAL_REL",
     "WORK_ORDER_BUCKETS",
+    "WorkOrderGraph",
+    "WorkOrderNode",
     "WorkOrderRef",
     "append_audit",
     "blocking_operation_for",
@@ -969,6 +1324,7 @@ __all__ = [
     "contract_revision",
     "dependency_graph",
     "finalize_operation",
+    "heal_work_order_graph",
     "journal_dir",
     "load_all_work_orders",
     "load_operations",
