@@ -236,6 +236,8 @@ def normalize_work_order_data(
         "TESTING": "VALIDATION",
         "VERIFICATION": "VALIDATION",
         "REVIEW": "VALIDATION",
+        "RELEASE": "FEATURE",
+        "GITOPS": "FEATURE",
     }
     raw_type = data.get("type")
     if isinstance(raw_type, str):

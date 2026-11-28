@@ -486,6 +486,9 @@ class IntegrationGate:
             wo_status = str(wo_data.get("status") or "").upper()
             if wo_status in ("CANCELLED", "SUPERSEDED"):
                 continue
+            # Active, pending, or uncompleted work orders have not finalized their deliverables yet
+            if wo_status in ("ACTIVE", "READY", "PENDING", "BLOCKED", "FAILED"):
+                continue
 
             # An amendment or reopen invalidated this work order's evidence;
             # it cannot be release-ready until re-verification clears the mark.

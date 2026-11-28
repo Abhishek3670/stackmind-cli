@@ -280,6 +280,11 @@ class _ControlsMixin:
                 state.final_prerequisite_rounds = 0
             elif c == "final_review_rounds":
                 state.final_review_rounds = 0
+                if hasattr(state, "final_review_history"):
+                    state.final_review_history.clear()
+                if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
+                    for k in ("FINAL_REVIEW", "final_review"):
+                        state.budget_usage.pop(k, None)
             elif c == "infra_retries":
                 if hasattr(state, "infra_retries"):
                     state.infra_retries.clear()
@@ -297,6 +302,10 @@ class _ControlsMixin:
             state.gitops_retries = 0
             if hasattr(state, "infra_retries"):
                 state.infra_retries.clear()
+            if hasattr(state, "final_review_history"):
+                state.final_review_history.clear()
+            if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
+                state.budget_usage.clear()
 
         if budget_grant > 0:
             if "global_turn_budget" not in counters:

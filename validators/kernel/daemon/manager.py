@@ -1851,8 +1851,7 @@ class SessionManager:
             state.final_review_history.clear()
         if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
             for k in ("FINAL_REVIEW", "final_review"):
-                if k in state.budget_usage:
-                    state.budget_usage[k].clear()
+                state.budget_usage.pop(k, None)
         if not getattr(state, "plan_id", None):
             try:
                 plans = self.list_plans(state.session_id)

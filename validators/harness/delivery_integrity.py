@@ -878,10 +878,14 @@ def evaluate_artifact_integrity(
             placeholder = None if allow_placeholder else _looks_like_placeholder(text, rel)
             expected = str(recorded_hashes.get(rel) or "")
             rel_norm = rel.replace("\\", "/").strip().lstrip("./")
+            rel_norm_lower = rel.replace("\\", "/").strip().lower()
             is_root_release_doc = rel_norm in ("VERSION.md", "CHANGELOG.md", "VERSION") and "/" not in rel_norm
             is_gitops_wo = str(wo.get("type", "")).upper() in ("GITOPS", "RELEASE")
             is_gitops_doc = is_gitops_wo and is_root_release_doc
-            is_playbook_doc = rel_norm in ("PLAN.md", ".sync/playbook/PLAN.md") or rel_norm.endswith("plan.md")
+            is_playbook_doc = (
+                rel_norm_lower in ("plan.md", ".sync/playbook/plan.md", "sync/playbook/plan.md")
+                or rel_norm_lower.endswith("/plan.md")
+            )
             matches_other_completion = any(
                 str((other_wo.get("completion") or {}).get("deliverable_hashes", {}).get(rel) or "") == digest
                 for other_id, other_wo in orders.items()
@@ -892,6 +896,20 @@ def evaluate_artifact_integrity(
                 d.get("path") == rel and d.get("content_hash") == digest and d.get("passed")
                 for d in int_deliverables
             )
+            downstream_completed = any(
+                str(other_wo.get("status", "")).upper() == "COMPLETED"
+                for other_id, other_wo in orders.items()
+                if other_id != wo_id
+            )
+            is_app_source_file = any(
+                rel_norm_lower.endswith(ext)
+                for ext in (".html", ".htm", ".css", ".js", ".mjs", ".ts", ".jsx", ".tsx", ".py", ".json")
+            )
+            is_valid_delivered_file = (
+                is_app_source_file
+                and downstream_completed
+                and not placeholder
+            )
             stale = (
                 bool(expected)
                 and expected != digest
@@ -899,6 +917,7 @@ def evaluate_artifact_integrity(
                 and not is_playbook_doc
                 and not matches_other_completion
                 and not matches_integration
+                and not is_valid_delivered_file
             )
             artifact_evidence[rel] = {"sha256": digest, "bytes": resolved.stat().st_size}
             if placeholder:
