@@ -306,7 +306,9 @@ class _CompletionMixin:
                 "3. Release & Versioning Manifest: Cite the released version (from VERSION.md), changelog highlights (from CHANGELOG.md), and Git commit SHA.\n"
                 "4. Quality Assurance & Verification: Summarize QA test suite results, security scan status, and integration review validation.\n"
                 "5. Getting Started & Execution Guide: Provide clear, actionable instructions for the user on how to run, test, or launch the delivered application.\n"
-                "6. Format: Present your report directly in clean, well-structured Markdown conforming to the standard Product Delivery Status layout. Return the final HarnessDecision JSON declaring status 'completed'."
+                "6. Format: Present your report directly in clean, well-structured Markdown conforming to the standard Product Delivery Status layout. "
+                "CRITICAL: Do NOT attempt to author, edit, or delete any files, work orders, contracts, or application code in this turn. "
+                "All work orders are complete. Output ONLY the Product Delivery Status presentation report in your response text, and return HarnessDecision JSON declaring status 'completed'."
             )
             raw_context = getattr(request.context, 'text', '') if request.context else ''
             full_context = raw_context

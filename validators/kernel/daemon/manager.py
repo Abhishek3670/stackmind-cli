@@ -3282,6 +3282,11 @@ class SessionManager:
                                         state.delivery_status_summary = (
                                             res.get("summary") or res.get("report_markdown")
                                         )
+                                        if not state.delivery_status_summary:
+                                            try:
+                                                state.delivery_status_summary = self.supervisor.generate_delivery_status_report(state)
+                                            except Exception:
+                                                pass
                                         break
                                     self._operation_event.wait(timeout=0.5)
                                     self._operation_event.clear()
@@ -3300,6 +3305,7 @@ class SessionManager:
                         run_id=run_id,
                         phase=state.phase.value,
                         error=state.error,
+                        delivery_status_summary=state.delivery_status_summary,
                     )
                     break
         finally:

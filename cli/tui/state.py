@@ -2718,6 +2718,9 @@ class AutonomousDeliveryState:
                     op.status = "COMPLETED"
             self.add_activity("StackMind", "delivered project complete handover")
             self.reconcile_roles_from_work_orders()
+            summary = payload.get("delivery_status_summary") or payload.get("summary")
+            if summary and isinstance(summary, str) and summary.strip():
+                self.add_message("assistant", summary.strip(), model="Lead Architect")
 
         elif name == "run.phase":
             phase_val = str(payload.get("phase", "")).upper()
