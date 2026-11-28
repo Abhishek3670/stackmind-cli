@@ -15,7 +15,7 @@ PERMISSION_MATRIX_TABLE = """### 🛡️ MULTI-AGENT PERMISSION & BOUNDARY MATRI
 
 | Role | Governance & Work Orders (`.sync/**`, `PLAN.md`) | Application Code (`src/**`, `assets/**`, `*.html`, `*.css`, `*.js`) | Safe Read Tools (`read_file`, `query_graph`, `list_directory`) | Shell Execution (`run_command`, `bash`, `mkdir`, `grep`) | Git Commits & Tags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Architect** (`claude`) | 🟢 **FULL ACCESS** (Author/Update Plan & Orders) | 🔴 **DENIED** (Delegate to Frontend / Backend) | 🟢 **ALLOWED** | 🔴 **DENIED** (Use `read_file` instead of `grep`/`cat`) | 🔴 **DENIED** |
+| **Architect** (`claude`) | 🟢 **FULL ACCESS** (Author/Update Plan & Orders) | 🔴 **DENIED** (Delegate to Frontend / Backend) | 🟢 **ALLOWED** | 🟢 **ALLOWED** (Inspection & Reality Verification) | 🔴 **DENIED** |
 | **Frontend** (`gemini`) | 🔴 **READ-ONLY** | 🟢 **ALLOWED** (`*.html`, `*.css`, UI `*.js`, `assets/**`) | 🟢 **ALLOWED** | 🟡 **SCOPED** (Dev server / preview only) | 🔴 **DENIED** |
 | **Backend** (`codex`) | 🔴 **READ-ONLY** | 🟢 **ALLOWED** (`src/**`, APIs, DB schemas, server code) | 🟢 **ALLOWED** | 🟡 **SCOPED** (Unit tests / package build) | 🔴 **DENIED** |
 | **QA** (`gemma`) | 🔴 **READ-ONLY** | 🟡 **TEST FILES ONLY** (`tests/**`, test fixtures) | 🟢 **ALLOWED** | 🟢 **ALLOWED** (Test runners: `pytest`, etc.) | 🔴 **DENIED** |
