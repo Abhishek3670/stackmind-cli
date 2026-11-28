@@ -756,7 +756,13 @@ class _ExecutionMixin:
                         or str(getattr(self, 'agent', '')).lower().strip() in ('claude', 'architecture', 'architect')
                         or str(getattr(task, 'role', '')).lower().strip() in ('architecture', 'architect')
                     )
+                    is_qa = (
+                        str(getattr(self, 'agent', '')).lower().strip() in ('gemma', 'qa')
+                        or str(getattr(task, 'role', '')).lower().strip() in ('qa', 'validation')
+                    )
                     if is_arch:
+                        declaration_matches = True
+                    elif is_qa and any(str(f).startswith(('.sync/reviews/qa', '.sync/qa')) for f in observed_task_files):
                         declaration_matches = True
                     mismatch_reason = (
                         None if declaration_matches
