@@ -894,6 +894,28 @@ class WorkOrderNode:
         return self.is_completed or self.is_cancelled or self.status.upper() in ("FAILED",)
 
 
+_WO_FILE_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+_GRAPH_CACHE: dict[str, tuple[tuple[tuple[str, int], ...], WorkOrderGraph]] = {}
+
+
+def _cached_load_yaml(path: Path) -> dict[str, Any] | None:
+    """Load YAML with mtime-based in-memory caching to eliminate redundant parsing."""
+    try:
+        p_str = str(path)
+        mtime = path.stat().st_mtime_ns
+        if p_str in _WO_FILE_CACHE:
+            cached_mtime, data = _WO_FILE_CACHE[p_str]
+            if cached_mtime == mtime:
+                return data
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _WO_FILE_CACHE[p_str] = (mtime, data)
+            return data
+    except Exception:
+        pass
+    return None
+
+
 class WorkOrderGraph:
     """Authoritative in-memory DAG for work orders across all state buckets.
 
@@ -906,67 +928,122 @@ class WorkOrderGraph:
         self.root = Path(root).resolve()
         self.nodes: dict[str, WorkOrderNode] = nodes or {}
 
+    def clone(self) -> WorkOrderGraph:
+        """Create a detached shallow clone of the graph and its nodes."""
+        new_nodes = {
+            wid: WorkOrderNode(
+                wo_id=n.wo_id,
+                bucket=n.bucket,
+                status=n.status,
+                title=n.title,
+                role=n.role,
+                assigned_agents=list(n.assigned_agents),
+                dependencies=list(n.dependencies),
+                dependents=list(n.dependents),
+                deliverable_path=n.deliverable_path,
+                deliverable_type=n.deliverable_type,
+                revision=n.revision,
+                data=dict(n.data),
+                path=n.path,
+            )
+            for wid, n in self.nodes.items()
+        }
+        return WorkOrderGraph(self.root, new_nodes)
+
     @classmethod
-    def load(cls, root: Path | str) -> WorkOrderGraph:
-        """Scan all work order buckets (ACTIVE, BLOCKED, COMPLETED, CANCELLED) and build the graph."""
+    def invalidate_cache(cls, root: Path | str | None = None) -> None:
+        """Clear cached graph and parsed YAML states for a workspace or globally."""
+        if root is not None:
+            ws_key = str(Path(root).resolve())
+            _GRAPH_CACHE.pop(ws_key, None)
+            keys = [k for k in _WO_FILE_CACHE if k.startswith(ws_key)]
+            for k in keys:
+                _WO_FILE_CACHE.pop(k, None)
+        else:
+            _GRAPH_CACHE.clear()
+            _WO_FILE_CACHE.clear()
+
+    @classmethod
+    def load(cls, root: Path | str, force_reload: bool = False) -> WorkOrderGraph:
+        """Scan all work order buckets (ACTIVE, BLOCKED, COMPLETED, CANCELLED) and build the graph.
+
+        Uses directory signature mtime caching to return immediate in-memory clones
+        when underlying YAML files have not changed.
+        """
         ws = Path(root).resolve()
-        graph = cls(ws)
+        ws_key = str(ws)
         buckets = ("ACTIVE", "BLOCKED", "COMPLETED", "CANCELLED")
 
+        sig_items: list[tuple[str, int]] = []
+        bucket_files: list[tuple[str, Path]] = []
         for b in buckets:
             b_dir = ws / ".sync" / "work-orders" / b
-            if not b_dir.is_dir():
-                continue
-            for f in sorted(b_dir.glob("*.yaml")):
+            if b_dir.is_dir():
                 try:
-                    data = yaml.safe_load(f.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict):
-                        continue
-                except Exception:
+                    for f in sorted(b_dir.glob("*.yaml")):
+                        try:
+                            mtime = f.stat().st_mtime_ns
+                            sig_items.append((f"{b}/{f.name}", mtime))
+                            bucket_files.append((b, f))
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+
+        sig_tuple = tuple(sig_items)
+        if not force_reload and ws_key in _GRAPH_CACHE:
+            cached_sig, cached_graph = _GRAPH_CACHE[ws_key]
+            if cached_sig == sig_tuple:
+                return cached_graph.clone()
+
+        graph = cls(ws)
+        for b, f in bucket_files:
+            data = _cached_load_yaml(f)
+            if not isinstance(data, dict):
+                continue
+
+            wo_id = str(data.get("id") or f.stem).strip()
+            status = str(data.get("status") or b).strip().upper()
+            title = str(data.get("title") or "")
+            agents = [str(a).strip() for a in (data.get("assigned_agents") or []) if str(a).strip()]
+            role = str(agents[0]) if agents else ""
+
+            raw_deps = data.get("dependencies")
+            deps = [str(d).strip() for d in raw_deps if str(d).strip()] if isinstance(raw_deps, list) else []
+
+            # ponytail: compact deliverable spec extraction
+            deliv = data.get("deliverable") or (data.get("deliverables") or [None])[0]
+            deliv_path = deliv.get("path") if isinstance(deliv, dict) else None
+            deliv_type = deliv.get("type") if isinstance(deliv, dict) else None
+
+            try:
+                rev = int(data.get("revision", 1))
+            except (ValueError, TypeError):
+                rev = 1
+
+            # If already exists from higher-precedence bucket (e.g. COMPLETED vs ACTIVE), COMPLETED wins
+            if wo_id in graph.nodes:
+                existing = graph.nodes[wo_id]
+                if existing.bucket == "COMPLETED" and b != "COMPLETED":
+                    continue
+                if b != "COMPLETED" and existing.bucket == "ACTIVE" and b == "CANCELLED":
                     continue
 
-                wo_id = str(data.get("id") or f.stem).strip()
-                status = str(data.get("status") or b).strip().upper()
-                title = str(data.get("title") or "")
-                agents = [str(a).strip() for a in (data.get("assigned_agents") or []) if str(a).strip()]
-                role = str(agents[0]) if agents else ""
-
-                raw_deps = data.get("dependencies")
-                deps = [str(d).strip() for d in raw_deps if str(d).strip()] if isinstance(raw_deps, list) else []
-
-                # ponytail: compact deliverable spec extraction
-                deliv = data.get("deliverable") or (data.get("deliverables") or [None])[0]
-                deliv_path = deliv.get("path") if isinstance(deliv, dict) else None
-                deliv_type = deliv.get("type") if isinstance(deliv, dict) else None
-
-                try:
-                    rev = int(data.get("revision", 1))
-                except (ValueError, TypeError):
-                    rev = 1
-
-                # If already exists from higher-precedence bucket (e.g. COMPLETED vs ACTIVE), COMPLETED wins
-                if wo_id in graph.nodes:
-                    existing = graph.nodes[wo_id]
-                    if existing.bucket == "COMPLETED" and b != "COMPLETED":
-                        continue
-                    if b != "COMPLETED" and existing.bucket == "ACTIVE" and b == "CANCELLED":
-                        continue
-
-                graph.nodes[wo_id] = WorkOrderNode(
-                    wo_id=wo_id,
-                    bucket=b,
-                    status=status,
-                    title=title,
-                    role=role,
-                    assigned_agents=agents,
-                    dependencies=deps,
-                    dependents=[],
-                    deliverable_path=deliv_path,
-                    deliverable_type=deliv_type,
-                    revision=rev,
-                    data=data,
-                    path=f,
-                )
+            graph.nodes[wo_id] = WorkOrderNode(
+                wo_id=wo_id,
+                bucket=b,
+                status=status,
+                title=title,
+                role=role,
+                assigned_agents=agents,
+                dependencies=deps,
+                dependents=[],
+                deliverable_path=deliv_path,
+                deliverable_type=deliv_type,
+                revision=rev,
+                data=data,
+                path=f,
+            )
 
         # Build dependents (out-edges)
         for wo_id, node in graph.nodes.items():
@@ -974,7 +1051,8 @@ class WorkOrderGraph:
                 if dep_id in graph.nodes and wo_id not in graph.nodes[dep_id].dependents:
                     graph.nodes[dep_id].dependents.append(wo_id)
 
-        return graph
+        _GRAPH_CACHE[ws_key] = (sig_tuple, graph)
+        return graph.clone()
 
     def ready_nodes(self) -> list[str]:
         """Return active/blocked work orders whose dependencies are all completed."""
@@ -1146,6 +1224,9 @@ class WorkOrderGraph:
             except Exception:
                 pass
 
+        if healed_ids:
+            WorkOrderGraph.invalidate_cache(self.root)
+
         return healed_ids
 
     def to_ascii_tree(self) -> str:
@@ -1232,6 +1313,7 @@ def cancel_work_order(
 
     # Self-heal graph: prune cancelled wo_id from any dependent nodes
     try:
+        WorkOrderGraph.invalidate_cache(root)
         heal_work_order_graph(root)
     except Exception:
         pass

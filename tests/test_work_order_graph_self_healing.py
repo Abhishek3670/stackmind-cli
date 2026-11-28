@@ -369,3 +369,45 @@ def test_authoring_readiness_auto_heals_cancelled_dependency(wo_workspace: Path)
     result = validate_authoring_readiness(wo_workspace, planning_wo_id="WO-000")
     issue_codes = result.issue_codes()
     assert "DEPENDENCY_MISSING" not in issue_codes
+
+
+def test_graph_caching_and_invalidation(wo_workspace: Path) -> None:
+    f_path = wo_workspace / ".sync" / "work-orders" / "ACTIVE" / "WO-001.yaml"
+    durable_write_yaml(
+        f_path,
+        {
+            "id": "WO-001",
+            "status": "ACTIVE",
+            "title": "Initial Title",
+            "dependencies": [],
+        },
+    )
+
+    # First load primes cache
+    g1 = WorkOrderGraph.load(wo_workspace)
+    assert g1.nodes["WO-001"].title == "Initial Title"
+
+    # Second load hits in-memory cache
+    g2 = WorkOrderGraph.load(wo_workspace)
+    assert g2.nodes["WO-001"].title == "Initial Title"
+
+    # Mutating file updates on next load due to mtime change
+    import time
+    time.sleep(0.01)
+    durable_write_yaml(
+        f_path,
+        {
+            "id": "WO-001",
+            "status": "ACTIVE",
+            "title": "Updated Title",
+            "dependencies": [],
+        },
+    )
+    g3 = WorkOrderGraph.load(wo_workspace)
+    assert g3.nodes["WO-001"].title == "Updated Title"
+
+    # Explicit invalidation
+    WorkOrderGraph.invalidate_cache(wo_workspace)
+    g4 = WorkOrderGraph.load(wo_workspace)
+    assert g4.nodes["WO-001"].title == "Updated Title"
+
