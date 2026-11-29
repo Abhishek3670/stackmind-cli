@@ -1111,20 +1111,35 @@ class WorkOrderGraph:
             if node.bucket not in ("ACTIVE", "BLOCKED") or node.is_terminal:
                 continue
 
-            new_deps: list[str] = []
             changed = False
+
+            # Sanitize amendments to strictly conform to work-order.schema.json
+            ALLOWED_AMENDMENT_KEYS = {"revision", "agent", "date", "reason", "changed_fields"}
+            if "amendments" in node.data and isinstance(node.data["amendments"], list):
+                for a in node.data["amendments"]:
+                    if isinstance(a, dict):
+                        if "timestamp" in a and "date" not in a:
+                            a["date"] = str(a.pop("timestamp"))[:10]
+                            changed = True
+                        for k in list(a.keys()):
+                            if k not in ALLOWED_AMENDMENT_KEYS:
+                                a.pop(k, None)
+                                changed = True
+
+            new_deps: list[str] = []
+            deps_changed = False
             node_agents = [a.lower() for a in node.assigned_agents]
             is_gitops = any(a in ("local-llm", "gitops") for a in node_agents)
 
             for dep_id in node.dependencies:
                 dep_id = dep_id.strip()
                 if not dep_id:
-                    changed = True
+                    deps_changed = True
                     continue
 
                 # 1. Self dependency
                 if dep_id == wo_id:
-                    changed = True
+                    deps_changed = True
                     continue
 
                 # 2. Check if dependency exists in graph
@@ -1144,28 +1159,28 @@ class WorkOrderGraph:
                         if not self.would_create_cycle(wo_id, superseder):
                             if superseder not in new_deps:
                                 new_deps.append(superseder)
-                            changed = True
+                            deps_changed = True
                             continue
                     # No valid superseder -> prune cancelled dependency
-                    changed = True
+                    deps_changed = True
                     continue
 
                 # 4. Inverted GitOps dependency: worker cannot depend on GitOps
                 dep_agents = [a.lower() for a in dep_node.assigned_agents]
                 is_dep_gitops = any(a in ("local-llm", "gitops") for a in dep_agents)
                 if not is_gitops and is_dep_gitops:
-                    changed = True
+                    deps_changed = True
                     continue
 
                 if dep_id not in new_deps:
                     new_deps.append(dep_id)
                 else:
-                    changed = True
+                    deps_changed = True
 
-            if changed:
+            if deps_changed:
                 node.dependencies = new_deps
                 node.data["dependencies"] = new_deps
-                # Increment revision if healing modified the work order
+                # Increment revision if healing modified work order dependencies
                 rev = node.revision
                 try:
                     rev = int(node.data.get("revision", rev)) + 1
@@ -1178,8 +1193,11 @@ class WorkOrderGraph:
                     amendments.append({
                         "revision": rev,
                         "reason": "Self-heal work order graph: pruned dead/cancelled dependencies",
-                        "timestamp": utc_now(),
+                        "date": utc_now()[:10],
                     })
+                changed = True
+
+            if changed:
                 durable_write_yaml(node.path, node.data)
                 healed_ids.append(wo_id)
 

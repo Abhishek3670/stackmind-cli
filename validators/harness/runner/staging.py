@@ -163,6 +163,11 @@ class _StagingMixin:
             from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
             ensure_workspace_protocol_scaffolding(staged_root)
             ensure_canonical_tree(staged_root)
+            try:
+                from validators.kernel.work_order_ops import heal_work_order_graph
+                heal_work_order_graph(staged_root)
+            except Exception:
+                pass
             validation = validate_runtime(staged_root)
             if any("runtime/TREE.yaml" in e.message for e in validation.errors):
                 ensure_canonical_tree(staged_root)
