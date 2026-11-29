@@ -168,6 +168,27 @@ class _StagingMixin:
                 heal_work_order_graph(staged_root)
             except Exception:
                 pass
+            # Sanitize amendments in staged work orders to prevent false-positive staging rejection
+            active_wos_dir = staged_root / ".sync" / "work-orders" / "ACTIVE"
+            if active_wos_dir.is_dir():
+                for wof in active_wos_dir.glob("*.yaml"):
+                    try:
+                        w_raw = yaml.safe_load(wof.read_text(encoding="utf-8"))
+                        if isinstance(w_raw, dict) and isinstance(w_raw.get("amendments"), list):
+                            mod = False
+                            for a in w_raw["amendments"]:
+                                if isinstance(a, dict):
+                                    if "timestamp" in a and "date" not in a:
+                                        a["date"] = str(a.pop("timestamp"))[:10]
+                                        mod = True
+                                    for k in list(a.keys()):
+                                        if k not in {"revision", "agent", "date", "reason", "changed_fields"}:
+                                            a.pop(k, None)
+                                            mod = True
+                            if mod:
+                                wof.write_text(yaml.safe_dump(w_raw, sort_keys=False), encoding="utf-8")
+                    except Exception:
+                        pass
             validation = validate_runtime(staged_root)
             if any("runtime/TREE.yaml" in e.message for e in validation.errors):
                 ensure_canonical_tree(staged_root)

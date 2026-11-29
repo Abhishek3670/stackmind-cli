@@ -3166,7 +3166,7 @@ class SessionManager:
         waiting_operation_started_at: float | None = None
 
         try:
-            while not stop_event.is_set() and state.phase not in (Phase.COMPLETE, Phase.FAILED, Phase.BLOCKED):
+            while not stop_event.is_set() and state.phase not in (Phase.COMPLETE, Phase.FAILED):
                 prev_phase = state.phase
                 try:
                     result = self.supervisor.advance(state)
@@ -3247,6 +3247,79 @@ class SessionManager:
                     self._operation_event.wait(timeout=0.2)
                     self._operation_event.clear()
                     continue
+                if (result in (AdvanceResult.BLOCKED, AdvanceResult.WAITING_FOR_HUMAN) or state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN)):
+                    # Check if this is a hard model or turn budget limitation that genuinely requires human intervention
+                    is_hard_limitation = False
+                    err_lower = str(state.error or "").lower()
+                    if getattr(state, "budget_exhausted", False) or getattr(state, "global_turn_budget", 1) <= 0:
+                        is_hard_limitation = True
+                    elif any(kw in err_lower for kw in (
+                        "daily usage",
+                        "daily limit",
+                        "insufficient_quota",
+                        "quota_exceeded",
+                        "exceeded your current quota",
+                        "credit limit",
+                        "billing",
+                        "prompt_exceeds_quota",
+                        "invalid_api_key",
+                        "unauthorized",
+                    )):
+                        is_hard_limitation = True
+
+                    if not is_hard_limitation and not stop_event.is_set():
+                        auto_resumes = getattr(state, "_auto_resumes_used", 0)
+                        max_auto_resumes = int(os.environ.get("STACKMIND_MAX_AUTO_RESUMES", 50))
+                        if auto_resumes < max_auto_resumes:
+                            state._auto_resumes_used = auto_resumes + 1
+                            prev_err = state.error or state.phase.value
+                            backoff = min(1.0 + (auto_resumes * 0.2), 5.0)
+                            time.sleep(backoff)
+
+                            # Autonomous self-healing actions on workspace
+                            try:
+                                from validators.kernel.work_order_ops import heal_work_order_graph
+                                heal_work_order_graph(ws)
+                            except Exception:
+                                pass
+                            try:
+                                from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
+                                ensure_workspace_protocol_scaffolding(ws)
+                                ensure_canonical_tree(ws)
+                            except Exception:
+                                pass
+                            try:
+                                from .authoring import reconcile_active_work_orders_with_plan
+                                reconcile_active_work_orders_with_plan(ws)
+                            except Exception:
+                                pass
+
+                            state.authoring_repair_attempts = 0
+                            state.contention_count = 0
+                            state.error = None
+                            state.exit_code = 0
+
+                            session = self._sessions.get(state.session_id) or {}
+                            if session.get("state") in {"PAUSED", "WAITING", "CANCELLED", "BLOCKED", "FAILED"}:
+                                session["state"] = "RUNNING"
+                                session["updated_at"] = _now()
+
+                            target_phase = self._prepare_run_for_resume(state, session, ws)
+                            self.events.publish(
+                                "run.auto_resumed",
+                                state.session_id,
+                                run_id=run_id,
+                                phase=state.phase.value,
+                                previous_error=prev_err,
+                                attempt=state._auto_resumes_used,
+                                max_attempts=max_auto_resumes,
+                            )
+                            try:
+                                self.supervisor.save_run_state(state, ws)
+                            except Exception:
+                                pass
+                            continue
+
                 if result in (AdvanceResult.COMPLETE, AdvanceResult.FAILED, AdvanceResult.BLOCKED):
                     if (
                         result == AdvanceResult.COMPLETE

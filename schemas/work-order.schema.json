@@ -534,6 +534,9 @@
           "date": {
             "type": "string"
           },
+          "timestamp": {
+            "type": "string"
+          },
           "reason": {
             "type": "string"
           },

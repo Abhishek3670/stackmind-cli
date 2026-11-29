@@ -348,6 +348,13 @@ def validate_schema(sync_path: Path, result: ValidationResult) -> None:
                 ))
                 continue
 
+            # Auto-normalize amendment properties (convert timestamp to date)
+            if isinstance(data, dict) and isinstance(data.get("amendments"), list):
+                for a in data["amendments"]:
+                    if isinstance(a, dict):
+                        if "timestamp" in a and "date" not in a:
+                            a["date"] = str(a.get("timestamp"))[:10]
+
             _append_schema_errors(file_rel, data, work_order_schema, result)
 
 

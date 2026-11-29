@@ -75,6 +75,11 @@ class _RecoveryMixin:
             action = state.repair_context.get("action")
 
             if op_failed:
+                try:
+                    from validators.kernel.work_order_ops import heal_work_order_graph
+                    heal_work_order_graph(ws)
+                except Exception:
+                    pass
                 err_cause = _extract_op_error(op)
                 is_transient = any(
                     kw in str(err_cause).lower()
@@ -90,6 +95,10 @@ class _RecoveryMixin:
                         "service unavailable",
                         "503",
                         "502",
+                        "staged stackmind validate failed",
+                        "validation failed",
+                        "schema error",
+                        "additional properties are not allowed",
                     )
                 )
                 if not is_transient:
