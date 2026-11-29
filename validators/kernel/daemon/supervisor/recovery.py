@@ -826,8 +826,7 @@ class _RecoveryMixin:
                 if action == "create_dependency_work_order" else ""
             )
             + ("\nDo not modify unrelated work orders or contracts.\n" if action in ("architect_fix", "resolve_blocker") else "\nDo not modify unrelated work orders, contracts, or application code.\n")
-            + "Return the final HarnessDecision JSON in your response text with status 'completed' and modified_files "
-            "listing every file you wrote. Do NOT write a .harness_decision.json file to disk."
+            + "Return your final completion verdict as a JSON object directly in your response text (e.g. {\"status\": \"completed\", \"modified_files\": [...]}). Do not call write_file to save the decision."
         )
 
     def _authoring_repair_prompt(self, state: RunState) -> str:
@@ -974,8 +973,7 @@ class _RecoveryMixin:
             f"4. Every code deliverable must declare a `test_plan` mapping it to test "
             f"artifact(s) (e.g. tests/test_<stem>.py, or a consolidated suite listing "
             f"the sources it covers).\n"
-            f"5. Return the final HarnessDecision JSON in your response text with status 'completed' and modified_files "
-            f"listing the files you wrote. Do NOT write a .harness_decision.json file to disk."
+            f"5. Return your final completion verdict as a JSON object directly in your response text (e.g. {{\"status\": \"completed\", \"modified_files\": [...]}}). Do not call write_file to save the decision."
         )
 
     def _architect_turn(
