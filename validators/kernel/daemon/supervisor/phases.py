@@ -983,6 +983,14 @@ class _PhasesMixin:
                         "canonical_message": deliv_err,
                         "evidence": deliv_evidence,
                     }
+                deliv_attempts = state.attempt_counts.get(wo_id, 0)
+                max_deliv_attempts = getattr(state, "max_worker_retries", 2)
+                if deliv_attempts >= max_deliv_attempts:
+                    state.error = f"Work order {wo_id} deliverable verification failed ({deliv_err}) and retry budget exceeded ({deliv_attempts}/{max_deliv_attempts})"
+                    state.exit_code = 3
+                    self.escalate_wo_to_recovery(state, wo_id, reason=state.error)
+                    self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
+                    return AdvanceResult.TRANSITIONED
                 def _missing_prompt(n: int, agent: str) -> str:
                     prompt = f"Retry work order {wo_id}: {deliv_err} (attempt {n})"
                     if agent == "gemma":
