@@ -77,3 +77,41 @@ def test_drive_run_halts_on_hard_model_limitation(tmp_path: Path) -> None:
     assert calls == 1
     assert getattr(state, "_auto_resumes_used", 0) == 0
     assert state.phase == Phase.BLOCKED
+
+
+def test_drive_run_auto_resumes_on_waiting_for_human_recovery_exhaustion(tmp_path: Path) -> None:
+    """Verify that _drive_run auto-resumes when recovery attempts are exhausted (WAITING_FOR_HUMAN) without manual :resume."""
+    manager = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    session = manager.create_session("claude", "mock-provider", {"allow": ["*"], "deny": []}, str(tmp_path))
+    sid = session["session_id"]
+
+    run_id = "run-waiting-human-autoresume-test"
+    state = manager.supervisor.start_run(run_id, "Test waiting human autoresume", tmp_path, sid)
+    manager._active_runs[run_id] = state
+
+    calls = 0
+
+    def mock_advance(st):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Simulate architect recovery attempts exhausted -> WAITING_FOR_HUMAN
+            st.phase = Phase.WAITING_FOR_HUMAN
+            st.error = "Architect recovery attempts for WO-004 exhausted (10/10); operator intervention required"
+            return AdvanceResult.WAITING_FOR_HUMAN
+        elif calls == 2:
+            # Second advance: auto-resumption succeeded
+            assert st.phase in (Phase.DISPATCHING, Phase.EXECUTING, Phase.PLANNING)
+            st.phase = Phase.COMPLETE
+            return AdvanceResult.COMPLETE
+        return AdvanceResult.COMPLETE
+
+    manager.supervisor.advance = mock_advance
+    stop_event = Event()
+
+    manager._drive_run(run_id, stop_event, max_wait_seconds=1.0)
+
+    assert calls >= 2
+    assert state._auto_resumes_used >= 1
+    assert state.phase == Phase.COMPLETE
+

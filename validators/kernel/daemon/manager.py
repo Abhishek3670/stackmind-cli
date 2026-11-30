@@ -3190,11 +3190,6 @@ class SessionManager:
                     except Exception:
                         pass
 
-                if result == AdvanceResult.WAITING_FOR_HUMAN:
-                    waiting_operation_started_at = None
-                    self._operation_event.wait(timeout=0.2)
-                    self._operation_event.clear()
-                    continue
                 if result == AdvanceResult.WAITING_FOR_OPERATION:
                     # Never wait on an operation that nothing is executing. A
                     # worker thread that exited without recording a terminal
@@ -3269,7 +3264,7 @@ class SessionManager:
 
                     if not is_hard_limitation and not stop_event.is_set():
                         auto_resumes = getattr(state, "_auto_resumes_used", 0)
-                        max_auto_resumes = int(os.environ.get("STACKMIND_MAX_AUTO_RESUMES", 50))
+                        max_auto_resumes = int(os.environ.get("STACKMIND_MAX_AUTO_RESUMES", 1000))
                         if auto_resumes < max_auto_resumes:
                             state._auto_resumes_used = auto_resumes + 1
                             prev_err = state.error or state.phase.value
@@ -3319,6 +3314,13 @@ class SessionManager:
                             except Exception:
                                 pass
                             continue
+
+                    # If hard limitation or auto-resumes exhausted, wait on human input
+                    if result == AdvanceResult.WAITING_FOR_HUMAN or state.phase == Phase.WAITING_FOR_HUMAN:
+                        waiting_operation_started_at = None
+                        self._operation_event.wait(timeout=0.2)
+                        self._operation_event.clear()
+                        continue
 
                 if result in (AdvanceResult.COMPLETE, AdvanceResult.FAILED, AdvanceResult.BLOCKED):
                     if (
