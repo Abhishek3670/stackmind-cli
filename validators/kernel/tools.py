@@ -367,9 +367,74 @@ class ToolGateway:
                 content = decision.normalized_content
 
         path = self.workspace.path_for(target)
+        # Self-healing: if any ancestor component between workspace root and path.parent is an
+        # agent-authored flat file placeholder conflicting with directory creation, auto-convert it.
+        ws_root = getattr(self.workspace, "root", None)
+        if ws_root is not None:
+            try:
+                rel_parent = path.parent.relative_to(ws_root)
+                curr = ws_root
+                for part in rel_parent.parts:
+                    curr = curr / part
+                    if curr.is_file():
+                        curr.unlink()
+                        curr.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+
+        if target.endswith("/") or path.is_dir():
+            path.mkdir(parents=True, exist_ok=True)
+            leaf = path / (".gitkeep" if not content.strip() else ".placeholder")
+            leaf.write_text(content, encoding="utf-8")
+            self.boundary.journal.complete(record.request.operation_id, "written")
+            return
+
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         self.boundary.journal.complete(record.request.operation_id, "written")
+
+    def make_directory(self, path: str) -> dict[str, Any]:
+        """Create a directory within the scratch workspace, ensuring parent directories exist."""
+        target = str(path or "").replace("\\", "/").strip().lstrip("/")
+        ownership = getattr(self, "task_ownership", None)
+        if ownership is not None:
+            denial = ownership.check_write(target)
+            if denial:
+                raise PermissionError(denial)
+        architect_denial = self._architect_source_write_denial(target)
+        if architect_denial:
+            raise PermissionError(architect_denial)
+        record = self._authorize(OperationType.MAKE_DIRECTORY, f"workspace/{target}")
+        if not record.authorized:
+            raise PermissionError(record.reason)
+
+        dir_path = self.workspace.path_for(target)
+        ws_root = getattr(self.workspace, "root", None)
+        if ws_root is not None:
+            try:
+                rel = dir_path.relative_to(ws_root)
+                curr = ws_root
+                for part in rel.parts:
+                    curr = curr / part
+                    if curr.is_file():
+                        curr.unlink()
+                        curr.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+        dir_path.mkdir(parents=True, exist_ok=True)
+        gitkeep = dir_path / ".gitkeep"
+        if not gitkeep.exists() and not any(dir_path.iterdir()):
+            gitkeep.touch()
+        self.boundary.journal.complete(record.request.operation_id, "created_directory")
+        return {"status": "success", "created": target}
+
+    def mkdir(self, path: str) -> dict[str, Any]:
+        """Alias for make_directory."""
+        return self.make_directory(path)
+
+    def create_directory(self, path: str) -> dict[str, Any]:
+        """Alias for make_directory."""
+        return self.make_directory(path)
 
     def batch_write_files(self, files: Sequence[dict[str, Any]]) -> dict[str, Any]:
         """Write multiple files within the scratch workspace.

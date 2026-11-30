@@ -175,6 +175,7 @@ class RunState:
     recovery_decision_operation_id: str | None = None
     recovery_wo_id: str | None = None
     recovery_attempts: dict[str, int] = field(default_factory=dict)
+    error_fingerprints: dict[str, int] = field(default_factory=dict)
     recovery_decisions: list[dict[str, Any]] = field(default_factory=list)
     superseded_wo_ids: list[str] = field(default_factory=list)
     milestone_exemptions: list[str] = field(default_factory=list)
@@ -333,6 +334,7 @@ class RunState:
             "recovery_decision_operation_id": self.recovery_decision_operation_id,
             "recovery_wo_id": self.recovery_wo_id,
             "recovery_attempts": dict(self.recovery_attempts),
+            "error_fingerprints": dict(self.error_fingerprints),
             "recovery_decisions": list(self.recovery_decisions),
             "superseded_wo_ids": list(self.superseded_wo_ids),
             "milestone_exemptions": list(self.milestone_exemptions),
@@ -457,6 +459,7 @@ class RunState:
             recovery_decision_operation_id=data.get("recovery_decision_operation_id"),
             recovery_wo_id=data.get("recovery_wo_id"),
             recovery_attempts=dict(data.get("recovery_attempts", {}) or {}),
+            error_fingerprints=dict(data.get("error_fingerprints", {}) or {}),
             recovery_decisions=list(data.get("recovery_decisions", [])),
             superseded_wo_ids=list(data.get("superseded_wo_ids", [])),
             milestone_exemptions=list(data.get("milestone_exemptions", [])),

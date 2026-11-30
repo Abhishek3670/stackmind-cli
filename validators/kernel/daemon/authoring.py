@@ -1246,6 +1246,15 @@ def synthesize_child_work_orders(
             else:
                 primary_agent = "codex"
 
+        # Safety rule: Architect (claude) CANNOT deliver implementation code
+        if primary_agent in ("claude", "architecture"):
+            if is_test_path:
+                primary_agent = "gemma"
+            elif any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in deliv_path:
+                primary_agent = "gemini"
+            else:
+                primary_agent = "codex"
+
         role = "backend"
         if primary_agent == "gemini":
             role = "frontend"
@@ -2181,6 +2190,11 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
             if is_test_path or is_qa_wo:
                 if effective_agent not in ("gemma", "qa"):
                     target_agent = "gemma"
+            elif effective_agent in ("claude", "architecture"):
+                if any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in deliv_path:
+                    target_agent = "gemini"
+                else:
+                    target_agent = "codex"
             elif effective_agent == "gemma" and deliv_path and not is_test_path:
                 if any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")):
                     target_agent = "gemini"
@@ -2388,6 +2402,17 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     w_deps = wo.get("dependencies", [])
                     w_prio = wo.get("priority", "P1")
                     w_deliv = wo.get("deliverable") or {}
+
+                    deliv_p = str(w_deliv.get("path") or "") if isinstance(w_deliv, dict) else str(w_deliv)
+                    is_test_p = deliv_p.startswith("tests/") or "test" in Path(deliv_p).name
+                    if primary_agent in ("claude", "architecture"):
+                        if is_test_p:
+                            primary_agent = "gemma"
+                        elif any(deliv_p.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in deliv_p:
+                            primary_agent = "gemini"
+                        else:
+                            primary_agent = "codex"
+                        wo["assigned_agents"] = [primary_agent]
 
                     w_role = "backend"
                     if primary_agent == "gemini":

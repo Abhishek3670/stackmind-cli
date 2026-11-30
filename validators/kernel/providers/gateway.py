@@ -80,6 +80,17 @@ STANDARD_KERNEL_TOOLS: tuple[ToolDefinition, ...] = (
         },
     ),
     ToolDefinition(
+        name="make_directory",
+        description="Create a directory (and any necessary parent directories) within the scratch workspace. Automatically initializes an empty directory with a .gitkeep file.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative directory path to create inside workspace"},
+            },
+            "required": ["path"],
+        },
+    ),
+    ToolDefinition(
         name="batch_write_files",
         description="Write multiple files in a single batch operation within the scratch workspace. Each file is independently validated and governed.",
         parameters={
@@ -1418,6 +1429,7 @@ PLANNING_CORE_TOOL_NAMES = (
     "list_directory",
     "read_file",
     "write_file",
+    "make_directory",
     "batch_write_files",
     "web_search",
     "image_search",
@@ -1428,6 +1440,7 @@ PLANNING_CORE_TOOL_NAMES = (
 AUTHORING_CORE_TOOL_NAMES = (
     "read_file",
     "write_file",
+    "make_directory",
     "batch_write_files",
     "delegate_task",
     "list_directory",
@@ -1437,6 +1450,7 @@ AUTHORING_CORE_TOOL_NAMES = (
 ARCHITECTURE_INVESTIGATION_TOOL_NAMES = (
     "read_file",
     "write_file",
+    "make_directory",
     "batch_write_files",
     "list_directory",
     "query_graph",

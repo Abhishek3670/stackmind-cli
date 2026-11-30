@@ -40,6 +40,18 @@ from .models import (
 
 logger = logging.getLogger("stackmind.supervisor")
 
+
+def _compute_error_fingerprint(wo_id: str, evidence: dict[str, Any] | None, state_error: str | None = None) -> str:
+    """Compute a deterministic, sanitized fingerprint for an error to detect cross-turn retry loops."""
+    ev = evidence or {}
+    fail_code = str(ev.get("failure_code") or "")
+    msg = str(ev.get("canonical_message") or ev.get("raw_reason") or ev.get("error") or ev.get("description") or state_error or "")
+    clean_msg = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<UUID>", msg, flags=re.I)
+    clean_msg = re.sub(r"(?:[a-zA-Z]:)?[\\/](?:[^\\/\s:]+[\\/])*AppData[\\/]Local[\\/]Temp[\\/][^\\/\s:]+", "<TEMP>", clean_msg)
+    clean_msg = re.sub(r"\s+", " ", clean_msg).strip()
+    return f"{wo_id}:{fail_code}:{clean_msg[:120]}"
+
+
 class _RecoveryMixin:
     """Architect repair loop, recovery decisions, escalation channels and recovery bookkeeping."""
 
@@ -1274,9 +1286,23 @@ class _RecoveryMixin:
             or evidence.get("deliverable_failures")
             or ([evidence.get("error")] if evidence.get("error") else [])
         )
+        fp = _compute_error_fingerprint(str(wo_id), evidence, getattr(state, "error", None))
+        fp_count = state.error_fingerprints.get(fp, 0) + 1
+        state.error_fingerprints[fp] = fp_count
+        cb_warning = ""
+        if fp_count >= 2:
+            cb_warning = (
+                f"\n⚠️ CIRCUIT BREAKER ACTIVE: The exact failure signature has occurred {fp_count} times on {wo_id} across recovery passes:\n"
+                f"Fingerprint: {fp}\n"
+                f"Error: '{evidence.get('canonical_message') or evidence.get('raw_reason') or evidence.get('error') or getattr(state, 'error', None) or 'unspecified'}'\n"
+                "Because this failure repeated without resolution, you CANNOT select 'retry_unchanged' or set 'transient: true'. "
+                "You MUST structurally resolve the failure: amend the contract scope, correct the deliverable path, or re-assign/split the work order.\n\n"
+            )
+
         return (
             f"ARCHITECT RECOVERY DECISION required for work order {wo_id}.\n\n"
             + deadlock_note
+            + cb_warning
             + "A governed worker execution was blocked. "
             "Bounded evidence packet:\n"
             f"- failure_code: {evidence.get('failure_code') or getattr(self, '_classify_failure_code', lambda r: 'WORKER_FAILURE')(evidence.get('canonical_message') or evidence.get('raw_reason') or state.error or '')}\n"
@@ -1335,6 +1361,16 @@ class _RecoveryMixin:
                     )
             if str(decision.get("work_order", "")) != wo_id:
                 return f"decision work_order {decision.get('work_order')!r} does not match {wo_id}"
+            if state is not None:
+                evidence = state.worker_blockers.get(str(wo_id)) or {}
+                fp = _compute_error_fingerprint(str(wo_id), evidence, getattr(state, "error", None))
+                if state.error_fingerprints.get(fp, 0) >= 2:
+                    if decision.get("action") == "retry_unchanged" or decision.get("transient") is True:
+                        return (
+                            f"Circuit breaker tripped for {wo_id} ({state.error_fingerprints[fp]} identical failures). "
+                            f"Action '{decision.get('action')}' with transient={decision.get('transient')} is forbidden; "
+                            "structural repair (amend_contract, split_work_order, or architect_fix modifying artifacts) is required."
+                        )
             return None
 
         decision_file = ws / ".sync" / "decisions" / "recovery" / f"{wo_id}.decision.json"

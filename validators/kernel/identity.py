@@ -169,6 +169,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
         ops = base_set | {
             OperationType.WRITE_FILE.value,  # Governance artifacts only
             OperationType.BATCH_WRITE_FILES.value,  # Atomic multi-artifact authoring
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.RUN_COMMAND.value,  # Read-only inspect and execution
             OperationType.RUN_TESTS.value,  # Verify fixes against test suites
             OperationType.RUN_LINT.value,  # Verify linting
@@ -202,6 +203,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.EDIT_FILE.value,
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.MOVE_FILE.value,
             OperationType.DELETE_FILE.value,
             OperationType.FORMAT_FILE.value,
@@ -237,6 +239,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.EDIT_FILE.value,
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.MOVE_FILE.value,
             OperationType.DELETE_FILE.value,
             OperationType.FORMAT_FILE.value,
@@ -281,6 +284,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
         ops = base_set | {
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.RUN_COMMAND.value,
             OperationType.PROCESS_START.value,
             OperationType.PROCESS_STATUS.value,
@@ -325,6 +329,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.EDIT_FILE.value,  # Version/changelog metadata only
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,   # Version/changelog metadata only
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.MOVE_FILE.value,
             OperationType.DELETE_FILE.value,
             OperationType.FORMAT_FILE.value,

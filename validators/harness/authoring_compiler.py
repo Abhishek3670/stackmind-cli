@@ -340,6 +340,28 @@ def compile_authoring_artifacts(
     had_ambiguity = False
 
     for rel, wo_path, data in wo_records:
+        # Agent role linter: Architect cannot be assigned to implement work orders
+        wo_assigned = data.get("assigned_agents")
+        prim = (
+            str(wo_assigned[0]).strip().lower()
+            if isinstance(wo_assigned, list) and wo_assigned
+            else str(wo_assigned or "").strip().lower()
+        )
+        if prim in ("claude", "architecture"):
+            deliv = data.get("deliverable")
+            deliv_path = _normalize_rel(deliv.get("path") if isinstance(deliv, dict) else deliv)
+            is_test = _is_qa_wo(data) or deliv_path.startswith("tests/") or "test" in Path(deliv_path).name
+            if is_test:
+                new_agent = "gemma"
+            elif any(deliv_path.endswith(ext) for ext in (".html", ".htm", ".css", ".scss", ".js", ".jsx", ".ts", ".tsx", ".svg")) or "frontend" in deliv_path or "public" in deliv_path:
+                new_agent = "gemini"
+            elif any(deliv_path.endswith(ext) for ext in ("VERSION.md", "CHANGELOG.md", "README.md")) and str(data.get("type", "")).upper() == "DOCUMENTATION":
+                new_agent = "local-llm"
+            else:
+                new_agent = "codex"
+            data["assigned_agents"] = [new_agent]
+            _mark(rel, f"assigned_agents: {prim} -> {new_agent} (architect cannot implement deliverables)", data, wo_path)
+
         # 1. Declared test plan validation (structural only — coverage is
         #    validated by the readiness gate against the canonical set).
         if data.get(TEST_PLAN_FIELD) is not None:
@@ -571,6 +593,17 @@ def compile_authoring_artifacts(
         if assignee and str(data.get("agent_id") or "").strip().lower() != assignee:
             data["agent_id"] = assignee
             _mark(rel, f"agent_id -> {assignee} (matches work order assignee)", data, contract_path)
+        elif not assignee and str(data.get("agent_id") or "").strip().lower() in ("claude", "architecture"):
+            scope = data.get("scope") or {}
+            allow = scope.get("allow") or []
+            allow_paths = [str(x.get("module") if isinstance(x, dict) else x) for x in allow]
+            if any("test" in p for p in allow_paths):
+                data["agent_id"] = "gemma"
+            elif any(any(p.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in p for p in allow_paths):
+                data["agent_id"] = "gemini"
+            else:
+                data["agent_id"] = "codex"
+            _mark(rel, f"agent_id -> {data['agent_id']} (architect contract fallback)", data, contract_path)
 
         scope = data.get("scope")
         if not isinstance(scope, dict):
