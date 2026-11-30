@@ -327,3 +327,29 @@ class TestSingleDeliverableOwnershipAndPeerProtection:
         assert "src/engine.js" in peer_paths
         assert "old.js" not in peer_paths
         assert "package.json" not in peer_paths
+
+    def test_directory_deliverables_never_block_child_file_creation(self, tmp_path: Path) -> None:
+        """Directory deliverables (e.g. 'src/frontend' or 'public/') must not lock out peer workers."""
+        from validators.harness.contract_gate import _collect_peer_owned_deliverables, verify_post_execution
+        from validators.harness.contract_validation import verify_post_execution as cv_verify_post_execution
+
+        _write_plan(tmp_path)
+        # Create directory on filesystem so is_dir() is True
+        (tmp_path / "src" / "frontend").mkdir(parents=True, exist_ok=True)
+        # WO-018 owns directory scaffolding 'src/frontend'
+        _write_wo(tmp_path, "WO-018", "codex", "src/frontend")
+        _write_contract(tmp_path, "WO-004", "gemini", ["src/frontend/index.html", "src/frontend/**"])
+
+        # Peer owned check must exclude directories
+        owned = _collect_peer_owned_deliverables(tmp_path, "WO-004", "gemini")
+        assert "src/frontend" not in owned
+
+        # A worker (gemini) creating a file inside src/frontend/index.html must not be blocked
+        (tmp_path / "src" / "frontend" / "index.html").write_text("<!DOCTYPE html>", encoding="utf-8")
+        task = _FakeTask("WO-004", "src/frontend/index.html")
+        decision = type("FakeDecision", (), {"status": "completed", "modified_files": ["src/frontend/index.html"]})()
+
+        # Neither gate nor contract_validation should raise CONTRACT_VALIDATION_ERROR for src/frontend
+        verify_post_execution(tmp_path, "gemini", task, decision, observed_files=["src/frontend", "src/frontend/index.html"])
+        cv_verify_post_execution(tmp_path, "gemini", task, decision, observed_files=["src/frontend", "src/frontend/index.html"])
+

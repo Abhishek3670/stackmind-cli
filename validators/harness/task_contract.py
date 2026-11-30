@@ -716,9 +716,9 @@ def render_worker_system(contract: dict[str, Any]) -> str:
     os_line = (
         f" Host OS: {host_os}. "
         + (
-            "Unix commands (ls, cat, touch) are not native Windows binaries. "
-            "Use StackMind built-in tools (list_directory, glob, grep, query_graph, read_file, write_file) or native Windows executables (pytest, python, git). "
-            "Always inspect directory structure using 'list_directory' or 'glob' to verify actual file locations before calling 'read_file'."
+            "Unix commands (ls, cat, touch) are not Windows binaries. "
+            "Use StackMind tools (list_directory, glob, grep, read_file, write_file). "
+            "Inspect paths with 'list_directory' or 'glob' before 'read_file'."
             if sys.platform == "win32" else ""
         )
     )

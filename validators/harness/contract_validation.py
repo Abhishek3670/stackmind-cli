@@ -26,6 +26,7 @@ from validators.knowledge.contract import (
     module_matches,
 )
 from validators.knowledge.api import KnowledgeAPI
+from validators.harness.contract_gate import load_harness_contract
 from validators.harness.authoring_role import (
     architecture_contract_repair_exempt,
     is_sync_deny_pattern,
@@ -177,6 +178,11 @@ def verify_post_execution(
         # by the agent in decision.modified_files and NOT review artifacts
         # should not be treated as contract scope violations.
         if is_validation and norm_fp not in dec_modified and not norm_fp.startswith((".sync/reviews/", ".sync/inbox/")):
+            continue
+
+        # Ignore directory paths in cross-worker file modification check
+        # (creating/touching parent directories when writing allowed files is permitted)
+        if norm_fp.endswith("/") or (project_path / norm_fp).is_dir():
             continue
 
         # Cross-worker modification guard: workers cannot modify each other's work
@@ -355,15 +361,15 @@ def _collect_peer_owned_deliverables(
             deliv = data.get("deliverable")
             if isinstance(deliv, dict) and deliv.get("path"):
                 p = str(deliv["path"]).replace("\\", "/").strip().lstrip("/")
-                if p and not _is_ephemeral_test_file(p):
+                if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
                     owned[p] = (wo_file.stem, peer_agent)
             for extra in data.get("deliverables") or []:
                 if isinstance(extra, dict) and extra.get("path"):
                     p = str(extra["path"]).replace("\\", "/").strip().lstrip("/")
-                    if p and not _is_ephemeral_test_file(p):
+                    if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
                         owned[p] = (wo_file.stem, peer_agent)
                 elif isinstance(extra, str) and extra.strip():
                     p = extra.replace("\\", "/").strip().lstrip("/")
-                    if p and not _is_ephemeral_test_file(p):
+                    if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
                         owned[p] = (wo_file.stem, peer_agent)
     return owned
