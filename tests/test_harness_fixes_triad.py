@@ -577,3 +577,54 @@ def test_first_chunk_timeout_and_degraded_function_transient_resilience(monkeypa
     assert inv_res == AdvanceResult.TRANSITIONED
     assert state.authoring_repair_attempts == 0
     assert state.repair_context["transient_error_attempts"] == 2
+
+
+def test_staging_and_commit_heal_flat_file_ancestors(tmp_path: Path):
+    from validators.harness.runner.staging import copy_workspace_for_staging
+    from validators.harness.runner.verification import _VerificationMixin
+
+    auth_root = tmp_path / "authoritative"
+    (auth_root / "src").mkdir(parents=True)
+    (auth_root / "src" / "frontend").write_text("# placeholder file\n", encoding="utf-8")
+
+    scratch_root = tmp_path / "scratch"
+    (scratch_root / "src" / "frontend" / "assets" / "js" / "modules").mkdir(parents=True)
+    store_content = "export const DB_NAME = 'StackMindDB';\n"
+    (scratch_root / "src" / "frontend" / "assets" / "js" / "modules" / "store.js").write_text(
+        store_content, encoding="utf-8"
+    )
+
+    # 1. Staging overlay: authoritative copied first (src/frontend is a file), then scratch
+    # (src/frontend is now a directory) overlaid on top must not raise WinError 183 / FileExistsError.
+    staged_root = tmp_path / "staged"
+    copy_workspace_for_staging(auth_root, staged_root)
+    assert (staged_root / "src" / "frontend").is_file()
+    copy_workspace_for_staging(scratch_root, staged_root, extra_ignore_patterns=(".sync",))
+    assert (staged_root / "src" / "frontend").is_dir()
+    assert (staged_root / "src" / "frontend" / "assets" / "js" / "modules" / "store.js").read_text(encoding="utf-8") == store_content
+
+    # 2. Live write-back: _apply_verified_workspace_diff must also unlink flat placeholder
+    # ancestors on authoritative root and skip directory entries in diff.deleted safely.
+    class _FakeRunner(_VerificationMixin):
+        def __init__(self, project_path: Path):
+            self.project_path = project_path
+            self._synced = False
+
+        def _sync_index_and_tree_yaml(self, _path: Path) -> None:
+            self._synced = True
+
+    diff = type(
+        "FakeDiff",
+        (),
+        {
+            "added": ["src/frontend/assets/js/modules/store.js"],
+            "modified": [],
+            "deleted": ["src/frontend"],
+        },
+    )()
+    runner = _FakeRunner(auth_root)
+    runner._apply_verified_workspace_diff(staged_root, diff)
+
+    assert runner._synced
+    assert (auth_root / "src" / "frontend").is_dir()
+    assert (auth_root / "src" / "frontend" / "assets" / "js" / "modules" / "store.js").read_text(encoding="utf-8") == store_content

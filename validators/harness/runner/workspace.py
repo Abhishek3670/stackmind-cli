@@ -15,6 +15,22 @@ from .models import (
     FileWrite,
 )
 
+
+def ensure_parent_dirs(target: Path, root: Path) -> None:
+    """Create target.parent, removing any flat placeholder files inside root that block it."""
+    try:
+        rel = target.parent.relative_to(root)
+    except ValueError:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return
+    curr = root
+    for part in rel.parts:
+        curr = curr / part
+        if curr.is_file() or curr.is_symlink():
+            curr.unlink()
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+
 class _WorkspaceMixin:
     """Workspace lock, operation application and release-target resolution."""
 
@@ -36,7 +52,7 @@ class _WorkspaceMixin:
             if isinstance(op, FileMove):
                 source = base_path / op.source
                 target = base_path / op.target
-                target.parent.mkdir(parents=True, exist_ok=True)
+                ensure_parent_dirs(target, base_path)
                 if target.exists():
                     target.unlink()
                 if source.exists():
@@ -44,7 +60,7 @@ class _WorkspaceMixin:
                 continue
 
             target = base_path / op.path
-            target.parent.mkdir(parents=True, exist_ok=True)
+            ensure_parent_dirs(target, base_path)
             from validators.kernel.io import durable_write_text
             if op.append and target.exists():
                 existing = target.read_text(encoding='utf-8')

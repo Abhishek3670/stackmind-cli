@@ -85,6 +85,16 @@ def copy_workspace_for_staging(
                     ignored.add(name)
                     continue
 
+            # Overlaying scratch onto staged root: unlink a flat placeholder file at dst
+            # when src promotes that path to a directory, avoiding WinError 183 / FileExistsError.
+            if dirs_exist_ok and dst.exists():
+                target_child = dst / rel / name if rel_parts else dst / name
+                if (target_child.is_file() or target_child.is_symlink()) and (p / name).is_dir():
+                    try:
+                        target_child.unlink()
+                    except OSError:
+                        pass
+
         return ignored
 
     def _safe_copy_file(s: str, d: str, *, follow_symlinks: bool = True) -> None:

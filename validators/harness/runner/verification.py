@@ -681,6 +681,8 @@ class _VerificationMixin:
         self, staged_root: Path, diff: Any, extra_paths: Sequence[str] = ()
     ) -> None:
         """Commit only the already-verified staged diff to the live workspace."""
+        from .workspace import ensure_parent_dirs
+
         for relative_path in (*diff.added, *diff.modified, *extra_paths):
             relative = Path(relative_path)
             if relative.is_absolute() or '..' in relative.parts:
@@ -688,13 +690,13 @@ class _VerificationMixin:
             source = staged_root / relative
             target = self.project_path / relative
             if source.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
+                ensure_parent_dirs(target, self.project_path)
                 shutil.copy2(source, target)
         for relative_path in diff.deleted:
             relative = Path(relative_path)
             if relative.is_absolute() or '..' in relative.parts:
                 raise ValueError(f'unsafe staged path: {relative_path}')
             target = self.project_path / relative
-            if target.exists():
+            if target.is_file() or target.is_symlink():
                 target.unlink()
         self._sync_index_and_tree_yaml(self.project_path)
