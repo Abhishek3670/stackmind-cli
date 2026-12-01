@@ -55,8 +55,20 @@ DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
 )
 
 # Resource limit defaults (Phase 3).
-# Memory ceiling: 512 MB prevents runaway memory bombs while allowing normal toolchains.
-DEFAULT_MEMORY_LIMIT_BYTES: int = 512 * 1024 * 1024
+def _default_memory_limit_bytes() -> int:
+    raw = os.environ.get("STACKMIND_SANDBOX_MEMORY_MB", "").strip()
+    if raw:
+        try:
+            mb = int(raw)
+            if mb > 0:
+                return mb * 1024 * 1024
+        except ValueError:
+            pass
+    # 4 GB prevents runaway bombs while giving Node/npm/Vite/Vitest sufficient arena headroom.
+    return 4096 * 1024 * 1024
+
+
+DEFAULT_MEMORY_LIMIT_BYTES: int = _default_memory_limit_bytes()
 # CPU time limit: 60s CPU execution time prevents runaway loops from spinning cores indefinitely.
 DEFAULT_CPU_LIMIT_SECONDS: float = 60.0
 
@@ -366,17 +378,34 @@ class ProcessSandbox:
         for key, value in (extra or {}).items():
             env[key] = value
 
-        # Ensure venv Scripts directory is at the front of PATH so python and pytest resolve correctly
+        # Ensure venv Scripts directory and authoritative node_modules/.bin are on PATH
+        path_key = "PATH"
+        for k in env:
+            if k.upper() == "PATH":
+                path_key = k
+                break
+        existing_path = env.get(path_key, "")
+        prepend_bins: list[str] = []
         if sys.executable:
             venv_bin = os.path.dirname(sys.executable)
-            path_key = "PATH"
-            for k in env:
-                if k.upper() == "PATH":
-                    path_key = k
-                    break
-            existing_path = env.get(path_key, "")
-            if venv_bin.lower() not in existing_path.lower():
-                env[path_key] = f"{venv_bin}{os.pathsep}{existing_path}"
+            if venv_bin and venv_bin.lower() not in existing_path.lower():
+                prepend_bins.append(venv_bin)
+        auth_root = getattr(self.workspace, "authoritative_root", None)
+        if auth_root is not None:
+            auth_nm = Path(auth_root) / "node_modules"
+            if auth_nm.is_dir():
+                nm_bin = auth_nm / ".bin"
+                if nm_bin.is_dir():
+                    nm_bin_str = str(nm_bin)
+                    if nm_bin_str.lower() not in existing_path.lower():
+                        prepend_bins.append(nm_bin_str)
+                auth_nm_str = str(auth_nm)
+                existing_np = env.get("NODE_PATH", "")
+                if auth_nm_str.lower() not in existing_np.lower():
+                    env["NODE_PATH"] = f"{auth_nm_str}{os.pathsep}{existing_np}" if existing_np else auth_nm_str
+        if prepend_bins:
+            prefix = os.pathsep.join(prepend_bins)
+            env[path_key] = f"{prefix}{os.pathsep}{existing_path}" if existing_path else prefix
 
         # Ensure workspace root is in PYTHONPATH so project packages/modules (e.g. src) resolve
         if "PYTHONPATH" in allowed or (extra and any(k.upper() == "PYTHONPATH" for k in extra)):

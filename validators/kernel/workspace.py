@@ -49,6 +49,34 @@ HEAVY_BINARY_EXTENSIONS = frozenset({
 })
 
 
+def link_shared_dependency_dir(src_dir: Path, dst_dir: Path) -> bool:
+    """Link an existing dependency dir (e.g. node_modules) into scratch/staged roots without copying."""
+    try:
+        target = src_dir.resolve()
+        if not target.is_dir() or os.path.lexists(dst_dir):
+            return False
+        dst_dir.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+
+            try:
+                _winapi.CreateJunction(str(target), str(dst_dir))
+            except OSError:
+                # _winapi.CreateJunction creates dst_dir before setting the reparse point;
+                # remove the empty directory if setting the junction fails.
+                if dst_dir.is_dir() and not dst_dir.is_junction():
+                    try:
+                        dst_dir.rmdir()
+                    except OSError:
+                        pass
+                raise
+        else:
+            os.symlink(target, dst_dir, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
+
 def is_dataset_dir(p: Path) -> bool:
     """Identify directories containing large image/vision/ML datasets."""
     name_l = p.name.lower()
@@ -187,6 +215,9 @@ class ScratchWorkspace:
             ]
             if remaining:
                 raise shutil.Error(remaining)
+        auth_nm = authoritative / "node_modules"
+        if auth_nm.is_dir() and not (root / "node_modules").exists():
+            link_shared_dependency_dir(auth_nm, root / "node_modules")
         return cls(authoritative, root.resolve(), attempt_id)
 
     def path_for(self, relative_target: str) -> Path:
@@ -197,6 +228,13 @@ class ScratchWorkspace:
         try:
             resolved.relative_to(self.root)
         except ValueError as exc:
+            if candidate.parts and candidate.parts[0] == "node_modules":
+                auth_nm = (self.authoritative_root / "node_modules").resolve()
+                try:
+                    resolved.relative_to(auth_nm)
+                    return self.root / Path(candidate)
+                except ValueError:
+                    pass
             raise WorkspaceEscapeError("Target escapes the scratch workspace") from exc
 
         # Read fallback for .sync protocol files that exist in the authoritative repository

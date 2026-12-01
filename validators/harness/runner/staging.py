@@ -130,6 +130,11 @@ def copy_workspace_for_staging(
         if remaining:
             raise shutil.Error(remaining)
 
+    if "node_modules" not in extra_ignore_patterns and (src / "node_modules").is_dir() and not (dst / "node_modules").exists():
+        from validators.kernel.workspace import link_shared_dependency_dir
+
+        link_shared_dependency_dir(src / "node_modules", dst / "node_modules")
+
     return dst
 
 

@@ -628,3 +628,38 @@ def test_staging_and_commit_heal_flat_file_ancestors(tmp_path: Path):
     assert runner._synced
     assert (auth_root / "src" / "frontend").is_dir()
     assert (auth_root / "src" / "frontend" / "assets" / "js" / "modules" / "store.js").read_text(encoding="utf-8") == store_content
+
+
+def test_sandbox_memory_headroom_and_node_modules_resolution(monkeypatch, tmp_path: Path):
+    import os
+    from validators.kernel import sandbox as sandbox_mod
+    from validators.kernel.sandbox import ProcessSandbox
+    from validators.kernel.workspace import ScratchWorkspace, WorkspaceEscapeError
+
+    assert sandbox_mod.DEFAULT_MEMORY_LIMIT_BYTES == 4096 * 1024 * 1024
+    monkeypatch.setenv("STACKMIND_SANDBOX_MEMORY_MB", "2048")
+    assert sandbox_mod._default_memory_limit_bytes() == 2048 * 1024 * 1024
+
+    auth_root = tmp_path / "node_project"
+    nm_bin = auth_root / "node_modules" / ".bin"
+    pkg_dir = auth_root / "node_modules" / "vite"
+    nm_bin.mkdir(parents=True)
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "package.json").write_text('{"name":"vite"}', encoding="utf-8")
+
+    ws = ScratchWorkspace.create(auth_root, "node-test")
+    sb = ProcessSandbox(ws)
+    child_env = sb._child_env()
+    path_key = next(k for k in child_env if k.upper() == "PATH")
+    assert str(nm_bin) in child_env[path_key].split(os.pathsep)
+    assert str(auth_root / "node_modules") in child_env.get("NODE_PATH", "").split(os.pathsep)
+
+    # Even if junction creation succeeds or falls back cleanly under restricted ACLs,
+    # no empty orphan node_modules dir is left behind and traversal outside node_modules is rejected.
+    import pytest
+    with pytest.raises(WorkspaceEscapeError):
+        ws.path_for("node_modules/../../outside.txt")
+    if os.path.lexists(ws.root / "node_modules"):
+        assert (ws.root / "node_modules").is_junction() or (ws.root / "node_modules").is_symlink()
+        resolved = ws.path_for("node_modules/vite/package.json")
+        assert resolved.is_file()
