@@ -303,6 +303,12 @@ class LifecycleSupervisor(
             return AdvanceResult.TRANSITIONED
 
         elif role_lower in ("architecture", "architect", "lead_architect") or state.phase in (Phase.AUTHORING, Phase.ARCHITECT_REPAIR):
+            err_blob = f"{error_type} {raw_output or ''}".lower()
+            transient_attempts = int(state.repair_context.get("transient_error_attempts", 0))
+            if "degraded function" in err_blob and transient_attempts < 5:
+                state.repair_context["transient_error_attempts"] = transient_attempts + 1
+                state.error = f"TRANSIENT_PROVIDER_ERROR: {error_type} in {state.phase.value}"
+                return AdvanceResult.TRANSITIONED
             state.authoring_repair_attempts += 1
             authoring_decision = evaluate_retry_budget(
                 state,

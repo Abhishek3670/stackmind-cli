@@ -1605,11 +1605,10 @@ DEFAULT_MAX_TOTAL_IDENTICAL_CALLS: int = 3
 # than the idle timeout aborts the stream, and the turn deadline bounds streams
 # that trickle output forever.
 DEFAULT_STREAM_IDLE_TIMEOUT: float = float(os.environ.get("PROVIDER_STREAM_IDLE_TIMEOUT", "600"))
-# Prompt prefill for a long planning prompt can legitimately take minutes before
-# the first token, so the wait for the first chunk is wider than the gap allowed
-# between chunks once generation has started.
+# Prompt prefill for a long planning prompt can legitimately take a couple of
+# minutes before the first token, but 10 minutes silently stalls recovery turns.
 DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT: float = float(
-    os.environ.get("PROVIDER_STREAM_FIRST_CHUNK_TIMEOUT", "600")
+    os.environ.get("PROVIDER_STREAM_FIRST_CHUNK_TIMEOUT", "180")
 )
 DEFAULT_TURN_TIMEOUT: float = float(os.environ.get("PROVIDER_TURN_TIMEOUT", "1800"))
 _STREAM_POLL_INTERVAL: float = 0.1
@@ -2606,6 +2605,11 @@ class ProviderGateway:
                     except ValueError:
                         pass
 
+            first_chunk_to = (
+                min(DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT, stream_idle_to)
+                if stream_idle_to > 0
+                else DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT
+            )
             try:
                 for chunk in _iter_stream_bounded(
                     self.adapter.stream(
@@ -2616,7 +2620,7 @@ class ProviderGateway:
                         **kwargs,
                     ),
                     idle_timeout=stream_idle_to,
-                    first_chunk_timeout=DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT,
+                    first_chunk_timeout=first_chunk_to,
                     deadline=stream_deadline,
                     cancellation_token=cancellation_token,
                     abort=getattr(self.adapter, "abort", None),

@@ -447,3 +447,133 @@ def test_qa_reconciliation_preserves_js_test_deliverable_and_readiness_detects_j
     saved_doc = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
     assert saved_doc["deliverable"]["path"] == "tests/api.test.js"
     assert "tests/api.test.js" in _planned_test_paths(saved_doc)
+
+
+# ─── Fix 6 & 7: Implied Parent Dir Exclusion & Upstream Timeout/Degraded Resilience ──
+
+
+def test_post_turn_gates_ignore_implied_parent_dir_from_flat_file_heal(tmp_path: Path):
+    import pytest
+    from validators.harness.contract_gate import verify_post_execution as cg_verify_post
+    from validators.harness.contract_validation import verify_post_execution as cv_verify_post
+    from validators.knowledge.contract import ContractAccessDenied
+
+    contracts_dir = tmp_path / ".sync" / "contracts"
+    contracts_dir.mkdir(parents=True, exist_ok=True)
+    # Authoritative root still has flat 0-byte file `public` before scratch merge-back.
+    (tmp_path / "public").write_text("", encoding="utf-8")
+
+    (contracts_dir / "WO-112.yaml").write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "agent_id": "gemini",
+            "work_order": "WO-112",
+            "identity": {"role": "frontend", "reports_to": "claude"},
+            "scope": {"allow": [{"module": "public/sw.js"}], "deny": [], "write": "read-write"},
+            "budget": {"max_files_touched": 1, "max_tokens": 10000},
+        }),
+        encoding="utf-8",
+    )
+    task = type("FakeTask", (), {"work_order_id": "WO-112", "role": "frontend", "deliverable_path": "public/sw.js"})()
+    decision = type("FakeDecision", (), {"status": "completed", "modified_files": ["public/sw.js"]})()
+
+    # Scratch workspace unlinked flat `public` and wrote `public/sw.js`, so git diff reports both.
+    cg_verify_post(tmp_path, "gemini", task, decision, observed_files=["public", "public/sw.js"])
+    cv_verify_post(tmp_path, "gemini", task, decision, observed_files=["public", "public/sw.js"])
+
+    # Direct modification to `public` alone (with no child path) must still be rejected.
+    with pytest.raises(ContractAccessDenied):
+        cg_verify_post(tmp_path, "gemini", task, decision, observed_files=["public"])
+    with pytest.raises(ContractAccessDenied):
+        cv_verify_post(tmp_path, "gemini", task, decision, observed_files=["public"])
+
+
+def test_first_chunk_timeout_and_degraded_function_transient_resilience(monkeypatch, tmp_path: Path):
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    from validators.kernel.providers import adapter as adapter_mod
+    from validators.kernel.providers import gateway as gateway_mod
+    from validators.kernel.providers.adapter import OpenAICompatibleAdapter
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, Phase, RunState
+
+    assert gateway_mod.DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT == 180.0
+
+    # Adapter retries HTTP 400 "DEGRADED function cannot be invoked" with bounded backoff.
+    attempts = {"count": 0}
+    monkeypatch.setattr(adapter_mod.time, "sleep", lambda _secs: None)
+
+    class _FakeResp:
+        def read(self) -> bytes:
+            return json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def _fake_urlopen(_req, timeout=None):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise urllib.error.HTTPError(
+                url="https://example.test/v1/chat/completions",
+                code=400,
+                msg="Bad Request",
+                hdrs={},
+                fp=io.BytesIO(b"Function id '948fe171': DEGRADED function cannot be invoked"),
+            )
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    client = OpenAICompatibleAdapter(base_url="https://example.test/v1", api_key="test-key", model="test-model")
+    resp = client._execute_request({"model": "test-model", "messages": []}, stream=False, timeout=10, cancellation_token=None)
+    assert attempts["count"] == 2
+    assert json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"] == "ok"
+
+    # Supervisor treats DEGRADED function failures as transient without burning authoring_repair_attempts.
+    from validators.kernel.daemon.supervisor import recovery as recovery_mod
+    monkeypatch.setattr(recovery_mod.time, "sleep", lambda _secs: None)
+
+    sup = LifecycleSupervisor.__new__(LifecycleSupervisor)
+    state = RunState(
+        run_id="run-degraded",
+        product_goal="Test goal",
+        session_id="sess-degraded",
+        workspace=str(tmp_path),
+        phase=Phase.ARCHITECT_REPAIR,
+        authoring_repair_attempts=0,
+        max_authoring_repairs=3,
+        architect_repair_operation_id="op-fail-1",
+        repair_context={"source": "authoring"},
+    )
+    sup._get_operation = lambda _op_id: {
+        "operation_id": "op-fail-1",
+        "status": "FAILED",
+        "error": "[400] Function id '948fe171': DEGRADED function cannot be invoked",
+        "result": {},
+    }
+    sup._dispatch_repair_turn = lambda _st, _ws: {"operation_id": "op-retry-2"}
+    sup._transition = lambda st, ph: setattr(st, "phase", ph)
+
+    res = sup._advance_architect_repair(state)
+    assert res == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.authoring_repair_attempts == 0
+    assert state.repair_context["transient_error_attempts"] == 1
+    assert state.architect_repair_operation_id == "op-retry-2"
+
+    # handle_invalid_turn_output also spares DEGRADED function until transient cap is reached.
+    state.phase = Phase.AUTHORING
+    state.global_turn_budget = 20
+    sup._sync_budget_file = lambda _st: None
+    inv_res = sup.handle_invalid_turn_output(
+        state,
+        role="architecture",
+        error_type="PROVIDER_ERROR",
+        raw_output="Function id '948fe171': DEGRADED function cannot be invoked",
+    )
+    assert inv_res == AdvanceResult.TRANSITIONED
+    assert state.authoring_repair_attempts == 0
+    assert state.repair_context["transient_error_attempts"] == 2

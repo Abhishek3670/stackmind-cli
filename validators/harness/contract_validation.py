@@ -29,6 +29,8 @@ from validators.knowledge.api import KnowledgeAPI
 from validators.harness.contract_gate import (
     load_harness_contract,
     _collect_peer_owned_deliverables,
+    _implied_parent_dirs,
+    _is_ephemeral_test_file,
 )
 from validators.harness.authoring_role import (
     architecture_contract_repair_exempt,
@@ -124,6 +126,7 @@ def verify_post_execution(
         files_to_check = tuple(str(f) for f in observed_files)
     else:
         files_to_check = tuple(str(f) for f in decision.modified_files)
+    implied_parents = _implied_parent_dirs(files_to_check)
 
     # 1. Check write mode (read-only vs read-write)
     if files_to_check:
@@ -133,11 +136,12 @@ def verify_post_execution(
             )
 
     # 2. Check files touched budget (excluding internal bookkeeping/protocol files under .sync/)
-    from .contract_gate import _is_ephemeral_test_file
     max_files = contract.budget.get("max_files_touched") if contract.budget else None
     project_files_to_check = tuple(
         f for f in files_to_check
-        if not str(f).replace("\\", "/").startswith(".sync/") and not _is_ephemeral_test_file(str(f))
+        if not str(f).replace("\\", "/").startswith(".sync/")
+        and str(f).replace("\\", "/").lstrip("/").removeprefix("./").rstrip("/") not in implied_parents
+        and not _is_ephemeral_test_file(str(f))
         and not any(
             str(f).replace("\\", "/").lstrip("/").startswith(p)
             for p in ("node_modules/", ".next/", ".turbo/", "dist/", "build/")
@@ -185,7 +189,11 @@ def verify_post_execution(
 
         # Ignore directory paths in cross-worker file modification check
         # (creating/touching parent directories when writing allowed files is permitted)
-        if norm_fp.endswith("/") or (project_path / norm_fp).is_dir():
+        if (
+            norm_fp.endswith("/")
+            or norm_fp.rstrip("/") in implied_parents
+            or (project_path / norm_fp).is_dir()
+        ):
             continue
 
         # Cross-worker modification guard: workers cannot modify each other's work

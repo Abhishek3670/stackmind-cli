@@ -211,7 +211,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 return response
             except urllib.error.HTTPError as ex:
                 body = ex.read().decode("utf-8", errors="replace")
-                if ex.code in (429, 502, 503, 504) and attempt < max_retries:
+                is_degraded_400 = ex.code == 400 and "degraded function" in body.lower()
+                if (ex.code in (429, 502, 503, 504) or is_degraded_400) and attempt < max_retries:
                     self._check_cancellation(cancellation_token)
                     retry_after = ex.headers.get("Retry-After") if hasattr(ex, "headers") and ex.headers else None
                     delay = None

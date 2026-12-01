@@ -107,13 +107,20 @@ class _RecoveryMixin:
                         "service unavailable",
                         "503",
                         "502",
+                        "degraded function",
+                        "degraded function cannot be invoked",
                         "staged stackmind validate failed",
                         "validation failed",
                         "schema error",
                         "additional properties are not allowed",
                     )
                 )
-                if not is_transient:
+                transient_attempts = int(state.repair_context.get("transient_error_attempts", 0))
+                if is_transient and transient_attempts < 5:
+                    transient_attempts += 1
+                    state.repair_context["transient_error_attempts"] = transient_attempts
+                else:
+                    is_transient = False
                     state.authoring_repair_attempts += 1
                 if state.authoring_repair_attempts >= state.max_authoring_repairs:
                     detail = f" [{err_cause}]" if err_cause else f" ({status})"
@@ -126,7 +133,7 @@ class _RecoveryMixin:
                     return AdvanceResult.BLOCKED
                 elif is_transient:
                     m = re.search(r"reset after\s+(\d+(?:\.\d+)?)\s*s", str(err_cause), re.IGNORECASE)
-                    backoff = float(m.group(1)) + 1.0 if m else 5.0
+                    backoff = float(m.group(1)) + 1.0 if m else 5.0 * transient_attempts
                     time.sleep(min(max(backoff, 1.0), 30.0))
                 state.repair_context["post_check_error"] = str(err_cause)
                 state.architect_repair_operation_id = None
@@ -141,6 +148,7 @@ class _RecoveryMixin:
                 state.architect_repair_operation_id = new_op.get("operation_id")
                 return AdvanceResult.WAITING_FOR_OPERATION
 
+            state.repair_context.pop("transient_error_attempts", None)
             # Repair turn completed — verify action-specific expectations.
             post_check_error = self._verify_repair_outcome(state, ws, action, wo_id)
             if post_check_error:
