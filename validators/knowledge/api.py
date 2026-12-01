@@ -328,7 +328,7 @@ class KnowledgeAPI:
         self._check_expiration(contract)
         revision, git_commit = self._revision_meta()
         stale = self._is_stale()
-        seed = self._resolve_one(target, contract=contract)
+        seed = self._resolve_one(target, contract=contract, on_denied=on_denied)
         if seed is None:
             return KnowledgeEnvelope(
                 revision=revision,
@@ -983,13 +983,29 @@ class KnowledgeAPI:
             return None
         return self._load_node_for_record(record, contract=contract)
 
-    def _resolve_one(self, needle: str, contract: AgentContract | str | Path | None = None) -> KnowledgeResult | None:
-        exact = self.lookup(needle, limit=1, contract=contract)
-        if exact.results:
-            return exact.results[0]
-        searched = self.search(needle, limit=1, contract=contract)
-        if searched.results:
-            return searched.results[0]
+    def _resolve_one(
+        self,
+        needle: str,
+        contract: AgentContract | str | Path | None = None,
+        on_denied: str = 'raise',
+    ) -> KnowledgeResult | None:
+        synthetic = {'DeadCode', 'ImpactPrediction', 'HealthMetrics', 'ImportCycle'}
+        for results in (
+            self.lookup(needle, limit=15, contract=contract, on_denied=on_denied).results,
+            self.search(needle, limit=15, contract=contract, on_denied=on_denied).results,
+        ):
+            if not results:
+                continue
+            primary = [r for r in results if r.kind not in synthetic]
+            exact_q = next((r for r in primary if r.qualified_name == needle), None)
+            if exact_q is not None:
+                return exact_q
+            short_match = next((r for r in primary if r.qualified_name.rsplit('.', 1)[-1] == needle), None)
+            if short_match is not None:
+                return short_match
+            if primary:
+                return primary[0]
+            return results[0]
         return None
 
     def _result_from_node(

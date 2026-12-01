@@ -958,20 +958,14 @@ class ToolGateway:
                 callers = []
 
         if not callers:
-            for py_file in self.workspace.root.rglob("*.py"):
+            from validators.knowledge.compiler.parse import discover_source_files, parse_file
+
+            for src_file in discover_source_files(self.workspace.root):
                 try:
-                    tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-                    for node in ast.walk(tree):
-                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            for subnode in ast.walk(node):
-                                if isinstance(subnode, ast.Call):
-                                    func_name = ""
-                                    if isinstance(subnode.func, ast.Name):
-                                        func_name = subnode.func.id
-                                    elif isinstance(subnode.func, ast.Attribute):
-                                        func_name = subnode.func.attr
-                                    if func_name == symbol:
-                                        callers.append(node.name)
+                    parsed = parse_file(src_file, self.workspace.root)
+                    for call in parsed.calls:
+                        if call.target_name == symbol or call.target_name.endswith(f".{symbol}"):
+                            callers.append(call.source_qualified_name)
                 except Exception:
                     continue
 
@@ -994,17 +988,15 @@ class ToolGateway:
                 callees = []
 
         if not callees:
-            for py_file in self.workspace.root.rglob("*.py"):
+            from validators.knowledge.compiler.parse import discover_source_files, parse_file
+
+            for src_file in discover_source_files(self.workspace.root):
                 try:
-                    tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-                    for node in ast.walk(tree):
-                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == symbol:
-                            for subnode in ast.walk(node):
-                                if isinstance(subnode, ast.Call):
-                                    if isinstance(subnode.func, ast.Name):
-                                        callees.append(subnode.func.id)
-                                    elif isinstance(subnode.func, ast.Attribute):
-                                        callees.append(subnode.func.attr)
+                    parsed = parse_file(src_file, self.workspace.root)
+                    for call in parsed.calls:
+                        src_short = call.source_qualified_name.rsplit(".", 1)[-1]
+                        if call.source_qualified_name == symbol or src_short == symbol:
+                            callees.append(call.target_name)
                 except Exception:
                     continue
 
@@ -1031,13 +1023,15 @@ class ToolGateway:
                 pass
 
         if not impacted_symbols:
+            from validators.knowledge.compiler.parse import discover_source_files
+
             callers = self.find_callers(symbol)
             impacted_symbols = callers
-            for py_file in self.workspace.root.rglob("*.py"):
+            for src_file in discover_source_files(self.workspace.root):
                 try:
-                    content = py_file.read_text(encoding="utf-8", errors="ignore")
+                    content = src_file.read_text(encoding="utf-8", errors="ignore")
                     if symbol in content:
-                        impacted_files.append(py_file.relative_to(self.workspace.root).as_posix())
+                        impacted_files.append(src_file.relative_to(self.workspace.root).as_posix())
                 except Exception:
                     continue
 
@@ -1058,25 +1052,37 @@ class ToolGateway:
         imports: list[str] = []
         imported_by: list[str] = []
 
-        mod_name = module.rstrip(".py").replace("/", ".").replace("\\", ".")
-        for py_file in self.workspace.root.rglob("*.py"):
-            rel_mod = py_file.relative_to(self.workspace.root).as_posix().rstrip(".py").replace("/", ".")
-            try:
-                tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-                file_imports = []
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            file_imports.append(alias.name)
-                    elif isinstance(node, ast.ImportFrom) and node.module:
-                        file_imports.append(node.module)
+        norm_target = module.replace("\\", "/").strip().lstrip("./")
+        mod_path_obj = Path(norm_target)
+        mod_name = mod_path_obj.with_suffix("").as_posix().replace("/", ".") if mod_path_obj.suffix else norm_target.replace("/", ".")
 
-                if rel_mod == mod_name or py_file.name == module:
-                    imports.extend(file_imports)
-                if any(mod_name in imp for imp in file_imports):
-                    imported_by.append(rel_mod)
+        api = self._get_knowledge_api()
+        if api is not None:
+            try:
+                out_env = api.traverse(mod_name, relation="IMPORTS", direction="outbound", depth=1, contract=self.contract, on_denied="skip")
+                in_env = api.traverse(mod_name, relation="IMPORTS", direction="inbound", depth=1, contract=self.contract, on_denied="skip")
+                imports.extend(r.qualified_name or r.path for r in out_env.results)
+                imported_by.extend(r.qualified_name or r.path for r in in_env.results)
             except Exception:
-                continue
+                pass
+
+        if not imports and not imported_by:
+            from validators.knowledge.compiler.parse import discover_source_files, parse_file
+
+            for src_file in discover_source_files(self.workspace.root):
+                try:
+                    parsed = parse_file(src_file, self.workspace.root)
+                    file_imports = sorted(
+                        set(parsed.imports.values())
+                        | {rel.target_name for rel in parsed.relations if rel.relation == "IMPORTS"}
+                    )
+                    if parsed.module_name == mod_name or parsed.path == norm_target or src_file.name == module:
+                        imports.extend(file_imports)
+                    if any(imp == mod_name or imp.startswith(f"{mod_name}.") or mod_name in imp for imp in file_imports):
+                        if parsed.module_name != mod_name:
+                            imported_by.append(parsed.module_name)
+                except Exception:
+                    continue
 
         out = {
             "module": module,
