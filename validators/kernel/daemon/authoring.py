@@ -2154,14 +2154,25 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     wo_data["deliverable"] = deliv
                 cur_type = str(deliv.get("type", "")).lower()
                 cur_path = str(deliv.get("path", "")).strip().replace("\\", "/")
-                if cur_type != "code" or cur_path.endswith(".md") or not cur_path.endswith(".py"):
-                    desc = str(wo_data.get("description", ""))
-                    m_py = re.search(r"tests/[A-Za-z0-9_\-]+\.py", desc)
-                    test_script = m_py.group(0) if m_py else "tests/test_qa_verification.py"
+                _exec_test_exts = (".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".go", ".rs")
+                if cur_type != "code" or cur_path.endswith(".md") or not cur_path.endswith(_exec_test_exts):
+                    desc = f"{wo_data.get('title', '')}\n{wo_data.get('description', '')}"
+                    m_test = re.search(
+                        r"tests?/[A-Za-z0-9_\-./]+\.(?:py|js|ts|mjs|cjs|jsx|tsx|go|rs)",
+                        desc,
+                    )
+                    default_test = (
+                        "tests/test_qa_verification.js"
+                        if (ws / "package.json").is_file()
+                        else "tests/test_qa_verification.py"
+                    )
+                    test_script = m_test.group(0) if m_test else default_test
                     deliv["type"] = "code"
                     deliv["path"] = test_script
                     if not deliv.get("description"):
                         deliv["description"] = f"Automated QA test suite ({test_script})."
+                    deliv_path = test_script
+                    is_test_path = True
                     durable_write_yaml(wo_file, wo_data)
                     if wo_id not in reconciled_ids:
                         reconciled_ids.append(wo_id)

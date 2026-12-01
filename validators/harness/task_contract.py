@@ -507,7 +507,7 @@ def compile_worker_task_contract(
                 elif worker_role in ("frontend", "ui") or worker_agent == "gemini":
                     replacement_deliv = "index.html"
                 elif worker_role in ("qa", "test") or worker_agent == "gemma":
-                    replacement_deliv = "tests/test_qa_verification.py"
+                    replacement_deliv = "tests/test_qa_verification.js" if (Path(workspace) / "package.json").is_file() else "tests/test_qa_verification.py"
                 elif worker_role in ("gitops", "release") or worker_agent == "local-llm":
                     replacement_deliv = "VERSION.md"
             deliverable = replacement_deliv or ""

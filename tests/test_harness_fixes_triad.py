@@ -314,3 +314,136 @@ def test_authoring_daemon_normalizes_architect_assignments(tmp_path: Path):
     records = synthesize_child_work_orders(ws, plan={"metadata": {"work_orders": proposed}})
     assert len(records) == 1
     assert records[0]["assigned_agents"] == ["gemini"]
+
+
+# ─── Fix 4 & 5: Completed Work Order Lock Release & Polyglot QA Tests ─────
+
+
+def test_completed_work_orders_do_not_lock_deliverables_in_post_turn_gates(tmp_path: Path):
+    from validators.harness.contract_gate import (
+        _collect_peer_owned_deliverables as cg_collect,
+        verify_post_execution as cg_verify_post,
+    )
+    from validators.harness.contract_validation import (
+        _collect_peer_owned_deliverables as cv_collect,
+        verify_post_execution as cv_verify_post,
+    )
+
+    comp_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
+    active_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    contracts_dir = tmp_path / ".sync" / "contracts"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    active_dir.mkdir(parents=True, exist_ok=True)
+    contracts_dir.mkdir(parents=True, exist_ok=True)
+
+    # WO-001 completed by frontend (gemini) creating src/app.js
+    (comp_dir / "WO-001.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-001",
+            "status": "COMPLETED",
+            "assigned_agents": ["gemini"],
+            "deliverable": {"type": "code", "path": "src/app.js"},
+        }),
+        encoding="utf-8",
+    )
+    # WO-003 active by another peer owning src/other.css
+    (active_dir / "WO-003.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-003",
+            "status": "ACTIVE",
+            "assigned_agents": ["gemini"],
+            "deliverable": {"type": "code", "path": "src/other.css"},
+        }),
+        encoding="utf-8",
+    )
+    # WO-002 active for backend (codex) whose contract explicitly allows src/app.js
+    (active_dir / "WO-002.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-002",
+            "status": "ACTIVE",
+            "assigned_agents": ["codex"],
+            "dependencies": ["WO-001"],
+            "deliverable": {"type": "code", "path": "src/app.js"},
+        }),
+        encoding="utf-8",
+    )
+    (contracts_dir / "WO-002.yaml").write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "agent_id": "codex",
+            "work_order": "WO-002",
+            "identity": {"role": "backend", "reports_to": "claude"},
+            "scope": {"allow": [{"module": "src/app.js"}], "deny": [], "write": "read-write"},
+            "budget": {"max_files_touched": 3, "max_tokens": 10000},
+        }),
+        encoding="utf-8",
+    )
+
+    owned_cg = cg_collect(tmp_path, "WO-002", "codex")
+    owned_cv = cv_collect(tmp_path, "WO-002", "codex")
+    assert owned_cg == owned_cv
+    assert "src/app.js" not in owned_cg
+    assert "src/other.css" in owned_cg
+
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "app.js").write_text("// updated by backend\n", encoding="utf-8")
+    task = type("FakeTask", (), {"work_order_id": "WO-002", "role": "backend", "deliverable_path": "src/app.js"})()
+    decision = type("FakeDecision", (), {"status": "completed", "modified_files": ["src/app.js"]})()
+
+    cg_verify_post(tmp_path, "codex", task, decision, observed_files=["src/app.js"])
+    cv_verify_post(tmp_path, "codex", task, decision, observed_files=["src/app.js"])
+
+
+def test_qa_reconciliation_preserves_js_test_deliverable_and_readiness_detects_js(tmp_path: Path):
+    from validators.kernel.daemon.authoring import reconcile_active_work_orders_with_plan
+    from validators.harness.authoring_readiness import _planned_test_paths
+
+    (tmp_path / "PLAN.md").write_text(
+        "# Plan\n\n## Milestones & Roadmap\n- [ ] Milestone 7: QA Verification (Agent: gemma)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "package.json").write_text('{"name": "app", "type": "module"}', encoding="utf-8")
+    active_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    active_dir.mkdir(parents=True, exist_ok=True)
+
+    wo_file = active_dir / "WO-055.yaml"
+    wo_data = {
+        "id": "WO-055",
+        "type": "VALIDATION",
+        "title": "QA Verification Suite",
+        "status": "ACTIVE",
+        "priority": "P1",
+        "assigned_agents": ["gemma"],
+        "dependencies": [],
+        "milestone_id": "Milestone 7",
+        "deliverable": {"type": "code", "path": "tests/test_qa_verification.js", "description": "JS QA suite"},
+        "description": "Create Node.js verification test at tests/test_qa_verification.js",
+        "synthesized_by": "architect_delegation",
+    }
+    wo_file.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+
+    reconcile_active_work_orders_with_plan(tmp_path)
+
+    saved = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
+    assert saved["deliverable"]["path"] == "tests/test_qa_verification.js"
+    assert "tests/test_qa_verification.js" in _planned_test_paths(saved)
+
+    # Also verify doc deliverable in a Node.js project normalizes to .js from description
+    wo_doc = {
+        "id": "WO-055",
+        "type": "VALIDATION",
+        "title": "QA Report",
+        "status": "ACTIVE",
+        "priority": "P1",
+        "assigned_agents": ["gemma"],
+        "dependencies": [],
+        "milestone_id": "Milestone 7",
+        "deliverable": {"type": "doc", "path": "tests/report.md"},
+        "description": "Write test suite at tests/api.test.js",
+        "synthesized_by": "architect_delegation",
+    }
+    wo_file.write_text(yaml.safe_dump(wo_doc, sort_keys=False), encoding="utf-8")
+    reconcile_active_work_orders_with_plan(tmp_path)
+    saved_doc = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
+    assert saved_doc["deliverable"]["path"] == "tests/api.test.js"
+    assert "tests/api.test.js" in _planned_test_paths(saved_doc)

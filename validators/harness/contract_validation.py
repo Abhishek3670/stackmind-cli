@@ -26,7 +26,10 @@ from validators.knowledge.contract import (
     module_matches,
 )
 from validators.knowledge.api import KnowledgeAPI
-from validators.harness.contract_gate import load_harness_contract
+from validators.harness.contract_gate import (
+    load_harness_contract,
+    _collect_peer_owned_deliverables,
+)
 from validators.harness.authoring_role import (
     architecture_contract_repair_exempt,
     is_sync_deny_pattern,
@@ -318,58 +321,3 @@ def verify_post_execution(
         from .d024_gate import D024Gate
 
         D024Gate().verify_gitops_preconditions(project_path, task.work_order_id)
-
-
-def _collect_peer_owned_deliverables(
-    project_path: Path, own_wo_id: str | None, current_agent: str
-) -> dict[str, tuple[str, str]]:
-    """Map normalized file path -> (work_order_id, assigned_agent) for files owned by other workers.
-
-    This is duplicated from authoring_gate.py to avoid circular imports; consider
-    consolidating in a future refactor.
-    """
-    owned: dict[str, tuple[str, str]] = {}
-    base = Path(project_path) / ".sync" / "work-orders"
-    if not base.is_dir():
-        return owned
-    norm_agent = str(current_agent or "").lower().strip()
-    import yaml
-
-    for bucket in ("ACTIVE", "COMPLETED"):
-        b_dir = base / bucket
-        if not b_dir.is_dir():
-            continue
-        for wo_file in b_dir.glob("*.yaml"):
-            if wo_file.stem == own_wo_id or wo_file.stem in ("WO-000", ".gitkeep"):
-                continue
-            try:
-                data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(data, dict):
-                continue
-            if str(data.get("status", "")).upper() in ("CANCELLED", "FAILED"):
-                continue
-            assigned = data.get("assigned_agents") or []
-            if isinstance(assigned, str):
-                assigned = [assigned]
-            assigned_norm = [str(a).lower().strip() for a in assigned]
-            if norm_agent and norm_agent in assigned_norm:
-                continue
-            peer_agent = assigned_norm[0] if assigned_norm else "unknown"
-            from .contract_gate import _is_ephemeral_test_file
-            deliv = data.get("deliverable")
-            if isinstance(deliv, dict) and deliv.get("path"):
-                p = str(deliv["path"]).replace("\\", "/").strip().lstrip("/")
-                if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
-                    owned[p] = (wo_file.stem, peer_agent)
-            for extra in data.get("deliverables") or []:
-                if isinstance(extra, dict) and extra.get("path"):
-                    p = str(extra["path"]).replace("\\", "/").strip().lstrip("/")
-                    if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
-                        owned[p] = (wo_file.stem, peer_agent)
-                elif isinstance(extra, str) and extra.strip():
-                    p = extra.replace("\\", "/").strip().lstrip("/")
-                    if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
-                        owned[p] = (wo_file.stem, peer_agent)
-    return owned

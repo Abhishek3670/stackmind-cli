@@ -550,7 +550,9 @@ def _is_code_deliverable(deliv_type: str, deliv_path: str) -> bool:
     return any(lower.endswith(ext) for ext in _CODE_EXTENSIONS)
 
 
-_TEST_PATH_PATTERN = re.compile(r"(?:\b|[\s`\"'(\[])(?:tests?/)?[A-Za-z0-9_\-/]*test_[A-Za-z0-9_\-]+\.py")
+_TEST_PATH_PATTERN = re.compile(
+    r"(?:\b|[\s`\"'(\[])(?:tests?/)?(?:[A-Za-z0-9_\-/]*test_[A-Za-z0-9_\-]+|[A-Za-z0-9_\-/]+(?:_test|\.test|\.spec))\.(?:py|js|ts|mjs|cjs|jsx|tsx)"
+)
 
 
 def _extract_deliverable(data: dict[str, Any]) -> dict[str, Any] | None:

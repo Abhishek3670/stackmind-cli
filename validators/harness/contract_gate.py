@@ -219,7 +219,10 @@ def _collect_peer_owned_deliverables(
     if norm_agent in ("claude", "architecture"):
         return owned
     import yaml
-    for bucket in ("ACTIVE", "COMPLETED"):
+    # Only ACTIVE work orders lock deliverables from concurrent peer writes;
+    # completed work orders belong to baseline workspace state and may be modified
+    # by subsequent dependent work orders whose contracts allow them.
+    for bucket in ("ACTIVE",):
         b_dir = base / bucket
         if not b_dir.is_dir():
             continue
@@ -232,7 +235,7 @@ def _collect_peer_owned_deliverables(
                 continue
             if not isinstance(data, dict):
                 continue
-            if str(data.get("status", "")).upper() in ("CANCELLED", "FAILED"):
+            if str(data.get("status", "")).upper() in ("CANCELLED", "FAILED", "COMPLETED", "SUPERSEDED"):
                 continue
             assigned = data.get("assigned_agents") or []
             if isinstance(assigned, str):
