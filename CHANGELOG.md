@@ -5,6 +5,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.21.0] - 2026-12-03
+
+### Added
+- **Strict Runtime & Final Acceptance Gates (`STACKMIND_STRICT_GATES_MODE=shadow|enforce`)**:
+  - Added [`validators/harness/strict_runtime_gate.py`](validators/harness/strict_runtime_gate.py) (`shadow` by default) to deterministically validate installed `node_modules/<pkg>/package.json` manifests vs. declared dependencies and undeclared JS/TS imports, resolve HTML `<script>`/`<link>`/service-worker and local module imports on disk, and execute a loopback ephemeral-port HTTP server boot probe (`GET /api/health` with direct `ProxyHandler({})`).
+  - Wired strict runtime findings and explicit command `returncode`/`exit_code` verification (`_has_explicit_returncode`) into `IntegrationGate` (`validators/harness/integration_gate.py`), plus `FINAL_REVIEW` checks in `evaluate_final_acceptance` (`validators/harness/review_gate.py`) flagging `QA_NO_TEST_EVIDENCE` on code deliverables.
+- **Timeout Recovery Semantics (`BLOCKED_TIMEOUT`)**:
+  - Added `block_work_order_timeout` in `validators/kernel/work_order_ops.py` so timed-out active work orders transition to `BLOCKED_TIMEOUT` instead of `CANCELLED`, preserve downstream dependency edges during graph healing, and remain mandatory acceptance prerequisites in `required_wo_ids_for_run`.
+  - Updated `LayaDecisionAdapter.decide_recovery_action` (`validators/routing/laya_adapter.py`) and supervisor recovery prompts (`validators/kernel/daemon/supervisor/recovery.py`) to escalate first timeouts to `amend_contract` (`rev + 1`) and repeat timeouts to `architect_fix` (split/restructure guidance).
+- **Polyglot Knowledge Graph & Self-Healing `WorkOrderGraph`**:
+  - Expanded the Tree-sitter knowledge compiler (`validators/knowledge/compiler/`) across JS/TS, Go, Rust, Java, C, C++, HTML, and CSS.
+  - Introduced `WorkOrderGraph` with mtime-based cache invalidation and self-healing dependency reconciliation (`validators/kernel/work_order_ops.py`).
+
+### Fixed
+- **Live Junction Removal, Python 3.10 Safe Cleanup & Sandbox Limits**:
+  - Removed live `node_modules` directory junctions inside scratch temp dirs and implemented Python `>=3.10` `safe_rmtree` and `safe_temp_dir` helpers (`validators/kernel/workspace.py`) that unlink symlinks/junctions safely without recursing into real project dependencies.
+  - Raised default sandbox memory limit to `4096` MB (`validators/harness/sandbox.py`), made unimplemented `browser_*` tool stubs raise `NotImplementedError` instead of returning silent no-op passes, and removed synthesized passing `FINAL_REVIEW` fallbacks.
+- **Bounded, Change-Aware `BLOCKED` Auto-Resume & Completion Integrity**:
+  - Updated `SessionManager._drive_run` (`validators/kernel/daemon/manager.py`) to bound auto-resumes (`STACKMIND_MAX_AUTO_RESUMES=20`, `STACKMIND_MAX_TRANSIENT_AUTO_RESUMES=2`), preserve retry/repair counters across internal resumes (`preserve_counters=True` in `_prepare_run_for_resume` and `unblock_in_flight_work_orders`), and compare normalized, mtime-independent workspace/YAML fingerprints (`_compute_resume_fingerprint`, refreshed post-prepare).
+  - Fixed `delivery_integrity.qa_status` (`validators/harness/delivery_integrity.py`) to return `QA_INCONCLUSIVE` on `NO_TEST_EVIDENCE` / `QA_PROVISIONAL_PASS` ahead of gate checks, prevented `recovery.py` (`_is_valid_completed_wo`) from closing WOs with `missing_deliverables` as `COMPLETED`, and added non-empty directory deliverable hashing in `completion_record_for` (`validators/kernel/daemon/supervisor/release.py`).
+- **Harness Staging, Reconciliation & TUI Responsiveness**:
+  - Protected active repair/rework work orders targeting `COMPLETED` files from being auto-cancelled in `reconcile_active_work_orders_with_plan` (`validators/kernel/daemon/authoring.py`), excluded implied parent directories from scope gates, healed flat placeholder files during staging overlay/commit, and reduced TUI input lag via VT100 line-erase and cached transcript hashing.
+
 ## [3.20.0] - 2026-11-26
 
 ### Added
