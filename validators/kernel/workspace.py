@@ -6,8 +6,10 @@ import fnmatch
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath
+from typing import Iterator
 
 
 HEAVY_IGNORE_DIRS = frozenset({
@@ -49,32 +51,56 @@ HEAVY_BINARY_EXTENSIONS = frozenset({
 })
 
 
-def link_shared_dependency_dir(src_dir: Path, dst_dir: Path) -> bool:
-    """Link an existing dependency dir (e.g. node_modules) into scratch/staged roots without copying."""
-    try:
-        target = src_dir.resolve()
-        if not target.is_dir() or os.path.lexists(dst_dir):
-            return False
-        dst_dir.parent.mkdir(parents=True, exist_ok=True)
-        if os.name == "nt":
-            import _winapi
+def safe_rmtree(path: Path | str, *, ignore_errors: bool = False) -> None:
+    """Recursively remove a directory tree without traversing NTFS junctions or symlinks (Python >=3.10)."""
+    from .turn_snapshot import is_reparse_point
 
+    target = Path(path)
+    if not os.path.lexists(target):
+        return
+    if is_reparse_point(target):
+        try:
             try:
-                _winapi.CreateJunction(str(target), str(dst_dir))
+                os.rmdir(target)
             except OSError:
-                # _winapi.CreateJunction creates dst_dir before setting the reparse point;
-                # remove the empty directory if setting the junction fails.
-                if dst_dir.is_dir() and not dst_dir.is_junction():
-                    try:
-                        dst_dir.rmdir()
-                    except OSError:
-                        pass
+                os.unlink(target)
+        except OSError:
+            if not ignore_errors:
                 raise
-        else:
-            os.symlink(target, dst_dir, target_is_directory=True)
-        return True
-    except OSError:
-        return False
+        return
+
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        for d in list(dirnames):
+            dp = os.path.join(dirpath, d)
+            if is_reparse_point(dp):
+                dirnames.remove(d)
+                try:
+                    os.rmdir(dp)
+                except OSError:
+                    try:
+                        os.unlink(dp)
+                    except OSError:
+                        if not ignore_errors:
+                            raise
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            if is_reparse_point(fp):
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    if not ignore_errors:
+                        raise
+    shutil.rmtree(target, ignore_errors=ignore_errors)
+
+
+@contextmanager
+def safe_temp_dir(prefix: str = "stackmind-stage-") -> Iterator[str]:
+    """Create a temporary directory cleaned up via junction-safe safe_rmtree."""
+    tmp_dir = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield tmp_dir
+    finally:
+        safe_rmtree(tmp_dir, ignore_errors=True)
 
 
 def is_dataset_dir(p: Path) -> bool:
@@ -215,9 +241,6 @@ class ScratchWorkspace:
             ]
             if remaining:
                 raise shutil.Error(remaining)
-        auth_nm = authoritative / "node_modules"
-        if auth_nm.is_dir() and not (root / "node_modules").exists():
-            link_shared_dependency_dir(auth_nm, root / "node_modules")
         return cls(authoritative, root.resolve(), attempt_id)
 
     def path_for(self, relative_target: str) -> Path:
@@ -228,13 +251,6 @@ class ScratchWorkspace:
         try:
             resolved.relative_to(self.root)
         except ValueError as exc:
-            if candidate.parts and candidate.parts[0] == "node_modules":
-                auth_nm = (self.authoritative_root / "node_modules").resolve()
-                try:
-                    resolved.relative_to(auth_nm)
-                    return self.root / Path(candidate)
-                except ValueError:
-                    pass
             raise WorkspaceEscapeError("Target escapes the scratch workspace") from exc
 
         # Read fallback for .sync protocol files that exist in the authoritative repository

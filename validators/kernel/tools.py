@@ -900,13 +900,18 @@ class ToolGateway:
             raise PermissionError(record.reason)
 
         path = self.workspace.path_for(target)
-        if not path.exists():
+        from .turn_snapshot import is_reparse_point
+        from .workspace import safe_rmtree
+
+        if not os.path.lexists(path):
             raise FileNotFoundError(f"Target '{target}' does not exist")
-        if path.is_file():
-            path.unlink()
+        if is_reparse_point(path) or path.is_file():
+            if is_reparse_point(path):
+                safe_rmtree(path)
+            else:
+                path.unlink()
         elif path.is_dir():
-            import shutil
-            shutil.rmtree(path)
+            safe_rmtree(path)
         self.boundary.journal.complete(record.request.operation_id, "deleted")
 
     def format_file(self, target: str) -> None:
@@ -4624,39 +4629,31 @@ class ToolGateway:
         record = self._authorize(OperationType.BROWSER_OPEN, url)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "opened")
-        return {"status": "open", "url": url}
+        raise NotImplementedError("browser_open is not implemented: no headless browser runtime is configured")
 
     def browser_navigate(self, url: str) -> dict[str, Any]:
         record = self._authorize(OperationType.BROWSER_NAVIGATE, url)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "navigated")
-        return {"status": "navigated", "url": url}
+        raise NotImplementedError("browser_navigate is not implemented: no headless browser runtime is configured")
 
     def browser_click(self, selector: str) -> dict[str, Any]:
         record = self._authorize(OperationType.BROWSER_CLICK, selector)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "clicked")
-        return {"status": "clicked", "selector": selector}
+        raise NotImplementedError("browser_click is not implemented: no headless browser runtime is configured")
 
     def browser_type(self, selector: str, text: str) -> dict[str, Any]:
         record = self._authorize(OperationType.BROWSER_TYPE, selector)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "typed")
-        return {"status": "typed", "selector": selector, "chars": len(text)}
+        raise NotImplementedError("browser_type is not implemented: no headless browser runtime is configured")
 
     def browser_screenshot(self, output_path: str = "screenshot.png") -> str:
         record = self._authorize(OperationType.BROWSER_SCREENSHOT, output_path)
         if not record.authorized:
             raise PermissionError(record.reason)
-        target = self.workspace.root / output_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82")
-        self.boundary.journal.complete(record.request.operation_id, f"saved to {output_path}")
-        return str(target.relative_to(self.workspace.root))
+        raise NotImplementedError("browser_screenshot is not implemented: no headless browser runtime is configured")
 
     def inspect_screenshot(self, screenshot_path: str) -> dict[str, Any]:
         record = self._authorize(OperationType.INSPECT_SCREENSHOT, screenshot_path)

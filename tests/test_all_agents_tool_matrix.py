@@ -186,17 +186,20 @@ def test_exercise_gemini_tools(tmp_path: Path):
     out = _dispatch(provider_gw, "read_file", {"path": "frontend/index.html", "start_line": 2, "end_line": 2})
     assert "<h1>New Header</h1>" in out
 
-    # 4. browser suite (Gemini exclusive)
-    out = _dispatch(provider_gw, "browser_open", {"url": "http://localhost:5173"})
-    assert "open" in out.lower()
-    out = _dispatch(provider_gw, "browser_navigate", {"url": "http://localhost:5173/dashboard"})
-    assert "navigated" in out.lower()
-    out = _dispatch(provider_gw, "browser_click", {"selector": "button#login"})
-    assert "clicked" in out.lower()
-    out = _dispatch(provider_gw, "browser_type", {"selector": "input#email", "text": "test@example.com"})
-    assert "typed" in out.lower()
-    out = _dispatch(provider_gw, "browser_screenshot", {"output_path": "frontend/shot.png"})
-    assert "shot.png" in out.lower()
+    # 4. browser suite fails loudly until headless browser runtime is implemented
+    for tool_name, tool_args in (
+        ("browser_open", {"url": "http://localhost:5173"}),
+        ("browser_navigate", {"url": "http://localhost:5173/dashboard"}),
+        ("browser_click", {"selector": "button#login"}),
+        ("browser_type", {"selector": "input#email", "text": "test@example.com"}),
+        ("browser_screenshot", {"output_path": "frontend/shot.png"}),
+    ):
+        provider_gw.consecutive_failures = 0
+        out = _dispatch(provider_gw, tool_name, tool_args)
+        assert "not implemented" in out.lower()
+        assert not (ws.root / "frontend/shot.png").exists()
+
+    (ws.root / "frontend/shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     out = _dispatch(provider_gw, "inspect_screenshot", {"screenshot_path": "frontend/shot.png"})
     assert "width" in out.lower() or "status" in out.lower() or "shot.png" in out.lower() or "exists" in out.lower()
 

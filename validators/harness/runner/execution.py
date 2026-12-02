@@ -637,10 +637,12 @@ class _ExecutionMixin:
                 # For native tool providers, tools have already changed the
                 # governed scratch workspace.  Legacy decision providers retain
                 # the historical disposable staging copy behavior.
+                from validators.kernel.workspace import safe_temp_dir
+
                 staging_context = (
                     nullcontext(workspace_root)
                     if tool_runtime is not None
-                    else tempfile.TemporaryDirectory()
+                    else safe_temp_dir()
                 )
                 with staging_context as staging_path:
                     staged_root = Path(staging_path) if tool_runtime is not None else Path(staging_path) / self.project_path.name

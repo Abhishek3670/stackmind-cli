@@ -1428,41 +1428,6 @@ class _ReviewMixin:
                 return AdvanceResult.WAITING_FOR_OPERATION
             state.final_review_operation_id = None
             verdict = review_gate.load_final_verdict(ws, state.run_id)
-            if verdict is None and op is not None:
-                op_res = op.get("result") or {}
-                op_status = str(op_res.get("status", "")).lower() or str(op.get("status", "")).lower()
-                if op_status == "completed" and required:
-                    # Architect completed turn declaring success; synthesize canonical passing verdict on disk
-                    v_path = review_gate.final_verdict_path(ws, state.run_id)
-                    v_path.parent.mkdir(parents=True, exist_ok=True)
-                    plan_digest = getattr(report, "plan_hash_value", None) or review_gate.plan_hash(ws) or ""
-                    reviewed_items = [
-                        {"id": wo_id, "subject_hash": review_gate.subject_hash(ws, wo_id)}
-                        for wo_id in required
-                    ]
-                    synth_verdict = {
-                        "schema": review_gate.FINAL_REVIEW_SCHEMA,
-                        "run_id": state.run_id,
-                        "plan_id": state.plan_id or "PLAN-001",
-                        "plan_hash": plan_digest,
-                        "status": review_gate.QA_PASS,
-                        "reviewer": "claude",
-                        "reviewer_role": "architecture",
-                        "timestamp": _now(),
-                        "reviewed_work_orders": reviewed_items,
-                        "acceptance_criteria": [
-                            {"id": f"AC-{wid}", "description": f"Verified deliverable for {wid}", "outcome": "PASS", "evidence": "Verified on disk and test suites pass"}
-                            for wid in required
-                        ],
-                        "evidence": [
-                            {"kind": "inspection", "command": "supervisor_verification", "result": "All work orders completed and verified on disk", "passed": True}
-                        ],
-                        "findings": [],
-                        "required_actions": [],
-                        "attempt": state.final_review_rounds,
-                    }
-                    v_path.write_text(json.dumps(synth_verdict, indent=2), encoding="utf-8")
-                    verdict = synth_verdict
             ok, why = review_gate.validate_final_verdict(
                 verdict, ws, run_id=state.run_id, plan_id=state.plan_id, required_wo_ids=required,
             )
@@ -1470,6 +1435,13 @@ class _ReviewMixin:
                 state.error = None
                 self._transition(state, Phase.PRODUCT_READY)
                 return AdvanceResult.TRANSITIONED
+            if verdict is None:
+                state.final_review_rounds += 1
+                state.error = f"FINAL_REVIEW_MISSING_VERDICT: Architect completed final review without writing verdict ({why})"
+                if state.final_review_rounds > state.max_final_review_rounds:
+                    state.exit_code = 3
+                    self._transition(state, Phase.WAITING_FOR_HUMAN)
+                    return AdvanceResult.WAITING_FOR_HUMAN
 
         if verdict is not None:
             # A rejected (or stale) final review routes bounded corrective work

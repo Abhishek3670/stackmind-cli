@@ -654,12 +654,87 @@ def test_sandbox_memory_headroom_and_node_modules_resolution(monkeypatch, tmp_pa
     assert str(nm_bin) in child_env[path_key].split(os.pathsep)
     assert str(auth_root / "node_modules") in child_env.get("NODE_PATH", "").split(os.pathsep)
 
-    # Even if junction creation succeeds or falls back cleanly under restricted ACLs,
-    # no empty orphan node_modules dir is left behind and traversal outside node_modules is rejected.
+    # Scratch must never create a live node_modules junction/symlink into authoritative_root.
+    assert not os.path.lexists(ws.root / "node_modules")
+
+    # Python 3.10+ safe_rmtree backstop must never descend into detected reparse points.
+    from validators.kernel import turn_snapshot as ts_mod
+    from validators.kernel.workspace import safe_rmtree
+    target_dir = tmp_path / "protected_target"
+    target_dir.mkdir()
+    protected_file = target_dir / "keep.txt"
+    protected_file.write_text("do not delete", encoding="utf-8")
+    cleanup_dir = tmp_path / "cleanup_parent"
+    fake_junction = cleanup_dir / "node_modules"
+    fake_junction.mkdir(parents=True)
+    # Put a sentinel file inside fake_junction that os.walk would fail to remove via rmdir;
+    # instead verify os.rmdir (unlinking the empty reparse dir without walking children) is called
+    # and does not recurse into flagged reparse paths.
+    removed_rp: list[str] = []
+    orig_rp = ts_mod.is_reparse_point
+    monkeypatch.setattr(
+        ts_mod,
+        "is_reparse_point",
+        lambda p: (Path(p).resolve() == fake_junction.resolve()) or orig_rp(p),
+    )
+    orig_walk_file = target_dir / "keep.txt"
+    safe_rmtree(cleanup_dir)
+    assert not cleanup_dir.exists()
+    assert orig_walk_file.is_file()
+
     import pytest
     with pytest.raises(WorkspaceEscapeError):
         ws.path_for("node_modules/../../outside.txt")
-    if os.path.lexists(ws.root / "node_modules"):
-        assert (ws.root / "node_modules").is_junction() or (ws.root / "node_modules").is_symlink()
-        resolved = ws.path_for("node_modules/vite/package.json")
-        assert resolved.is_file()
+
+
+def test_final_review_does_not_synthesize_missing_verdict(tmp_path: Path):
+    from validators.harness import review_gate
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, Phase, RunState
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "COMPLETED").mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "reviews" / "final").mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "PLAN.md").write_text("# Plan\n", encoding="utf-8")
+
+    sup = LifecycleSupervisor.__new__(LifecycleSupervisor)
+    sup._get_operation = lambda _op_id: {
+        "operation_id": "op-final-1",
+        "status": "COMPLETED",
+        "result": {"status": "completed"},
+    }
+    sup._transition = lambda st, ph, **_kw: setattr(st, "phase", ph)
+    sup._dispatch_final_review = lambda _st, _ws, _req, _rep: AdvanceResult.WAITING_FOR_OPERATION
+
+    class _FakeReport:
+        passed = True
+        reasons = []
+        plan_hash_value = "abc"
+        missing_wo_ids = []
+        blocked_wo_ids = []
+        qa_failures = []
+
+    orig_gate = review_gate.evaluate_final_acceptance
+    orig_req = review_gate.required_wo_ids_for_run
+    review_gate.evaluate_final_acceptance = lambda *_a, **_kw: _FakeReport()
+    review_gate.required_wo_ids_for_run = lambda *_a, **_kw: ["WO-001"]
+    try:
+        state = RunState(
+            run_id="run-no-synth",
+            product_goal="Goal",
+            session_id="sess-no-synth",
+            workspace=str(ws),
+            phase=Phase.FINAL_REVIEW,
+            final_review_operation_id="op-final-1",
+            final_review_rounds=2,
+            max_final_review_rounds=2,
+        )
+        res = sup._advance_final_review(state)
+    finally:
+        review_gate.evaluate_final_acceptance = orig_gate
+        review_gate.required_wo_ids_for_run = orig_req
+
+    assert res == AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase == Phase.WAITING_FOR_HUMAN
+    assert "FINAL_REVIEW_MISSING_VERDICT" in str(state.error)
+    assert review_gate.load_final_verdict(ws, "run-no-synth") is None

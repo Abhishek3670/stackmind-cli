@@ -130,11 +130,6 @@ def copy_workspace_for_staging(
         if remaining:
             raise shutil.Error(remaining)
 
-    if "node_modules" not in extra_ignore_patterns and (src / "node_modules").is_dir() and not (dst / "node_modules").exists():
-        from validators.kernel.workspace import link_shared_dependency_dir
-
-        link_shared_dependency_dir(src / "node_modules", dst / "node_modules")
-
     return dst
 
 
@@ -144,7 +139,9 @@ class _StagingMixin:
     def _validate_staged_state(
         self, stage_inputs: dict[str, Any], *, source_root: Path | None = None,
     ) -> list[str]:
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        from validators.kernel.workspace import safe_temp_dir
+
+        with safe_temp_dir() as tmp_dir:
             staged_root = Path(tmp_dir) / self.project_path.name
             copy_workspace_for_staging(self.project_path, staged_root)
             if source_root is not None and source_root.resolve() != self.project_path.resolve():
