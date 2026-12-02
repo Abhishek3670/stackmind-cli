@@ -394,8 +394,8 @@ class LifecycleSupervisor(
                 if hasattr(self.manager, "force_clear_active_operation"):
                     self.manager.force_clear_active_operation(
                         state.session_id,
-                        status="CANCELLED",
-                        reason=f"Turn timed out after {timeout_val:.1f}s",
+                        status="BLOCKED",
+                        reason=f"BLOCKED_TIMEOUT: Turn timed out after {timeout_val:.1f}s",
                     )
                 else:
                     sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
@@ -429,7 +429,12 @@ class LifecycleSupervisor(
                 ),
             )
             if retries >= state.max_worker_retries or timeout_worker_decision.outcome is RetryOutcome.BUDGET_EXHAUSTED:
-                self.escalate_wo_to_recovery(state, wo_id, reason=f"Worker turn timed out after {timeout_val:.1f}s")
+                self.escalate_wo_to_recovery(
+                    state,
+                    wo_id,
+                    reason=f"BLOCKED_TIMEOUT: Worker turn timed out after {timeout_val:.1f}s",
+                    failure_code="WORKER_TIMEOUT",
+                )
                 self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
             else:
                 state.error = f"WORKER_TIMEOUT: Turn timed out after {timeout_val:.1f}s (retry {retries}/{state.max_worker_retries})"
@@ -449,7 +454,12 @@ class LifecycleSupervisor(
                 ),
             )
             if reworks >= state.max_qa_reworks or timeout_qa_decision.outcome is RetryOutcome.BUDGET_EXHAUSTED:
-                self.escalate_wo_to_recovery(state, wo_id, reason=f"QA review timed out after {timeout_val:.1f}s")
+                self.escalate_wo_to_recovery(
+                    state,
+                    wo_id,
+                    reason=f"BLOCKED_TIMEOUT: QA review timed out after {timeout_val:.1f}s",
+                    failure_code="QA_TIMEOUT",
+                )
                 self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
             else:
                 state.error = f"QA_TIMEOUT: Review timed out after {timeout_val:.1f}s (round {reworks}/{state.max_qa_reworks})"

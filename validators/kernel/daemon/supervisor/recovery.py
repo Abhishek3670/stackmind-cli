@@ -1307,9 +1307,26 @@ class _RecoveryMixin:
                 "You MUST structurally resolve the failure: amend the contract scope, correct the deliverable path, or re-assign/split the work order.\n\n"
             )
 
+        failure_code_val = str(
+            evidence.get("failure_code")
+            or getattr(self, "_classify_failure_code", lambda r: "WORKER_FAILURE")(
+                evidence.get("canonical_message") or evidence.get("raw_reason") or state.error or ""
+            )
+        )
+        timeout_note = ""
+        if failure_code_val.upper() in ("WORKER_TIMEOUT", "QA_TIMEOUT", "BLOCKED_TIMEOUT") or "timed out" in str(
+            evidence.get("canonical_message") or evidence.get("raw_reason") or ""
+        ).lower():
+            timeout_note = (
+                "\n⏱️ TIMEOUT RECOVERY POLICY: Timed-out work orders enter BLOCKED_TIMEOUT (never CANCELLED). "
+                "Do NOT cancel required application deliverables on timeout. Choose 'split_work_order' to divide large tasks, "
+                "'amend_contract' to expand limits/tighten scope, or 'architect_fix' to unblock cleanly.\n\n"
+            )
+
         return (
             f"ARCHITECT RECOVERY DECISION required for work order {wo_id}.\n\n"
             + deadlock_note
+            + timeout_note
             + cb_warning
             + "A governed worker execution was blocked. "
             "Bounded evidence packet:\n"

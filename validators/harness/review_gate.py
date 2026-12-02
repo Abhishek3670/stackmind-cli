@@ -1166,6 +1166,17 @@ def required_wo_ids_for_run(state: Any, workspace: Path | str) -> list[str]:
         + list(getattr(state, "published_wo_ids", []) or [])
         + list(getattr(state, "completed_wo_ids", []) or [])
     )
+    active_dir = Path(workspace) / ".sync" / "work-orders" / "ACTIVE"
+    if active_dir.is_dir():
+        for wf in sorted(active_dir.glob("WO-*.yaml")):
+            try:
+                wdata = yaml.safe_load(wf.read_text(encoding="utf-8")) or {}
+            except Exception:
+                continue
+            if isinstance(wdata, dict) and str(wdata.get("status", "")).upper() == "BLOCKED_TIMEOUT":
+                wid = str(wdata.get("id") or wf.stem)
+                if wid and wid not in ids:
+                    ids.append(wid)
     for wo_id in ids:
         wo_id = str(wo_id)
         if not wo_id or wo_id in superseded or wo_id in excluded:
@@ -1220,12 +1231,37 @@ def evaluate_final_acceptance(state: Any, workspace: Path | str) -> FinalAccepta
         completed.add(str(integrated))
 
     qa_failures: list[str] = []
+    from validators.harness.strict_runtime_gate import strict_gates_mode
+
+    strict_mode = strict_gates_mode()
+    no_test_shadow: list[str] = []
     for wo_id in required:
         if wo_id in missing:
             continue
         decision = evaluate_qa_gate(ws, wo_id)
         if not decision.passed:
             qa_failures.append(f"{wo_id}: {decision.detail or decision.reason}")
+            continue
+        verdict_obj = load_qa_verdict(ws, wo_id)
+        if isinstance(verdict_obj, dict) and str(verdict_obj.get("verdict", "")).upper() in (
+            QA_NO_TEST_EVIDENCE, QA_PROVISIONAL_PASS, "QA_NO_TEST_EVIDENCE"
+        ) and requires_qa(ws, wo_id):
+            msg = f"{wo_id}: QA verdict is NO_TEST_EVIDENCE (provisional); real test PASS is required at final review"
+            if strict_mode == "enforce":
+                qa_failures.append(msg)
+            else:
+                no_test_shadow.append(msg)
+    if no_test_shadow and hasattr(state, "strict_gate_shadow_findings"):
+        existing = list(getattr(state, "strict_gate_shadow_findings", []) or [])
+        seen = {(f.get("check"), f.get("message")) for f in existing if isinstance(f, dict)}
+        for msg in no_test_shadow:
+            if ("final_qa_no_test_evidence", msg) not in seen:
+                existing.append({
+                    "check": "final_qa_no_test_evidence",
+                    "mode": strict_mode,
+                    "message": msg,
+                })
+        state.strict_gate_shadow_findings = existing[-50:]
     if qa_failures:
         reasons.append("mandatory QA gate is not satisfied for: " + "; ".join(qa_failures))
 

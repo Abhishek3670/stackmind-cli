@@ -362,6 +362,37 @@ class IntegrationGate:
         blocker_details.extend(entrypoint_blockers)
         evidence_dict["entrypoint"] = entrypoint_evidence
 
+        # 4c. Strict Full-Stack Runtime Gates (manifest/deps, HTML/JS imports, HTTP boot probe)
+        from validators.harness.strict_runtime_gate import evaluate_strict_runtime_checks
+
+        strict_res = evaluate_strict_runtime_checks(self.workspace, state=state)
+        strict_mode = strict_res["mode"]
+        shadow_findings: list[dict[str, Any]] = list(strict_res["findings"])
+        for sc in strict_res["results"]:
+            if not sc.passed and strict_mode == "enforce":
+                issues.extend(sc.findings)
+                for msg in sc.findings:
+                    blocker_details.append({
+                        "finding": msg,
+                        "remediation": "Resolve manifest dependencies, missing imports/assets, and server boot errors before integration approval",
+                        "path": str((sc.evidence or {}).get("entrypoint") or "package.json"),
+                    })
+                checks.append(IntegrationCheck(
+                    name=sc.name,
+                    passed=False,
+                    status="failed",
+                    message=sc.message,
+                    evidence=dict(sc.evidence),
+                ))
+            else:
+                checks.append(IntegrationCheck(
+                    name=sc.name,
+                    passed=True,
+                    status="shadow_failed" if not sc.passed else sc.status,
+                    message=sc.message if sc.passed else f"[SHADOW] {sc.message}",
+                    evidence=dict(sc.evidence),
+                ))
+
         # 5. Anti-Fabrication Rule: LLM claim vs Deterministic reality
         op_res = (integration_op or {}).get("result") or {}
         llm_claimed_completed = str(op_res.get("status", "")).lower() == "completed"
@@ -394,6 +425,16 @@ class IntegrationGate:
         evidence_dict["passed"] = overall_passed
         evidence_dict["issues_count"] = len(issues)
         evidence_dict["skipped_checks"] = [c.to_dict() for c in checks if c.status == "skipped"]
+        evidence_dict["strict_gates_mode"] = strict_mode
+        if "test_execution_missing_returncode" in (evidence_dict.get("tests") or {}):
+            for mr in evidence_dict["tests"]["test_execution_missing_returncode"]:
+                shadow_findings.append({
+                    "check": "test_execution_missing_returncode",
+                    "mode": strict_mode,
+                    "message": f"Recorded test command '{mr}' lacked an explicit returncode/status",
+                    "evidence": {"command": mr},
+                })
+        evidence_dict["strict_shadow_findings"] = shadow_findings
 
         return IntegrationGateDecision(
             passed=overall_passed,
@@ -747,7 +788,12 @@ class IntegrationGate:
             tokens = self._parse_command_tokens(cmd_str)
             tool_name = entry.get("tool") or entry.get("name")
             if self._is_test_command(tokens) or tool_name in ("run_tests", "pytest", "test"):
-                test_runs.append({"command": cmd_str or str(tool_name), "tokens": tokens, "returncode": rc})
+                test_runs.append({
+                    "command": cmd_str or str(tool_name),
+                    "tokens": tokens,
+                    "returncode": rc,
+                    "missing_returncode": not self._has_explicit_returncode(entry),
+                })
 
         rel_test_paths = [p.relative_to(self.workspace).as_posix() for p in unique_test_files]
 
@@ -781,10 +827,20 @@ class IntegrationGate:
             latest_runs[norm_key] = r
 
         evaluated_runs = list(latest_runs.values())
-        failed_runs = [r for r in evaluated_runs if r.get("returncode", 0) != 0]
+        from validators.harness.strict_runtime_gate import strict_gates_mode
+
+        strict_mode = strict_gates_mode()
+        missing_rc_cmds = [r.get("command") for r in evaluated_runs if r.get("missing_returncode")]
+        if missing_rc_cmds and strict_mode == "enforce":
+            failed_runs = [r for r in evaluated_runs if r.get("missing_returncode") or r.get("returncode", 0) != 0]
+        else:
+            failed_runs = [r for r in evaluated_runs if r.get("returncode", 0) != 0]
         if failed_runs:
             for r in failed_runs:
-                msg = f"Deterministic test failure: command '{r.get('command')}' failed with exit code {r.get('returncode')}"
+                if r.get("missing_returncode") and strict_mode == "enforce":
+                    msg = f"Deterministic test failure: command '{r.get('command')}' did not record an explicit exit code"
+                else:
+                    msg = f"Deterministic test failure: command '{r.get('command')}' failed with exit code {r.get('returncode')}"
                 issues.append(msg)
                 blockers.append({
                     "finding": msg,
@@ -804,17 +860,31 @@ class IntegrationGate:
                 {"test_files": rel_test_paths, "runs": evaluated_runs},
             )
 
+        test_ev = {"test_files": rel_test_paths, "runs": evaluated_runs}
+        if missing_rc_cmds:
+            test_ev["test_execution_missing_returncode"] = missing_rc_cmds
+        if missing_rc_cmds and state is not None:
+            shadow_list = list(getattr(state, "strict_gate_shadow_findings", []) or [])
+            for mr in missing_rc_cmds:
+                shadow_list.append({
+                    "check": "test_execution_missing_returncode",
+                    "mode": strict_mode,
+                    "message": f"Recorded test command '{mr}' lacked an explicit returncode/status",
+                    "evidence": {"command": mr},
+                })
+            state.strict_gate_shadow_findings = shadow_list[-50:]
+
         return (
             IntegrationCheck(
                 name="test_execution",
                 passed=True,
                 status="passed",
                 message=f"Recorded {len(evaluated_runs)} successful test execution(s) with exit code 0",
-                evidence={"test_files": rel_test_paths, "runs": evaluated_runs},
+                evidence=test_ev,
             ),
             [],
             [],
-            {"test_files": rel_test_paths, "runs": evaluated_runs},
+            test_ev,
         )
 
     def _check_build_execution_integrity(
@@ -1875,6 +1945,21 @@ class IntegrationGate:
             return False
 
         return False
+
+    @staticmethod
+    def _has_explicit_returncode(entry: dict[str, Any]) -> bool:
+        """Return True only if the audit entry carries an explicit exit code or terminal status."""
+        tool_name = entry.get("tool") or entry.get("name")
+        if "command" in entry or "CommandLine" in entry:
+            return "returncode" in entry or "exit_code" in entry
+        if tool_name in ("run_command", "bash", "execute_command"):
+            res = entry.get("result") or {}
+            return (
+                isinstance(res, dict) and ("returncode" in res or "exit_code" in res)
+            ) or "returncode" in entry or "exit_code" in entry
+        if tool_name in ("run_tests", "pytest", "test"):
+            return any(k in entry for k in ("returncode", "exit_code", "status", "passed", "failed"))
+        return "returncode" in entry or "exit_code" in entry
 
     @staticmethod
     def _extract_command_info(entry: dict[str, Any]) -> tuple[str, int]:

@@ -610,6 +610,29 @@ class LayaDecisionAdapter:
             "PROCESS_FAILED",
             "DEPENDENCY_ERROR",
         }
+        is_timeout = (
+            code_upper in ("WORKER_TIMEOUT", "QA_TIMEOUT", "BLOCKED_TIMEOUT", "RECOVERY_TIMEOUT")
+            or "timed out" in err_lower
+            or "blocked_timeout" in err_lower
+        )
+        timeout_attempts = int(ev.get("recovery_attempt") or ev.get("attempt_count") or ev.get("retry") or 0)
+        if is_timeout:
+            curr_rev = int(ev.get("contract_revision") or 1)
+            if timeout_attempts <= 1:
+                return {
+                    "work_order": wo_id,
+                    "action": "amend_contract",
+                    "reason": f"Decision Specialist (Laya): Timeout on {wo_id} (BLOCKED_TIMEOUT); raise limits/timeout or tighten scope before re-dispatching",
+                    "contract_revision": curr_rev + 1,
+                    "failure_code": code_upper or "WORKER_TIMEOUT",
+                }
+            return {
+                "work_order": wo_id,
+                "action": "architect_fix",
+                "reason": f"Decision Specialist (Laya): Repeated timeouts on {wo_id} (BLOCKED_TIMEOUT); split work order or restructure deliverable scope instead of cancelling",
+                "failure_code": code_upper or "WORKER_TIMEOUT",
+            }
+
         is_transient = (
             code_upper in transient_codes
             or any(kw in err_lower for kw in (
@@ -622,7 +645,6 @@ class LayaDecisionAdapter:
                 "requirements.txt",
                 "package.json",
                 "pyproject.toml",
-                "timed out",
                 "loop guard",
                 "consecutive tool failures",
                 "tool loop exhausted",

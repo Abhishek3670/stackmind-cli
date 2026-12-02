@@ -77,15 +77,16 @@ class _ControlsMixin:
 
         return reconciled
 
-    def unblock_in_flight_work_orders(self, state: RunState) -> None:
+    def unblock_in_flight_work_orders(self, state: RunState, *, preserve_counters: bool = False) -> None:
         """Reset non-completed work orders on disk back to ACTIVE when resuming a run."""
         state.stall_ticks = 0
-        state.authoring_repair_attempts = 0
-        state.blocked_wo_ids.clear()
-        state.recovery_wo_id = None
-        state.recovery_decision_operation_id = None
-        state.final_prerequisite_rounds = 0
-        state.error = None
+        if not preserve_counters:
+            state.authoring_repair_attempts = 0
+            state.blocked_wo_ids.clear()
+            state.recovery_wo_id = None
+            state.recovery_decision_operation_id = None
+            state.final_prerequisite_rounds = 0
+            state.error = None
         if hasattr(self, "manager") and hasattr(self.manager, "_sessions"):
             sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
             if sess and sess.get("state") in {"CANCELLED", "PAUSED", "WAITING", "BLOCKED", "FAILED"}:

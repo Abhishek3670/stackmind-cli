@@ -1693,9 +1693,15 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
             synth = str(wo_data.get("synthesized_by", "")).lower()
             wo_type = str(wo_data.get("type", "")).upper()
             is_delegated_or_repair = (
-                synth in ("architect_delegation", "recovery-repair", "recovery", "qa_defect", "repair")
-                or wo_type in ("FIX", "BUGFIX", "HOTFIX", "REFACTOR")
-                or any(kw in str(wo_data.get("title", "")).lower() for kw in ("repair ", "rework ", "defect "))
+                bool(wo_data.get("is_repair"))
+                or bool(wo_data.get("repair_target") or wo_data.get("parent_work_order") or wo_data.get("replaces"))
+                or synth in (
+                    "architect_delegation", "architect_repair", "architect_recovery",
+                    "recovery-repair", "recovery", "qa_defect", "repair",
+                    "integration_review", "final_review",
+                )
+                or wo_type in ("FIX", "BUGFIX", "HOTFIX", "REFACTOR", "REPAIR", "REWORK")
+                or any(kw in str(wo_data.get("title", "")).lower() for kw in ("repair ", "rework ", "defect ", "integration fix", "fix "))
             )
             wo_paths = _wo_deliverable_paths(wo_data)
 

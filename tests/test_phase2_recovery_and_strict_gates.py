@@ -1,0 +1,317 @@
+"""Tests for Phase 2 recovery semantics, change-aware BLOCKED auto-resume, and shadow/enforce strict gates."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+
+def test_turn_timeout_marks_blocked_timeout_not_cancelled_and_stays_required(tmp_path: Path):
+    from validators.harness import review_gate
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+    from validators.kernel.work_order_ops import heal_work_order_graph
+
+    ws = tmp_path / "ws"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    active_dir.mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "work-orders" / "COMPLETED").mkdir(parents=True, exist_ok=True)
+
+    (active_dir / "WO-001.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-001",
+            "title": "API module",
+            "status": "ACTIVE",
+            "assigned_agents": ["backend"],
+            "dependencies": [],
+            "deliverable": {"type": "code", "path": "src/api.js"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-002.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-002",
+            "title": "UI module",
+            "status": "ACTIVE",
+            "assigned_agents": ["frontend"],
+            "dependencies": ["WO-001"],
+            "deliverable": {"type": "code", "path": "src/ui.js"},
+        }),
+        encoding="utf-8",
+    )
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    _cancel, op_id = mgr.begin_operation(sess["session_id"], "turn")
+    mgr._sessions[sess["session_id"]]["journal"][-1]["work_order_id"] = "WO-001"
+
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-to",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.EXECUTING,
+        executing_wo_id="WO-001",
+        worker_wo_ids=["WO-001", "WO-002"],
+        max_worker_retries=1,
+    )
+    sup._transition(state, Phase.EXECUTING)
+
+    sup._handle_turn_timeout(state)
+
+    wo1 = yaml.safe_load((active_dir / "WO-001.yaml").read_text(encoding="utf-8"))
+    assert wo1["status"] == "BLOCKED_TIMEOUT"
+    assert "cancellation_reason" not in wo1
+
+    # Graph self-healing must NOT prune dependencies on a BLOCKED_TIMEOUT work order.
+    heal_work_order_graph(ws)
+    wo2 = yaml.safe_load((active_dir / "WO-002.yaml").read_text(encoding="utf-8"))
+    assert wo2["dependencies"] == ["WO-001"]
+
+    # Acceptance prerequisites must still require BLOCKED_TIMEOUT WO-001 even if removed from worker_wo_ids.
+    state.worker_wo_ids = ["WO-002"]
+    assert "WO-001" in review_gate.required_wo_ids_for_run(state, ws)
+
+
+def test_laya_timeout_policy_amends_then_splits_never_cancels():
+    from validators.routing.laya_adapter import LayaDecisionAdapter
+
+    laya = LayaDecisionAdapter()
+    first = laya.decide_recovery_action(
+        wo_id="WO-107",
+        error_message="BLOCKED_TIMEOUT: Worker turn timed out after 600.0s",
+        failure_code="WORKER_TIMEOUT",
+        evidence={"contract_revision": 1, "recovery_attempt": 1},
+    )
+    assert first["action"] == "amend_contract"
+    assert first["contract_revision"] == 2
+
+    second = laya.decide_recovery_action(
+        wo_id="WO-107",
+        error_message="BLOCKED_TIMEOUT: Worker turn timed out after 600.0s",
+        failure_code="WORKER_TIMEOUT",
+        evidence={"contract_revision": 2, "recovery_attempt": 2},
+    )
+    assert second["action"] == "architect_fix"
+    assert "split" in second["reason"].lower()
+
+
+def test_repair_work_order_targeting_completed_file_not_cancelled_by_reconcile(tmp_path: Path):
+    from validators.kernel.daemon.authoring import reconcile_active_work_orders_with_plan
+
+    active_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    comp_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
+    active_dir.mkdir(parents=True, exist_ok=True)
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "PLAN.md").write_text("# Plan\n- [ ] Build UI (Agent: gemini)\n", encoding="utf-8")
+
+    (comp_dir / "WO-081.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-081",
+            "status": "COMPLETED",
+            "title": "Build index.html",
+            "assigned_agents": ["gemini"],
+            "deliverable": {"type": "code", "path": "index.html"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-118.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-118",
+            "status": "ACTIVE",
+            "type": "REPAIR",
+            "title": "Integration fix for index.html",
+            "assigned_agents": ["gemini"],
+            "synthesized_by": "architect_repair",
+            "dependencies": [],
+            "deliverable": {"type": "code", "path": "index.html"},
+        }),
+        encoding="utf-8",
+    )
+
+    reconcile_active_work_orders_with_plan(tmp_path)
+
+    saved = yaml.safe_load((active_dir / "WO-118.yaml").read_text(encoding="utf-8"))
+    assert saved["status"] == "ACTIVE"
+    assert "cancellation_reason" not in saved
+
+
+def test_change_aware_auto_resume_keeps_blocked_terminal_without_wiping_counters(tmp_path: Path, monkeypatch):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, Phase, RunState
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "work-orders" / "COMPLETED").mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "contracts").mkdir(parents=True, exist_ok=True)
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    state = RunState(
+        run_id="run-blocked",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.BLOCKED,
+        error="ARCHITECT_REPAIR_EXHAUSTED: non-transient failure",
+        authoring_repair_attempts=2,
+        worker_retries={"WO-001": 2},
+        recovery_attempts={"WO-001": 2},
+        worker_blockers={"WO-001": {"failure_code": "CONTRACT_SCOPE_VIOLATION"}},
+    )
+
+    # 1. preserve_counters=True must NOT erase failure counters or blockers.
+    mgr._prepare_run_for_resume(state, sess, ws, preserve_counters=True)
+    assert state.authoring_repair_attempts == 2
+    assert state.worker_retries == {"WO-001": 2}
+    assert state.recovery_attempts == {"WO-001": 2}
+    assert "WO-001" in state.worker_blockers
+
+    # 2. _drive_run auto-resumes once on new fingerprint, then halts terminal BLOCKED when unchanged.
+    monkeypatch.setattr("validators.kernel.daemon.manager.time.sleep", lambda _s: None)
+    advances = {"n": 0}
+
+    def _always_blocked(st):
+        advances["n"] += 1
+        st.phase = Phase.BLOCKED
+        st.error = "PERMANENT_FAILURE: unresolved defect"
+        return AdvanceResult.BLOCKED
+
+    mgr.supervisor.advance = _always_blocked
+    mgr.supervisor.save_run_state = lambda _s, _w: None
+    mgr._active_runs["run-blocked"] = state
+
+    stop_ev = threading.Event()
+    mgr._drive_run("run-blocked", stop_ev)
+
+    # Tick 1 hits BLOCKED -> 1st resume allowed because prev_fp was None -> Tick 2 hits BLOCKED -> unchanged fp stops!
+    assert advances["n"] == 2
+    assert state._auto_resumes_used == 1
+    assert state.phase == Phase.BLOCKED
+
+
+def test_strict_runtime_gates_shadow_vs_enforce_manifest_imports_and_boot(tmp_path: Path, monkeypatch):
+    from validators.harness import delivery_integrity as di
+    from validators.harness import review_gate
+    from validators.harness.integration_gate import IntegrationGate
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+
+    ws = tmp_path / "app"
+    (ws / "src" / "routes").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / ".sync" / "work-orders" / "COMPLETED").mkdir(parents=True)
+    (ws / ".sync" / "reviews" / "qa").mkdir(parents=True)
+    (ws / "PLAN.md").write_text("# Plan\n", encoding="utf-8")
+
+    # Broken package.json / node_modules / missing uuid / dead index.html import / broken integration server
+    (ws / "package.json").write_text(
+        json.dumps({"name": "demo", "type": "module", "main": "src/server.js", "dependencies": {"express": "^4.19.2"}}),
+        encoding="utf-8",
+    )
+    (ws / "node_modules" / "express").mkdir(parents=True)  # Empty dir, no package.json!
+    (ws / "src" / "routes" / "notes.js").write_text("import { v4 } from 'uuid';\nexport default v4;\n", encoding="utf-8")
+    (ws / "src" / "server.js").write_text("import express from 'express';\n", encoding="utf-8")
+    (ws / "index.html").write_text(
+        '<html><head><script type="module">import "/src/missing.js";</script></head></html>',
+        encoding="utf-8",
+    )
+    (ws / "tests" / "api.test.js").write_text("// test placeholder\n", encoding="utf-8")
+    (ws / ".sync" / "work-orders" / "COMPLETED" / "WO-001.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-001",
+            "status": "COMPLETED",
+            "type": "FEATURE",
+            "assigned_agents": ["backend"],
+            "deliverable": {"type": "code", "path": "src/server.js"},
+        }),
+        encoding="utf-8",
+    )
+    # Minimal passing syntax-only QA verdict with NO_TEST_EVIDENCE
+    (ws / ".sync" / "reviews" / "qa" / "WO-001.json").write_text(
+        json.dumps({
+            "schema": review_gate.QA_VERDICT_SCHEMA,
+            "work_order_id": "WO-001",
+            "reviewer": "gemma",
+            "role": "qa",
+            "verdict": review_gate.QA_NO_TEST_EVIDENCE,
+            "subject_hash": review_gate.subject_hash(ws, "WO-001"),
+            "criteria": [{"id": "WO-001-c1", "outcome": "PASS", "description": "Syntax valid"}],
+            "evidence": [{"kind": "syntax", "command": "node --check src/server.js", "passed": True}],
+        }),
+        encoding="utf-8",
+    )
+    (ws / ".sync" / "reviews" / "final").mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "reviews" / "final" / "run-strict.json").write_text(
+        json.dumps({
+            "schema": review_gate.FINAL_REVIEW_SCHEMA,
+            "run_id": "run-strict",
+            "plan_id": "PLAN-001",
+            "plan_hash": review_gate.plan_hash(ws),
+            "status": "PASS",
+            "reviewer": "claude",
+            "reviewed_work_orders": [{"id": "WO-001", "subject_hash": review_gate.subject_hash(ws, "WO-001")}],
+            "acceptance_criteria": [{"id": "final-1", "outcome": "PASS", "description": "Deliverables reviewed"}],
+        }),
+        encoding="utf-8",
+    )
+    # Audit entry with NO explicit returncode on test command
+    op = {"result": {"status": "completed", "tool_calls_audit": [{"tool": "run_command", "args": {"command": "npx vitest run"}}]}}
+    state = RunState(run_id="run-strict", product_goal="Goal", workspace=str(ws), session_id="s1", phase=Phase.INTEGRATION_REVIEW, worker_wo_ids=["WO-001"], completed_wo_ids=["WO-001"], plan_id="PLAN-001")
+
+    # Shadow mode (default): passes while recording every strict finding!
+    monkeypatch.delenv("STACKMIND_STRICT_GATES_MODE", raising=False)
+    dec_shadow = IntegrationGate(ws).evaluate(state=state, integration_op=op)
+    assert dec_shadow.passed is True
+    checks_seen = {f["check"] for f in dec_shadow.evidence["strict_shadow_findings"]}
+    assert {"strict_manifest_dependencies", "strict_frontend_imports", "strict_http_boot_probe", "test_execution_missing_returncode"} <= checks_seen
+
+    # delivery_integrity.qa_status returns INCONCLUSIVE for NO_TEST_EVIDENCE
+    qa_st, _ = di.qa_status(ws, "WO-001")
+    assert qa_st == di.QA_INCONCLUSIVE
+
+    # Shadow mode final acceptance logs final_qa_no_test_evidence without failing
+    state.integration_evidence = {"passed": True}
+    rep_shadow = review_gate.evaluate_final_acceptance(state, ws)
+    assert rep_shadow.passed is True
+    assert any(f["check"] == "final_qa_no_test_evidence" for f in state.strict_gate_shadow_findings)
+
+    # Enforce mode: blocks both IntegrationGate and FINAL_REVIEW on those exact defects!
+    monkeypatch.setenv("STACKMIND_STRICT_GATES_MODE", "enforce")
+    dec_enforce = IntegrationGate(ws).evaluate(state=state, integration_op=op)
+    assert dec_enforce.passed is False
+    rep_enforce = review_gate.evaluate_final_acceptance(state, ws)
+    assert rep_enforce.passed is False
+    assert any("NO_TEST_EVIDENCE" in r for r in rep_enforce.reasons)
+
+
+def test_strict_http_boot_probe_passes_healthy_server(tmp_path: Path):
+    from validators.harness.strict_runtime_gate import check_http_boot_probe
+
+    ws = tmp_path / "healthy_srv"
+    ws.mkdir()
+    (ws / "node_modules").mkdir()
+    (ws / "server.mjs").write_text(
+        "import http from 'node:http';\n"
+        "const port = Number(process.env.PORT || 3000);\n"
+        "const srv = http.createServer((req, res) => {\n"
+        "  if (req.url === '/api/health') { res.writeHead(200, {'content-type':'application/json'}); res.end('{\"status\":\"ok\"}'); }\n"
+        "  else { res.writeHead(200); res.end('ok'); }\n"
+        "});\n"
+        "srv.listen(port, '127.0.0.1');\n",
+        encoding="utf-8",
+    )
+    (ws / "package.json").write_text(json.dumps({"name": "ok", "main": "server.mjs"}), encoding="utf-8")
+
+    res = check_http_boot_probe(ws, timeout_seconds=5.0)
+    assert res.passed is True, res.message
+    assert res.evidence["probe_statuses"]["/api/health"] == 200

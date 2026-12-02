@@ -1793,44 +1793,98 @@ class SessionManager:
             self._save()
             return active_run.to_dict()
 
-    def _prepare_run_for_resume(self, state: Any, session: dict[str, Any], ws: Path) -> Any:
+    def _compute_resume_fingerprint(self, state: Any, ws: Path) -> str:
+        """Hash workspace work-orders, contracts, manifests, and completed state for change-aware auto-resume."""
+        import hashlib
+
+        h = hashlib.sha256()
+        h.update(str(getattr(state.phase, "value", state.phase)).encode("utf-8"))
+        h.update(str(sorted(getattr(state, "completed_wo_ids", []) or [])).encode("utf-8"))
+        h.update(str(sorted(getattr(state, "worker_wo_ids", []) or [])).encode("utf-8"))
+        for sub in (
+            ws / ".sync" / "PLAN.md",
+            ws / ".sync" / "playbook" / "PLAN.md",
+            ws / "package.json",
+            ws / "package-lock.json",
+            ws / "pyproject.toml",
+            ws / "requirements.txt",
+        ):
+            if sub.is_file():
+                try:
+                    st = sub.stat()
+                    h.update(f"{sub.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                except OSError:
+                    pass
+        for folder in (
+            ws / ".sync" / "work-orders" / "ACTIVE",
+            ws / ".sync" / "work-orders" / "COMPLETED",
+            ws / ".sync" / "work-orders" / "CANCELLED",
+            ws / ".sync" / "contracts",
+        ):
+            if folder.is_dir():
+                for item in sorted(folder.glob("*.yaml")):
+                    try:
+                        st = item.stat()
+                        h.update(f"{folder.name}/{item.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                    except OSError:
+                        pass
+        return h.hexdigest()
+
+    def _prepare_run_for_resume(
+        self,
+        state: Any,
+        session: dict[str, Any],
+        ws: Path,
+        *,
+        preserve_counters: bool = False,
+    ) -> Any:
         """Reset failed/blocked run state, unblock work orders on disk, and invalidate stale operations."""
         from .supervisor import Phase
 
-        state.error = None
         state.contention_count = 0
         state.batch_operation_id = None
-        state.blocked_wo_ids.clear()
-        state.failed_wo_ids.clear()
-        state.retry_counts.clear()
-        state.recovery_attempts.clear()
         state.recovery_wo_id = None
         state.recovery_decision_operation_id = None
         state.stall_ticks = 0
-        state.worker_retries.clear()
-        state.qa_reworks.clear()
-        state.gitops_retries = 0
-        state.planning_retries = 0
-        state.daemon_restarts = 0
-        state.budget_exhausted = False
-        # ponytail: eliminate repetitive budget pauses on resume by granting a generous turn budget (default 500, configurable via STACKMIND_TURN_BUDGET)
-        env_budget_str = os.environ.get("STACKMIND_TURN_BUDGET")
-        try:
-            default_grant = int(env_budget_str) if env_budget_str else 500
-        except ValueError:
-            default_grant = 500
-        if getattr(state, "global_turn_budget", 0) <= 50:
-            state.global_turn_budget = max(getattr(state, "initial_turn_budget", 0) or 100, default_grant)
-        state.human_resumes_used = 0
-        state.max_human_resumes = max(getattr(state, "max_human_resumes", 2), 100)
-        state.max_daemon_restarts = max(getattr(state, "max_daemon_restarts", 3), 50)
-        state.run_started_at = time.monotonic()
         state.turn_deadline = None
         state.waiting_for_human_entered_at = None
-        state.dependency_escalation_retries.clear()
-        state.integration_retries = 0
-        state.worker_blockers.clear()
-        state.integration_blockers.clear()
+
+        if not preserve_counters:
+            state.error = None
+            state.blocked_wo_ids.clear()
+            state.failed_wo_ids.clear()
+            state.retry_counts.clear()
+            state.recovery_attempts.clear()
+            state.worker_retries.clear()
+            state.qa_reworks.clear()
+            state.gitops_retries = 0
+            state.planning_retries = 0
+            state.daemon_restarts = 0
+            state.budget_exhausted = False
+            env_budget_str = os.environ.get("STACKMIND_TURN_BUDGET")
+            try:
+                default_grant = int(env_budget_str) if env_budget_str else 500
+            except ValueError:
+                default_grant = 500
+            if getattr(state, "global_turn_budget", 0) <= 50:
+                state.global_turn_budget = max(getattr(state, "initial_turn_budget", 0) or 100, default_grant)
+            state.human_resumes_used = 0
+            state.max_human_resumes = max(getattr(state, "max_human_resumes", 2), 100)
+            state.max_daemon_restarts = max(getattr(state, "max_daemon_restarts", 3), 50)
+            state.run_started_at = time.monotonic()
+            state.dependency_escalation_retries.clear()
+            state.integration_retries = 0
+            state.worker_blockers.clear()
+            state.integration_blockers.clear()
+            state.integration_rework_rounds = 0
+            state.authoring_repair_attempts = 0
+            state.final_prerequisite_rounds = 0
+            state.final_review_rounds = 0
+            if hasattr(state, "final_review_history"):
+                state.final_review_history.clear()
+            if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
+                for k in ("FINAL_REVIEW", "final_review"):
+                    state.budget_usage.pop(k, None)
         if session.get("state") != "COMPLETED":
             session["state"] = "RUNNING"
             session["updated_at"] = _now()
@@ -1839,19 +1893,6 @@ class SessionManager:
             if real_sess and real_sess.get("state") != "COMPLETED":
                 real_sess["state"] = "RUNNING"
                 real_sess["updated_at"] = _now()
-        # Operator resume grants a fresh rework budget: the human decided to
-        # continue the run (often after a platform upgrade or manual repair),
-        # so stale exhaustion from previous sessions must not dead-end it.
-        state.integration_rework_rounds = 0
-        state.authoring_repair_attempts = 0
-        state.final_prerequisite_rounds = 0
-        # ponytail: reset final review rounds and history so human :resume does not immediately fail with FINAL_REVIEW_BUDGET_EXHAUSTED
-        state.final_review_rounds = 0
-        if hasattr(state, "final_review_history"):
-            state.final_review_history.clear()
-        if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
-            for k in ("FINAL_REVIEW", "final_review"):
-                state.budget_usage.pop(k, None)
         if not getattr(state, "plan_id", None):
             try:
                 plans = self.list_plans(state.session_id)
@@ -1962,7 +2003,7 @@ class SessionManager:
                     pass
 
         # Unblock non-completed work orders on disk (resetting status to ACTIVE and clearing errors)
-        self.supervisor.unblock_in_flight_work_orders(state)
+        self.supervisor.unblock_in_flight_work_orders(state, preserve_counters=preserve_counters)
 
         # Synchronize INDEX.yaml and TREE.yaml with the unblocked work orders
         try:
@@ -1989,24 +2030,25 @@ class SessionManager:
         except Exception:
             pass
 
-        # Reset exhausted authoring repair, recovery, and retry counters so resumed runs have a fresh chance
-        state.authoring_repair_attempts = 0
-        state.authoring_operation_failed = False
-        if hasattr(state, "dependency_escalation_retries") and isinstance(state.dependency_escalation_retries, dict):
-            state.dependency_escalation_retries.clear()
-        if hasattr(state, "recovery_attempts") and isinstance(state.recovery_attempts, dict):
-            state.recovery_attempts.clear()
-        if hasattr(state, "worker_retries") and isinstance(state.worker_retries, dict):
-            state.worker_retries.clear()
-        if hasattr(state, "worker_blockers") and isinstance(state.worker_blockers, dict):
-            state.worker_blockers.clear()
-        if hasattr(state, "dispatch_failures") and isinstance(state.dispatch_failures, dict):
-            state.dispatch_failures.clear()
-        state.recovery_wo_id = None
-        state.recovery_decision_operation_id = None
-        state.integration_retries = 0
-        if state.error and ("exhausted" in state.error or "blocked" in state.error.lower() or "failed" in state.error.lower()):
-            state.error = None
+        if not preserve_counters:
+            # Reset exhausted authoring repair, recovery, and retry counters so explicit human resumes have a fresh chance
+            state.authoring_repair_attempts = 0
+            state.authoring_operation_failed = False
+            if hasattr(state, "dependency_escalation_retries") and isinstance(state.dependency_escalation_retries, dict):
+                state.dependency_escalation_retries.clear()
+            if hasattr(state, "recovery_attempts") and isinstance(state.recovery_attempts, dict):
+                state.recovery_attempts.clear()
+            if hasattr(state, "worker_retries") and isinstance(state.worker_retries, dict):
+                state.worker_retries.clear()
+            if hasattr(state, "worker_blockers") and isinstance(state.worker_blockers, dict):
+                state.worker_blockers.clear()
+            if hasattr(state, "dispatch_failures") and isinstance(state.dispatch_failures, dict):
+                state.dispatch_failures.clear()
+            state.recovery_wo_id = None
+            state.recovery_decision_operation_id = None
+            state.integration_retries = 0
+            if state.error and ("exhausted" in state.error or "blocked" in state.error.lower() or "failed" in state.error.lower()):
+                state.error = None
 
         # Prune stale dependency waits for non-active or completed work orders
         if hasattr(state, "dependency_waits") and isinstance(state.dependency_waits, dict):
@@ -2776,6 +2818,25 @@ class SessionManager:
                         )
                     except Exception:
                         pass
+            elif final_status == "BLOCKED" and isinstance(result, Mapping) and (
+                result.get("wo_status") == "BLOCKED_TIMEOUT"
+                or "blocked_timeout" in str(result.get("reason") or "").lower()
+            ):
+                ws_path = Path(session.get("workspace", "."))
+                wo_id = record.get("work_order_id") or record.get("work_order")
+                if wo_id:
+                    try:
+                        from validators.kernel.work_order_ops import block_work_order_timeout
+                        block_work_order_timeout(
+                            ws_path,
+                            str(wo_id),
+                            reason=str(result.get("reason") or "Turn timed out"),
+                            actor=str(record.get("role") or session.get("role") or "supervisor"),
+                            session_id=session.get("session_id"),
+                            op_id=target_op_id,
+                        )
+                    except Exception:
+                        pass
             if final_status in ("FAILED", "BLOCKED") and not record.get("error"):
                 if isinstance(result, Mapping):
                     raw_e = result.get("error") or result.get("reason") or result.get("message")
@@ -3264,9 +3325,33 @@ class SessionManager:
 
                     if not is_hard_limitation and not stop_event.is_set():
                         auto_resumes = getattr(state, "_auto_resumes_used", 0)
-                        max_auto_resumes = int(os.environ.get("STACKMIND_MAX_AUTO_RESUMES", 1000))
-                        if auto_resumes < max_auto_resumes:
+                        max_auto_resumes = int(os.environ.get("STACKMIND_MAX_AUTO_RESUMES", 20))
+                        current_fp = self._compute_resume_fingerprint(state, ws)
+                        prev_fp = getattr(state, "last_auto_resume_fingerprint", None)
+                        is_transient_provider = any(
+                            kw in err_lower
+                            for kw in (
+                                "429",
+                                "too many requests",
+                                "rate limit",
+                                "reset after",
+                                "502",
+                                "503",
+                                "504",
+                                "overloaded",
+                                "service unavailable",
+                                "degraded function",
+                            )
+                        )
+                        unchanged_resumes = getattr(state, "_unchanged_transient_resumes", 0)
+                        max_transient_unchanged = int(os.environ.get("STACKMIND_MAX_TRANSIENT_AUTO_RESUMES", 2))
+                        can_resume = (current_fp != prev_fp) or (
+                            is_transient_provider and unchanged_resumes < max_transient_unchanged
+                        )
+                        if can_resume and auto_resumes < max_auto_resumes:
                             state._auto_resumes_used = auto_resumes + 1
+                            state._unchanged_transient_resumes = (unchanged_resumes + 1) if current_fp == prev_fp else 0
+                            state.last_auto_resume_fingerprint = current_fp
                             prev_err = state.error or state.phase.value
                             backoff = min(1.0 + (auto_resumes * 0.2), 5.0)
                             time.sleep(backoff)
@@ -3289,9 +3374,7 @@ class SessionManager:
                             except Exception:
                                 pass
 
-                            state.authoring_repair_attempts = 0
                             state.contention_count = 0
-                            state.error = None
                             state.exit_code = 0
 
                             session = self._sessions.get(state.session_id) or {}
@@ -3299,7 +3382,9 @@ class SessionManager:
                                 session["state"] = "RUNNING"
                                 session["updated_at"] = _now()
 
-                            target_phase = self._prepare_run_for_resume(state, session, ws)
+                            target_phase = self._prepare_run_for_resume(
+                                state, session, ws, preserve_counters=True
+                            )
                             self.events.publish(
                                 "run.auto_resumed",
                                 state.session_id,
@@ -3308,12 +3393,31 @@ class SessionManager:
                                 previous_error=prev_err,
                                 attempt=state._auto_resumes_used,
                                 max_attempts=max_auto_resumes,
+                                fingerprint=current_fp[:12],
                             )
                             try:
                                 self.supervisor.save_run_state(state, ws)
                             except Exception:
                                 pass
                             continue
+                        if not can_resume:
+                            self.events.publish(
+                                "run.blocked_terminal",
+                                state.session_id,
+                                run_id=run_id,
+                                phase=state.phase.value,
+                                reason="BLOCKED unchanged across auto-resume check",
+                                error=state.error,
+                                fingerprint=current_fp[:12],
+                            )
+
+                    # Keep terminal BLOCKED terminal once unchanged or exhausted
+                    if result == AdvanceResult.BLOCKED or state.phase == Phase.BLOCKED:
+                        try:
+                            self.supervisor.save_run_state(state, ws)
+                        except Exception:
+                            pass
+                        break
 
                     # If hard limitation or auto-resumes exhausted, wait on human input
                     if result == AdvanceResult.WAITING_FOR_HUMAN or state.phase == Phase.WAITING_FOR_HUMAN:

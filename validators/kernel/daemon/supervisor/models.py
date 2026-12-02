@@ -275,6 +275,8 @@ class RunState:
     consecutive_no_progress_ticks: int = 0
     deadlock_reports: list[dict[str, Any]] = field(default_factory=list)
     reconciliation_history: list[dict[str, Any]] = field(default_factory=list)
+    last_auto_resume_fingerprint: str | None = None
+    strict_gate_shadow_findings: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def blockers(self) -> dict[str, dict[str, Any]]:
@@ -405,6 +407,8 @@ class RunState:
             "consecutive_no_progress_ticks": self.consecutive_no_progress_ticks,
             "deadlock_reports": [dict(d) for d in self.deadlock_reports],
             "reconciliation_history": [dict(rh) for rh in self.reconciliation_history],
+            "last_auto_resume_fingerprint": self.last_auto_resume_fingerprint,
+            "strict_gate_shadow_findings": [dict(f) for f in self.strict_gate_shadow_findings],
         }
         return _sanitize_for_yaml(raw)
 
@@ -533,6 +537,8 @@ class RunState:
             consecutive_no_progress_ticks=int(data.get("consecutive_no_progress_ticks", 0) or 0),
             deadlock_reports=list(data.get("deadlock_reports", []) or []),
             reconciliation_history=list(data.get("reconciliation_history", []) or []),
+            last_auto_resume_fingerprint=data.get("last_auto_resume_fingerprint"),
+            strict_gate_shadow_findings=list(data.get("strict_gate_shadow_findings", []) or []),
         )
         # SDP-FIX-008C: fail closed on corrupted authoritative accounting
         # state, and migrate pre-008C counters deterministically/idempotently

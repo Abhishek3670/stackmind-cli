@@ -1390,6 +1390,63 @@ def cleanup_cancelled_operation(
     return result
 
 
+def block_work_order_timeout(
+    root: Path,
+    wo_id: str,
+    reason: str = "Turn timed out",
+    actor: str = "supervisor",
+    session_id: str | None = None,
+    op_id: str | None = None,
+) -> Path | None:
+    """Transition an active work order to BLOCKED_TIMEOUT without cancelling or pruning dependencies."""
+    ref = load_work_order(root, wo_id)
+    if not ref:
+        return None
+    if str(ref.data.get("status", "")).upper() == "COMPLETED" or ref.path.parent.name == "COMPLETED":
+        return None
+    now_str = utc_now()
+    data = dict(ref.data)
+    data["status"] = "BLOCKED_TIMEOUT"
+    data["blocked_reason"] = reason
+    data.pop("cancellation_reason", None)
+    data["updated"] = now_str
+    durable_write_yaml(ref.path, data)
+
+    index_path = Path(root) / ".sync" / "work-orders" / "INDEX.yaml"
+    if index_path.is_file():
+        try:
+            index_data = yaml.safe_load(index_path.read_text(encoding="utf-8"))
+            if isinstance(index_data, dict) and isinstance(index_data.get("orders"), list):
+                updated_any = False
+                for order in index_data["orders"]:
+                    if isinstance(order, dict) and order.get("id") == wo_id:
+                        order["status"] = "BLOCKED_TIMEOUT"
+                        updated_any = True
+                if updated_any:
+                    index_data["last_updated"] = now_str
+                    durable_write_yaml(index_path, index_data)
+        except Exception:
+            pass
+
+    append_audit(
+        root,
+        {
+            "action": "block_work_order_timeout",
+            "work_order": wo_id,
+            "status": "BLOCKED_TIMEOUT",
+            "reason": reason,
+            "op_id": op_id,
+        },
+        actor=actor,
+        session_id=session_id,
+    )
+    try:
+        WorkOrderGraph.invalidate_cache(root)
+    except Exception:
+        pass
+    return ref.path
+
+
 __all__ = [
     "AUDIT_REL",
     "CODE_AFFECTING_FIELDS",
@@ -1400,6 +1457,7 @@ __all__ = [
     "WorkOrderNode",
     "WorkOrderRef",
     "append_audit",
+    "block_work_order_timeout",
     "blocking_operation_for",
     "cancel_work_order",
     "cleanup_cancelled_operation",

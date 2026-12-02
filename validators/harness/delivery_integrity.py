@@ -952,11 +952,17 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
     Statuses: PASSED, FAILED, NOT_TESTED, RUNNING, INCONCLUSIVE, BLOCKED.
     """
     ws = Path(workspace)
+    verdict = review_gate.load_qa_verdict(ws, wo_id)
+    if isinstance(verdict, dict):
+        raw_pre = str(verdict.get("verdict", "")).upper()
+        if raw_pre in (review_gate.QA_NO_TEST_EVIDENCE, review_gate.QA_PROVISIONAL_PASS, "QA_NO_TEST_EVIDENCE"):
+            return QA_INCONCLUSIVE, (
+                "QA verdict is provisional (NO_TEST_EVIDENCE): tests were deferred; "
+                "re-run QA against the authored tests to obtain a real PASS before delivery"
+            )
     gate_decision = review_gate.evaluate_qa_gate(ws, wo_id)
     if gate_decision.passed:
         return QA_PASSED, gate_decision.reason or "QA gate passed"
-
-    verdict = review_gate.load_qa_verdict(ws, wo_id)
     if not isinstance(verdict, dict):
         return NOT_TESTED, gate_decision.detail or "no QA verdict has been persisted"
     raw = str(verdict.get("verdict", "")).upper()
