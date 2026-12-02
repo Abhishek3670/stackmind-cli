@@ -1793,12 +1793,36 @@ class SessionManager:
             self._save()
             return active_run.to_dict()
 
+    _FP_VOLATILE_KEYS = frozenset({
+        "updated",
+        "updated_at",
+        "last_updated",
+        "synced_at",
+        "completed_at",
+        "reverified_at",
+        "timestamp",
+        "at",
+        "last_checked",
+    })
+
+    @classmethod
+    def _strip_volatile_fp_fields(cls, obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {
+                k: cls._strip_volatile_fp_fields(v)
+                for k, v in obj.items()
+                if k not in cls._FP_VOLATILE_KEYS
+            }
+        if isinstance(obj, list):
+            return [cls._strip_volatile_fp_fields(v) for v in obj]
+        return obj
+
     def _compute_resume_fingerprint(self, state: Any, ws: Path) -> str:
-        """Hash workspace work-orders, contracts, manifests, and completed state for change-aware auto-resume."""
+        """Hash normalized workspace work-orders, contracts, and manifests (content-based, mtime-independent)."""
         import hashlib
+        import json
 
         h = hashlib.sha256()
-        h.update(str(getattr(state.phase, "value", state.phase)).encode("utf-8"))
         h.update(str(sorted(getattr(state, "completed_wo_ids", []) or [])).encode("utf-8"))
         h.update(str(sorted(getattr(state, "worker_wo_ids", []) or [])).encode("utf-8"))
         for sub in (
@@ -1811,8 +1835,9 @@ class SessionManager:
         ):
             if sub.is_file():
                 try:
-                    st = sub.stat()
-                    h.update(f"{sub.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                    raw = sub.read_bytes()
+                    h.update(f"{sub.name}:".encode("utf-8"))
+                    h.update(hashlib.sha256(raw).digest())
                 except OSError:
                     pass
         for folder in (
@@ -1824,10 +1849,18 @@ class SessionManager:
             if folder.is_dir():
                 for item in sorted(folder.glob("*.yaml")):
                     try:
-                        st = item.stat()
-                        h.update(f"{folder.name}/{item.name}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
-                    except OSError:
-                        pass
+                        raw_text = item.read_text(encoding="utf-8", errors="ignore")
+                        parsed = yaml.safe_load(raw_text)
+                        cleaned = self._strip_volatile_fp_fields(parsed)
+                        canonical = json.dumps(cleaned, sort_keys=True, default=str).encode("utf-8")
+                        h.update(f"{folder.name}/{item.name}:".encode("utf-8"))
+                        h.update(hashlib.sha256(canonical).digest())
+                    except (OSError, yaml.YAMLError, TypeError, ValueError):
+                        try:
+                            h.update(f"{folder.name}/{item.name}:".encode("utf-8"))
+                            h.update(hashlib.sha256(item.read_bytes()).digest())
+                        except OSError:
+                            pass
         return h.hexdigest()
 
     def _prepare_run_for_resume(
@@ -3385,6 +3418,9 @@ class SessionManager:
                             target_phase = self._prepare_run_for_resume(
                                 state, session, ws, preserve_counters=True
                             )
+                            # Refresh fingerprint against post-prepare state so internal
+                            # unblocking/sync rewrites don't look like external changes.
+                            state.last_auto_resume_fingerprint = self._compute_resume_fingerprint(state, ws)
                             self.events.publish(
                                 "run.auto_resumed",
                                 state.session_id,

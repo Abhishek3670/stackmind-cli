@@ -138,7 +138,7 @@ def _declared_deliverable_paths(wo_data: Any) -> list[str]:
     return paths
 
 
-def _contained_deliverable_file(ws: Path, rel_path: str) -> Path | None:
+def _contained_deliverable_file(ws: Path, rel_path: str, *, allow_dir: bool = False) -> Path | None:
     """Resolve *rel_path* inside *ws*, refusing traversal outside the workspace."""
     try:
         ws_resolved = Path(ws).resolve()
@@ -146,7 +146,9 @@ def _contained_deliverable_file(ws: Path, rel_path: str) -> Path | None:
         candidate.relative_to(ws_resolved)
     except (OSError, ValueError):
         return None
-    return candidate if candidate.is_file() else None
+    if candidate.is_file() or (allow_dir and candidate.is_dir()):
+        return candidate
+    return None
 
 
 def commit_feature_deliverable(
@@ -275,8 +277,26 @@ def completion_record_for(
     hashes: dict[str, str] = {}
     missing_deliverables: list[str] = []
     for rel_path in _declared_deliverable_paths(wo_data):
-        resolved = _contained_deliverable_file(ws, rel_path)
-        if resolved is None or not resolved.is_file() or resolved.stat().st_size == 0:
+        resolved = _contained_deliverable_file(ws, rel_path, allow_dir=True)
+        if resolved is None:
+            missing_deliverables.append(rel_path)
+            continue
+        if resolved.is_dir():
+            dir_files = sorted(
+                p for p in resolved.rglob("*")
+                if p.is_file() and p.stat().st_size > 0
+            )
+            if not dir_files:
+                missing_deliverables.append(rel_path)
+                continue
+            import hashlib
+            dir_h = hashlib.sha256()
+            for df in dir_files:
+                dir_h.update(df.relative_to(resolved).as_posix().encode("utf-8"))
+                dir_h.update((sha256_file(df) or "").encode("utf-8"))
+            hashes[rel_path] = dir_h.hexdigest()
+            continue
+        if not resolved.is_file() or resolved.stat().st_size == 0:
             missing_deliverables.append(rel_path)
             continue
         digest = sha256_file(resolved)

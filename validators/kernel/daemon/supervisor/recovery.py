@@ -41,6 +41,29 @@ from .models import (
 logger = logging.getLogger("stackmind.supervisor")
 
 
+def _is_valid_completed_wo(
+    wo_data: Any,
+    *,
+    deliv_on_disk: bool | None = None,
+    has_declared_deliverables: bool = False,
+) -> bool:
+    """Return True only when completion evidence has no missing deliverables."""
+    if not isinstance(wo_data, dict):
+        return False
+    comp = wo_data.get("completion")
+    if isinstance(comp, dict) and comp.get("missing_deliverables"):
+        return False
+    status_completed = str(wo_data.get("status", "")).upper() == "COMPLETED"
+    has_valid_comp = isinstance(comp, dict) and (
+        bool(comp.get("deliverable_hashes")) or not has_declared_deliverables
+    )
+    if not (status_completed or has_valid_comp):
+        return False
+    if has_declared_deliverables and deliv_on_disk is False:
+        return False
+    return True
+
+
 def _compute_error_fingerprint(wo_id: str, evidence: dict[str, Any] | None, state_error: str | None = None) -> str:
     """Compute a deterministic, sanitized fingerprint for an error to detect cross-turn retry loops."""
     ev = evidence or {}
@@ -237,7 +260,11 @@ class _RecoveryMixin:
                     if not check_passed:
                         state.repair_context["post_check_error"] = f"Verification check failed: {check_msg}"
 
-                is_already_completed = bool(wo_data.get("completion")) or str(wo_data.get("status", "")).upper() == "COMPLETED"
+                is_already_completed = _is_valid_completed_wo(
+                    wo_data,
+                    deliv_on_disk=deliv_on_disk,
+                    has_declared_deliverables=bool(deliv_paths),
+                )
                 can_close = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
 
                 if can_close:
@@ -403,7 +430,11 @@ class _RecoveryMixin:
                         if not check_passed:
                             state.repair_context["post_check_error"] = f"Verification check failed: {check_msg}"
 
-                    is_already_completed = bool(wo_data.get("completion")) or str(wo_data.get("status", "")).upper() == "COMPLETED"
+                    is_already_completed = _is_valid_completed_wo(
+                        wo_data,
+                        deliv_on_disk=deliv_on_disk,
+                        has_declared_deliverables=bool(deliv_paths),
+                    )
                     can_close = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
 
                     if can_close:
@@ -2276,9 +2307,16 @@ class _RecoveryMixin:
             wo_data = review_gate.load_wo(ws, wo_id)
         except Exception:
             pass
-        is_already_completed = (
-            isinstance(wo_data, dict)
-            and (bool(wo_data.get("completion")) or str(wo_data.get("status", "")).upper() == "COMPLETED")
+        has_delivs = False
+        if isinstance(wo_data, dict):
+            d_spec = wo_data.get("deliverable") or {}
+            if isinstance(d_spec, dict) and d_spec.get("path"):
+                has_delivs = True
+            elif wo_data.get("deliverables"):
+                has_delivs = True
+        is_already_completed = _is_valid_completed_wo(
+            wo_data,
+            has_declared_deliverables=has_delivs,
         )
         if is_already_completed:
             self._mark_wo_status_on_disk(ws, wo_id, "COMPLETED", clear_error=True)

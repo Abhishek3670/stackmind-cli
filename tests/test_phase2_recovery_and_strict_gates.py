@@ -315,3 +315,65 @@ def test_strict_http_boot_probe_passes_healthy_server(tmp_path: Path):
     res = check_http_boot_probe(ws, timeout_seconds=5.0)
     assert res.passed is True, res.message
     assert res.evidence["probe_statuses"]["/api/health"] == 200
+
+
+def test_resume_fingerprint_ignores_mtime_and_volatile_timestamps(tmp_path: Path):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+
+    ws = tmp_path / "ws_fp"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    active_dir.mkdir(parents=True)
+    wo_path = active_dir / "WO-116.yaml"
+    wo_path.write_text(
+        yaml.safe_dump({"id": "WO-116", "status": "ACTIVE", "updated": "2026-12-03T01:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    state = RunState(run_id="run-fp", product_goal="Goal", workspace=str(ws), session_id="s-fp", phase=Phase.WAITING_FOR_HUMAN)
+    fp1 = mgr._compute_resume_fingerprint(state, ws)
+
+    # Touching updated timestamp & mtime without semantic change must keep identical fingerprint.
+    wo_path.write_text(
+        yaml.safe_dump({"id": "WO-116", "status": "ACTIVE", "updated": "2026-12-03T02:00:00Z"}),
+        encoding="utf-8",
+    )
+    fp2 = mgr._compute_resume_fingerprint(state, ws)
+    assert fp1 == fp2
+
+    # Semantic edit (changing status) MUST change the fingerprint.
+    wo_path.write_text(
+        yaml.safe_dump({"id": "WO-116", "status": "COMPLETED", "updated": "2026-12-03T02:00:00Z"}),
+        encoding="utf-8",
+    )
+    fp3 = mgr._compute_resume_fingerprint(state, ws)
+    assert fp3 != fp2
+
+
+def test_incomplete_wo_never_marked_completed_and_dir_deliverables_hash(tmp_path: Path):
+    from validators.kernel.daemon.supervisor.recovery import _is_valid_completed_wo
+    from validators.kernel.daemon.supervisor.release import completion_record_for
+
+    # 1. Incomplete completion record or missing declared deliverable must NOT look completed.
+    broken_wo = {
+        "id": "WO-083",
+        "status": "COMPLETED",
+        "deliverable": {"type": "module", "path": "src/frontend/assets"},
+        "completion": {"missing_deliverables": ["src/frontend/assets"], "deliverable_hashes": {}},
+    }
+    assert _is_valid_completed_wo(broken_wo, deliv_on_disk=False, has_declared_deliverables=True) is False
+    assert _is_valid_completed_wo({"id": "WO-083", "status": "COMPLETED", "deliverable": {"path": "src/a.js"}}, deliv_on_disk=False, has_declared_deliverables=True) is False
+
+    # 2. Empty directory counts as missing; non-empty directory hashes cleanly in completion_record_for.
+    assets_dir = tmp_path / "src" / "frontend" / "assets"
+    assets_dir.mkdir(parents=True)
+    rec_empty = completion_record_for(tmp_path, "WO-083", {"deliverable": {"path": "src/frontend/assets"}}, "2026-12-03T00:00:00Z")
+    assert "src/frontend/assets" in rec_empty.get("missing_deliverables", [])
+
+    (assets_dir / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+    rec_ok = completion_record_for(tmp_path, "WO-083", {"deliverable": {"path": "src/frontend/assets"}}, "2026-12-03T00:00:00Z")
+    assert "missing_deliverables" not in rec_ok
+    assert "src/frontend/assets" in rec_ok["deliverable_hashes"]
+
