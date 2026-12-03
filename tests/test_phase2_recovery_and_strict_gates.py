@@ -200,6 +200,49 @@ def test_change_aware_auto_resume_keeps_blocked_terminal_without_wiping_counters
     assert state.phase == Phase.BLOCKED
 
 
+def test_waiting_for_human_halts_cleanly_and_emits_terminal_once(tmp_path: Path, monkeypatch):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, Phase, RunState
+
+    ws = tmp_path / "ws_wfh"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "work-orders" / "COMPLETED").mkdir(parents=True, exist_ok=True)
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    state = RunState(
+        run_id="run-wfh",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.WAITING_FOR_HUMAN,
+        error="FINAL_ACCEPTANCE_BLOCKED: mandatory QA gate not satisfied",
+    )
+
+    monkeypatch.setattr("validators.kernel.daemon.manager.time.sleep", lambda _s: None)
+    advances = {"n": 0}
+
+    def _always_wfh(st):
+        advances["n"] += 1
+        st.phase = Phase.WAITING_FOR_HUMAN
+        st.error = "FINAL_ACCEPTANCE_BLOCKED: mandatory QA gate not satisfied"
+        return AdvanceResult.WAITING_FOR_HUMAN
+
+    mgr.supervisor.advance = _always_wfh
+    mgr.supervisor.save_run_state = lambda _s, _w: None
+    mgr._active_runs["run-wfh"] = state
+
+    stop_ev = threading.Event()
+    mgr._drive_run("run-wfh", stop_ev)
+
+    assert advances["n"] == 2
+    assert state._auto_resumes_used == 1
+    assert state.phase == Phase.WAITING_FOR_HUMAN
+    blocked_events = [e for e in mgr.events.dump() if e.get("name") == "run.blocked_terminal"]
+    assert len(blocked_events) == 1
+
+
 def test_strict_runtime_gates_shadow_vs_enforce_manifest_imports_and_boot(tmp_path: Path, monkeypatch):
     from validators.harness import delivery_integrity as di
     from validators.harness import review_gate

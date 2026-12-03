@@ -3421,6 +3421,7 @@ class SessionManager:
                             # Refresh fingerprint against post-prepare state so internal
                             # unblocking/sync rewrites don't look like external changes.
                             state.last_auto_resume_fingerprint = self._compute_resume_fingerprint(state, ws)
+                            state._terminal_blocked_emitted_key = None
                             self.events.publish(
                                 "run.auto_resumed",
                                 state.session_id,
@@ -3437,30 +3438,30 @@ class SessionManager:
                                 pass
                             continue
                         if not can_resume:
-                            self.events.publish(
-                                "run.blocked_terminal",
-                                state.session_id,
-                                run_id=run_id,
-                                phase=state.phase.value,
-                                reason="BLOCKED unchanged across auto-resume check",
-                                error=state.error,
-                                fingerprint=current_fp[:12],
-                            )
+                            term_key = (state.phase.value, current_fp)
+                            if getattr(state, "_terminal_blocked_emitted_key", None) != term_key:
+                                state._terminal_blocked_emitted_key = term_key
+                                self.events.publish(
+                                    "run.blocked_terminal",
+                                    state.session_id,
+                                    run_id=run_id,
+                                    phase=state.phase.value,
+                                    reason="BLOCKED unchanged across auto-resume check",
+                                    error=state.error,
+                                    fingerprint=current_fp[:12],
+                                )
 
-                    # Keep terminal BLOCKED terminal once unchanged or exhausted
-                    if result == AdvanceResult.BLOCKED or state.phase == Phase.BLOCKED:
+                    # Halt cleanly on terminal BLOCKED or WAITING_FOR_HUMAN once unchanged,
+                    # hard-limited, or auto-resume budget exhausted (resume_run spawns a fresh driver).
+                    if (
+                        result in (AdvanceResult.BLOCKED, AdvanceResult.WAITING_FOR_HUMAN)
+                        or state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN)
+                    ):
                         try:
                             self.supervisor.save_run_state(state, ws)
                         except Exception:
                             pass
                         break
-
-                    # If hard limitation or auto-resumes exhausted, wait on human input
-                    if result == AdvanceResult.WAITING_FOR_HUMAN or state.phase == Phase.WAITING_FOR_HUMAN:
-                        waiting_operation_started_at = None
-                        self._operation_event.wait(timeout=0.2)
-                        self._operation_event.clear()
-                        continue
 
                 if result in (AdvanceResult.COMPLETE, AdvanceResult.FAILED, AdvanceResult.BLOCKED):
                     if (
