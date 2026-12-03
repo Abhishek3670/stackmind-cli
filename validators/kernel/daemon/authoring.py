@@ -259,12 +259,14 @@ def extract_deliverable_spec(
                 or (stack and stack.frontend_framework in ("react", "vue", "svelte"))
                 or any(kw in combined_lower for kw in ("jest", "mocha", "vitest", "playwright", "cypress"))
             )
+            slug = _slugify(milestone_title)
+            stem = slug if slug.startswith("test_") else f"test_{slug}"
             if is_js_qa:
-                test_path = f"tests/test_{_slugify(milestone_title)}.test.js"
+                test_path = f"tests/{stem}.test.js"
             elif stack and stack.backend_language == "go":
-                test_path = f"tests/{_slugify(milestone_title)}_test.go"
+                test_path = f"tests/{slug.removeprefix('test_')}_test.go"
             else:
-                test_path = f"tests/test_{_slugify(milestone_title)}.py"
+                test_path = f"tests/{stem}.py"
 
         return {
             "type": "code",
@@ -538,16 +540,17 @@ def derive_implementation_estimate(
         and not any(_is_test_path(f) for f in expected)
     ):
         stem = Path(deliv_norm).stem
+        test_stem = stem if stem.startswith("test_") else f"test_{stem}"
         ext = Path(deliv_norm).suffix.lower()
         if ext in (".js", ".jsx", ".ts", ".tsx", ".mjs") or (stack and stack.backend_language in ("javascript", "typescript")):
             test_ext = ".test.ts" if (ext in (".ts", ".tsx") or (stack and stack.backend_language == "typescript")) else ".test.js"
-            expected.append(f"tests/test_{stem}{test_ext}")
+            expected.append(f"tests/{test_stem}{test_ext}")
         elif ext == ".go" or (stack and stack.backend_language == "go"):
             expected.append(f"tests/{stem}_test.go")
         elif ext == ".rs" or (stack and stack.backend_language == "rust"):
-            expected.append(f"tests/test_{stem}.rs")
+            expected.append(f"tests/{test_stem}.rs")
         else:
-            expected.append(f"tests/test_{stem}.py")
+            expected.append(f"tests/{test_stem}.py")
 
     return {
         "expected_files": expected,
@@ -2350,7 +2353,8 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
         uncovered_milestones = [
             m for m in plan_milestones
             if not (
-                _is_architecture_or_meta_milestone(m)
+                not re.search(r"[A-Za-z0-9]", str(m.get("title") or ""))
+                or _is_architecture_or_meta_milestone(m)
                 or str(m.get("status") or "").strip().upper() == "COMPLETED"
                 or any(_wo_matches_milestone(w, m) for w in existing_wos)
                 or _milestone_deliverables_satisfied(m)

@@ -45,7 +45,9 @@ from .models import (
     RunState,
 )
 from .release import (
+    _current_contract_revision,
     archive_completed_work_orders,
+    completion_record_for,
 )
 
 logger = logging.getLogger("stackmind.supervisor")
@@ -1592,6 +1594,56 @@ class _ExecutionMixin:
                 reason=record.get("expected_resolution_actions") or result.detail,
             )
 
+    def _try_revalidate_stale_config_dep(self, ws: Path, dep_id: str) -> bool:
+        """Revalidate an immutable-revision config manifest WO whose deliverable was updated in-place."""
+        from validators.harness import review_gate
+        from validators.kernel.io import durable_write_yaml
+
+        active_file = ws / ".sync" / "work-orders" / "ACTIVE" / f"{dep_id}.yaml"
+        comp_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{dep_id}.yaml"
+        if active_file.is_file() or not comp_file.is_file():
+            return False
+        try:
+            dep_data = yaml.safe_load(comp_file.read_text(encoding="utf-8")) or {}
+        except Exception:
+            return False
+        if not isinstance(dep_data, dict):
+            return False
+        if str(dep_data.get("status", "")).upper() != "COMPLETED":
+            return False
+        if dep_data.get("evidence_stale"):
+            return False
+        deliv = dep_data.get("deliverable")
+        if not isinstance(deliv, dict) or str(deliv.get("type", "")).strip().lower() != "config":
+            return False
+        if dep_data.get("deliverables"):
+            return False
+        verdict = review_gate.load_qa_verdict(ws, dep_id)
+        if isinstance(verdict, dict) and str(verdict.get("verdict", "")).upper() == review_gate.QA_FAIL:
+            return False
+        raw_comp = dep_data.get("completion")
+        comp: dict[str, Any] = raw_comp if isinstance(raw_comp, dict) else {}
+        verified_contract_rev = comp.get("verified_at_contract_revision")
+        if verified_contract_rev is not None and verified_contract_rev != _current_contract_revision(ws, dep_id):
+            return False
+        verified_rev = comp.get("verified_at_revision")
+        wo_rev = dep_data.get("revision")
+        if verified_rev is not None and wo_rev is not None and verified_rev != wo_rev:
+            return False
+
+        passed, _msg, _ev = review_gate.run_stack_appropriate_verifier(ws, dep_id, dep_data)
+        if not passed:
+            return False
+
+        ts = _now()
+        updated_comp = completion_record_for(ws, dep_id, dep_data, ts)
+        if updated_comp.get("missing_deliverables"):
+            return False
+        dep_data["updated"] = ts
+        dep_data["completion"] = updated_comp
+        durable_write_yaml(comp_file, dep_data)
+        return True
+
     def _reevaluate_dependency_waits(
         self, state: RunState, ws: Path, published: set[str], superseded: set[str],
     ) -> None:
@@ -1620,6 +1672,13 @@ class _ExecutionMixin:
 
             # Reevaluate the dependency against current state
             dependency = self._dependency_result(state, wo_id, ws)
+
+            if any([
+                self._try_revalidate_stale_config_dep(ws, obs.wo_id)
+                for obs in dependency.prerequisites
+                if obs.state == PrerequisiteState.COMPLETED_STALE
+            ]):
+                dependency = self._dependency_result(state, wo_id, ws)
 
             if dependency.status is DependencyStatus.SATISFIED:
                 # Prerequisite completed with fresh evidence -- wait is resolved

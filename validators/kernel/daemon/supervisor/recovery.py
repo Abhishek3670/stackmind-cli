@@ -75,8 +75,94 @@ def _compute_error_fingerprint(wo_id: str, evidence: dict[str, Any] | None, stat
     return f"{wo_id}:{fail_code}:{clean_msg[:120]}"
 
 
+def _can_close_repaired_wo(
+    ws: Path,
+    wo_str: str,
+    wo_data: Any,
+    *,
+    deliv_on_disk: bool,
+    check_passed: bool,
+    unmet_deps: list[Any],
+    is_already_completed: bool,
+) -> tuple[bool, bool]:
+    """Return (can_close_as_completed, needs_qa_only).
+
+    Never allows QA-required or QA-FAIL work orders to enter COMPLETED/ directly
+    from repair; when the deliverable already exists and passes static checks,
+    signals ``needs_qa_only=True`` so QA runs immediately without re-running the worker.
+    """
+    eligible = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
+    if not eligible:
+        return False, False
+    from validators.harness import review_gate
+
+    verdict = review_gate.load_qa_verdict(ws, wo_str)
+    qa_is_fail = (
+        isinstance(verdict, dict)
+        and str(verdict.get("verdict", "")).upper() == review_gate.QA_FAIL
+    )
+    if qa_is_fail:
+        return False, False
+    if review_gate.requires_qa(ws, wo_str, wo_data if isinstance(wo_data, dict) else None):
+        qa_dec = review_gate.evaluate_qa_gate(ws, wo_str)
+        if not qa_dec.passed:
+            return False, bool(deliv_on_disk and check_passed and not unmet_deps)
+    return True, False
+
+
 class _RecoveryMixin:
     """Architect repair loop, recovery decisions, escalation channels and recovery bookkeeping."""
+
+    def _has_live_turn_thread(self) -> bool:
+        """True when at least one worker/agent turn thread is still actively running."""
+        threads = getattr(self.manager, "_turn_threads", None)
+        if not isinstance(threads, dict):
+            return False
+        return any(
+            t is not None and hasattr(t, "is_alive") and t.is_alive()
+            for t in list(threads.values())
+        )
+
+    def _finish_repaired_wo_closure(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        *,
+        needs_qa_only: bool = False,
+    ) -> AdvanceResult:
+        """Complete a repaired WO or route it cleanly to QA when deliverables already verify."""
+        wo_str = str(wo_id)
+        self._archive_recovery_artifact(ws, state.run_id, f".sync/decisions/recovery/{wo_str}.decision.json")
+        state.repair_context = {}
+        state.error = None
+        state.architect_repair_operation_id = None
+        state.authoring_repair_attempts = 0
+        if needs_qa_only:
+            from validators.harness import review_gate
+
+            self._mark_wo_status_on_disk(ws, wo_str, "ACTIVE", clear_error=True)
+            self._clear_worker_blocker(state, ws, wo_str, redispatch=False)
+            self._reconcile_satisfied_blocked_wos(state, ws)
+            qa_dec = review_gate.evaluate_qa_gate(ws, wo_str)
+            qa_out = self._handle_qa_gate_pending(state, ws, wo_str, qa_dec)
+            if qa_out is not None:
+                return qa_out
+            self._transition(state, Phase.EXECUTING, authorized_override=True)
+            return AdvanceResult.WAITING_FOR_OPERATION
+
+        self._mark_wo_status_on_disk(ws, wo_str, "COMPLETED", clear_error=True)
+        if wo_str not in state.completed_wo_ids:
+            state.completed_wo_ids.append(wo_str)
+        if wo_str in state.failed_wo_ids:
+            state.failed_wo_ids.remove(wo_str)
+        if wo_str in state.blocked_wo_ids:
+            state.blocked_wo_ids.remove(wo_str)
+        self._clear_worker_blocker(state, ws, wo_str, redispatch=False)
+        self._reconcile_satisfied_blocked_wos(state, ws)
+        dest = resolve_next_execution_phase(state)
+        self._transition(state, dest, authorized_override=True)
+        return AdvanceResult.TRANSITIONED
 
     def _advance_architect_repair(self, state: RunState) -> AdvanceResult:
         """ARCHITECT_REPAIR: wait for the bounded Architect repair turn, then revalidate."""
@@ -162,6 +248,8 @@ class _RecoveryMixin:
                 state.architect_repair_operation_id = None
                 new_op = self._dispatch_repair_turn(state, ws)
                 if new_op is None:
+                    if self._has_live_turn_thread():
+                        return AdvanceResult.WAITING_FOR_OPERATION
                     state.error = (
                         f"Architect repair turn could not be re-dispatched: "
                         f"{getattr(state, 'last_dispatch_error', None) or 'unknown precondition failure'}"
@@ -265,26 +353,23 @@ class _RecoveryMixin:
                     deliv_on_disk=deliv_on_disk,
                     has_declared_deliverables=bool(deliv_paths),
                 )
-                can_close = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
+                can_close, needs_qa_only = _can_close_repaired_wo(
+                    ws,
+                    wo_str,
+                    wo_data,
+                    deliv_on_disk=deliv_on_disk,
+                    check_passed=check_passed,
+                    unmet_deps=unmet_deps,
+                    is_already_completed=is_already_completed,
+                )
 
-                if can_close:
-                    # Deliverable fix verified on disk — complete the work order and return to execution!
-                    self._mark_wo_status_on_disk(ws, str(wo_id), "COMPLETED", clear_error=True)
-                    if str(wo_id) not in state.completed_wo_ids:
-                        state.completed_wo_ids.append(str(wo_id))
-                    if str(wo_id) in state.failed_wo_ids:
-                        state.failed_wo_ids.remove(str(wo_id))
-                    if str(wo_id) in state.blocked_wo_ids:
-                        state.blocked_wo_ids.remove(str(wo_id))
-                    state.repair_context = {}
-                    state.error = None
-                    state.architect_repair_operation_id = None
-                    state.authoring_repair_attempts = 0
-                    self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
-                    self._reconcile_satisfied_blocked_wos(state, ws)
-                    dest = resolve_next_execution_phase(state)
-                    self._transition(state, dest, authorized_override=True)
-                    return AdvanceResult.TRANSITIONED
+                if can_close or needs_qa_only:
+                    return self._finish_repaired_wo_closure(
+                        state,
+                        ws,
+                        str(wo_id),
+                        needs_qa_only=needs_qa_only,
+                    )
                 else:
                     # Deliverable was not directly authored on disk (e.g. delegated to worker or work order amended)
                     # Reconcile surviving work orders (pruning cancelled dependencies) and rediscover
@@ -314,6 +399,8 @@ class _RecoveryMixin:
                         state.architect_repair_operation_id = None
                         new_op = self._dispatch_repair_turn(state, ws)
                         if new_op is None:
+                            if self._has_live_turn_thread():
+                                return AdvanceResult.WAITING_FOR_OPERATION
                             state.error = f"Authoring readiness gate failed after recovery: {issue_summary}"
                             self._transition(state, Phase.BLOCKED)
                             return AdvanceResult.BLOCKED
@@ -435,22 +522,23 @@ class _RecoveryMixin:
                         deliv_on_disk=deliv_on_disk,
                         has_declared_deliverables=bool(deliv_paths),
                     )
-                    can_close = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
+                    can_close, needs_qa_only = _can_close_repaired_wo(
+                        ws,
+                        wo_str,
+                        wo_data,
+                        deliv_on_disk=deliv_on_disk,
+                        check_passed=check_passed,
+                        unmet_deps=unmet_deps,
+                        is_already_completed=is_already_completed,
+                    )
 
-                    if can_close:
-                        self._archive_recovery_artifact(ws, state.run_id, f".sync/decisions/recovery/{wo_id}.decision.json")
-                        self._mark_wo_status_on_disk(ws, str(wo_id), "COMPLETED", clear_error=True)
-                        if str(wo_id) not in state.completed_wo_ids:
-                            state.completed_wo_ids.append(str(wo_id))
-                        if str(wo_id) in state.failed_wo_ids:
-                            state.failed_wo_ids.remove(str(wo_id))
-                        if str(wo_id) in state.blocked_wo_ids:
-                            state.blocked_wo_ids.remove(str(wo_id))
-                        state.repair_context = {}
-                        self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
-                        dest = resolve_next_execution_phase(state)
-                        self._transition(state, dest, authorized_override=True)
-                        return AdvanceResult.TRANSITIONED
+                    if can_close or needs_qa_only:
+                        return self._finish_repaired_wo_closure(
+                            state,
+                            ws,
+                            str(wo_id),
+                            needs_qa_only=needs_qa_only,
+                        )
                     else:
                         # ponytail: ensure leftover recovery decision is archived so it cannot loop
                         self._archive_recovery_artifact(ws, state.run_id, f".sync/decisions/recovery/{wo_id}.decision.json")
@@ -509,6 +597,8 @@ class _RecoveryMixin:
                         state.repair_context = {"work_order_id": sorted(blocked_files)[0]}
         new_op = self._dispatch_repair_turn(state, ws)
         if new_op is None:
+            if self._has_live_turn_thread():
+                return AdvanceResult.WAITING_FOR_OPERATION
             state.error = (
                 f"Architect repair operation was lost and could not be re-dispatched: "
                 f"{getattr(state, 'last_dispatch_error', None) or 'unknown precondition failure'}"
@@ -691,6 +781,8 @@ class _RecoveryMixin:
             if new_op is not None:
                 state.recovery_decision_operation_id = new_op.get("operation_id")
                 return AdvanceResult.WAITING_FOR_OPERATION
+            if self._has_live_turn_thread():
+                return AdvanceResult.WAITING_FOR_OPERATION
             # Clean contention fallback: clear session active_operation and retry once before failing
             try:
                 if hasattr(self.manager, "force_clear_active_operation"):
@@ -756,6 +848,9 @@ class _RecoveryMixin:
         state.authoring_repair_attempts += 1
         op = self._dispatch_repair_turn(state, ws)
         if op is None:
+            if self._has_live_turn_thread():
+                state.authoring_repair_attempts = max(0, state.authoring_repair_attempts - 1)
+                return AdvanceResult.WAITING_FOR_OPERATION
             state.error = (
                 f"{reason} — failed to dispatch the Architect repair turn: "
                 f"{getattr(state, 'last_dispatch_error', None) or 'unknown'}"
@@ -1067,6 +1162,10 @@ class _RecoveryMixin:
             )
         except Exception as first_exc:
             first_reason = f"{type(first_exc).__name__}: {first_exc}"
+            if isinstance(first_exc, OperationContentionError) and self._has_live_turn_thread():
+                # Keep live sibling worker threads alive; callers wait for turn completion.
+                state.last_dispatch_error = first_reason
+                return None
             # Operation contention or session lock - clear any orphaned/stale active operation and retry once
             try:
                 sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
@@ -2318,6 +2417,16 @@ class _RecoveryMixin:
             wo_data,
             has_declared_deliverables=has_delivs,
         )
+        if is_already_completed:
+            is_already_completed, _ = _can_close_repaired_wo(
+                ws,
+                wo_id,
+                wo_data,
+                deliv_on_disk=False,
+                check_passed=False,
+                unmet_deps=[],
+                is_already_completed=True,
+            )
         if is_already_completed:
             self._mark_wo_status_on_disk(ws, wo_id, "COMPLETED", clear_error=True)
             if wo_id not in state.completed_wo_ids:

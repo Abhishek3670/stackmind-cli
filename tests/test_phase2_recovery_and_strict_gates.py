@@ -498,3 +498,258 @@ def test_completed_directory_wo_satisfies_dependencies_and_stays_immutable_to_ag
     dep_res = evaluate_dependencies(tmp_path, "WO-083")
     assert dep_res.status is DependencyStatus.SATISFIED, dep_res.detail
 
+
+def test_plan_milestones_skip_separators_match_wo_ids_and_avoid_double_test_prefix(tmp_path: Path):
+    from validators.harness.authoring_readiness import _wo_matches_milestone, load_plan_milestones
+    from validators.kernel.daemon.authoring import (
+        derive_implementation_estimate,
+        extract_deliverable_spec,
+    )
+
+    playbook_dir = tmp_path / ".sync" / "playbook"
+    playbook_dir.mkdir(parents=True)
+    (playbook_dir / "PLAN.md").write_text(
+        "# Plan\n\n## Work Orders\n\n"
+        "| Work Order | Title | Agent |\n"
+        "| ---------- | ----- | ----- |\n"
+        "| WO-010 | Auth Service | backend |\n"
+        "| WO-011 | Auth Integration Tests | qa |\n",
+        encoding="utf-8",
+    )
+
+    milestones = load_plan_milestones(tmp_path) or []
+    ids = [m["id"] for m in milestones]
+    assert ids == ["WO-010", "WO-011"]
+    assert all("-" * 3 not in m["title"] for m in milestones)
+
+    assert _wo_matches_milestone(
+        {
+            "id": "WO-010",
+            "milestone_id": "Milestone 2",
+            "title": "Totally different phrasing",
+            "assigned_agents": ["backend"],
+        },
+        {"id": "WO-010", "title": "Auth Service", "agent": "backend"},
+    ) is True
+
+    spec = extract_deliverable_spec("Test Auth Endpoints", ["Write tests for test_auth"], "qa")
+    assert "test_test_" not in str(spec.get("path", "")).lower()
+
+    est = derive_implementation_estimate("Test auth", "Add tests", "tests/test_auth.py")
+    assert all("test_test_" not in str(p).lower() for p in (est or {}).get("files", []))
+
+
+def test_repair_outcome_routes_qa_required_wo_to_qa_and_never_closes_qa_fail(tmp_path: Path):
+    from validators.harness import review_gate
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+    from validators.kernel.daemon.supervisor.recovery import _can_close_repaired_wo
+
+    ws = tmp_path / "ws"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    qa_dir = ws / ".sync" / "reviews" / "qa"
+    active_dir.mkdir(parents=True)
+    completed_dir.mkdir(parents=True)
+    qa_dir.mkdir(parents=True)
+    (ws / "app").mkdir(parents=True)
+    (ws / "app" / "service.py").write_text("def ping() -> str:\n    return 'pong'\n", encoding="utf-8")
+
+    wo_data = {
+        "id": "WO-010",
+        "title": "Service module",
+        "status": "ACTIVE",
+        "priority": "P1",
+        "revision": 1,
+        "assigned_agents": ["backend"],
+        "dependencies": [],
+        "deliverable": {"type": "code", "path": "app/service.py"},
+    }
+    (active_dir / "WO-010.yaml").write_text(yaml.safe_dump(wo_data), encoding="utf-8")
+
+    # No QA verdict yet -> must not close directly as COMPLETED, needs QA only.
+    can_close, needs_qa_only = _can_close_repaired_wo(
+        ws,
+        "WO-010",
+        wo_data,
+        deliv_on_disk=True,
+        check_passed=True,
+        unmet_deps=[],
+        is_already_completed=False,
+    )
+    assert can_close is False
+    assert needs_qa_only is True
+
+    # QA verdict FAIL -> must never close even with is_already_completed=True.
+    (qa_dir / "WO-010.json").write_text(
+        json.dumps({"work_order_id": "WO-010", "verdict": review_gate.QA_FAIL, "summary": "broken"}),
+        encoding="utf-8",
+    )
+    can_close_fail, needs_qa_fail = _can_close_repaired_wo(
+        ws,
+        "WO-010",
+        wo_data,
+        deliv_on_disk=True,
+        check_passed=True,
+        unmet_deps=[],
+        is_already_completed=True,
+    )
+    assert can_close_fail is False
+    assert needs_qa_fail is False
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-qa-guard",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.BLOCKED,
+        blocked_wo_ids=["WO-010"],
+        worker_wo_ids=["WO-010"],
+    )
+    (active_dir / "WO-010.yaml").write_text(
+        yaml.safe_dump({**wo_data, "status": "COMPLETED"}),
+        encoding="utf-8",
+    )
+    sup._clear_worker_blocker(state, ws, "WO-010", redispatch=False)
+    assert "WO-010" not in state.completed_wo_ids
+    reloaded = yaml.safe_load((active_dir / "WO-010.yaml").read_text(encoding="utf-8"))
+    assert reloaded["status"] == "ACTIVE"
+
+
+def test_architect_turn_waits_without_cancelling_live_sibling_worker_thread(tmp_path: Path, monkeypatch):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, OperationContentionError, Phase, RunState
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "decisions" / "recovery").mkdir(parents=True)
+    (ws / ".sync" / "contracts").mkdir(parents=True)
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+
+    release_worker = threading.Event()
+    worker_thread = threading.Thread(target=release_worker.wait, kwargs={"timeout": 5.0}, daemon=True)
+    worker_thread.start()
+    mgr._turn_threads["op-worker"] = worker_thread
+
+    force_clear_calls = 0
+
+    def _spy_force_clear(*_args, **_kwargs):
+        nonlocal force_clear_calls
+        force_clear_calls += 1
+
+    monkeypatch.setattr(mgr, "force_clear_active_operation", _spy_force_clear, raising=False)
+
+    def _raise_contention(*_args, **_kwargs):
+        raise OperationContentionError("active operation op-worker still running")
+
+    monkeypatch.setattr(mgr, "start_turn", _raise_contention)
+
+    state = RunState(
+        run_id="run-live-thread",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.ARCHITECT_RECOVERY_DECISION,
+        recovery_wo_id="WO-004",
+        worker_blockers={"WO-004": {"failure_code": "WORKER_FAILURE", "canonical_message": "boom"}},
+    )
+    try:
+        res = sup._advance_recovery_decision(state)
+    finally:
+        release_worker.set()
+        worker_thread.join(timeout=2.0)
+
+    assert res == AdvanceResult.WAITING_FOR_OPERATION
+    assert force_clear_calls == 0
+    assert "OperationContentionError" in (state.last_dispatch_error or "")
+
+
+def test_reevaluate_dependency_waits_auto_revalidates_stale_config_manifest(tmp_path: Path):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.dependencies import (
+        DependencyStatus,
+        PrerequisiteState,
+        evaluate_dependencies,
+    )
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+    from validators.kernel.daemon.supervisor.release import archive_completed_work_orders
+
+    ws = tmp_path / "ws"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    active_dir.mkdir(parents=True)
+    completed_dir.mkdir(parents=True)
+    (ws / "pyproject.toml").write_text("[project]\nname = 'demo'\ndependencies = []\n", encoding="utf-8")
+
+    (active_dir / "WO-002.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-002",
+            "title": "Project config",
+            "status": "COMPLETED",
+            "priority": "P0",
+            "revision": 1,
+            "assigned_agents": ["gitops"],
+            "dependencies": [],
+            "deliverable": {"type": "config", "path": "pyproject.toml"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-003.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-003",
+            "title": "App service",
+            "status": "ACTIVE",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["backend"],
+            "dependencies": ["WO-002"],
+            "deliverable": {"type": "code", "path": "app/main.py"},
+        }),
+        encoding="utf-8",
+    )
+    assert archive_completed_work_orders(tmp_path / "ws", ["WO-002"]) == ["WO-002"]
+
+    # Mutate pyproject.toml in-place (like adding a dependency during the run).
+    (ws / "pyproject.toml").write_text(
+        "[project]\nname = 'demo'\ndependencies = ['fastapi']\n",
+        encoding="utf-8",
+    )
+    stale_eval = evaluate_dependencies(ws, "WO-003")
+    assert stale_eval.status is DependencyStatus.WAITING
+    assert stale_eval.prerequisites[0].state is PrerequisiteState.COMPLETED_STALE
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-stale-cfg",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.EXECUTING,
+        dependency_waits={
+            "WO-003": {
+                "work_order_id": "WO-003",
+                "blocking_dependency_ids": ["WO-002"],
+            }
+        },
+        blocked_wo_ids=["WO-003"],
+    )
+
+    sup._reevaluate_dependency_waits(state, ws, set(), set())
+    assert "WO-003" not in state.dependency_waits
+    assert "WO-003" not in state.blocked_wo_ids
+    assert evaluate_dependencies(ws, "WO-003").status is DependencyStatus.SATISFIED
+
+

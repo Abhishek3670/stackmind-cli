@@ -323,8 +323,13 @@ def load_plan_milestones(workspace: Path | str) -> list[dict[str, Any]] | None:
                     row_id = re.sub(r"[`*]", "", row_id).strip()
                     row_title = re.sub(r"[`*]", "", row_title).strip()
                     row_agent = re.sub(r"[`*]", "", row_agent).strip().lower()
-                    if row_id.startswith("WO-") or row_title:
-                        if not any(r.get("id") == row_id for r in refs):
+                    # Ignore markdown table separator rows (e.g. | ------- | ------- |)
+                    has_valid_id = bool(re.match(r"^WO-\d+$", row_id))
+                    has_alnum_title = bool(re.search(r"[A-Za-z0-9]", row_title))
+                    if not has_valid_id:
+                        row_id = ""
+                    if has_valid_id or has_alnum_title:
+                        if not row_id or not any(r.get("id") == row_id for r in refs):
                             refs.append({
                                 "id": row_id or f"WO-{len(refs)+1:03d}",
                                 "title": row_title or row_id,
@@ -368,8 +373,11 @@ def _wo_matches_milestone(data: dict[str, Any], ref: dict[str, Any]) -> bool:
     similarity and agent alignment are the backward-compatible fallback for
     artifacts that predate compiler-injected ids.
     """
+    wo_id_val = str(data.get("id") or "").strip().lower()
     wo_mid = str(data.get(MILESTONE_ID_FIELD) or "").strip()
     ref_id = str(ref.get("id") or "").strip()
+    if wo_id_val and ref_id and wo_id_val == ref_id.lower():
+        return True
     if wo_mid and ref_id:
         if wo_mid.lower() == ref_id.lower():
             return True
@@ -379,8 +387,9 @@ def _wo_matches_milestone(data: dict[str, Any], ref: dict[str, Any]) -> bool:
             if m_wo.group(1) == m_ref.group(1):
                 return True
             # Explicit distinct milestone numbers (e.g. Milestone 2 vs Milestone 1)
-            # must NEVER match each other via token fallback!
-            return False
+            # unless the plan table row uses a WO-### ID (handled above).
+            if not ref_id.upper().startswith("WO-"):
+                return False
 
     if milestone_matches(str(ref.get("title") or ""), str(data.get("title", ""))):
         return True
