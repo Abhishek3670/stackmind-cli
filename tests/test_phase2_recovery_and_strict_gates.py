@@ -69,8 +69,14 @@ def test_turn_timeout_marks_blocked_timeout_not_cancelled_and_stays_required(tmp
     sup._handle_turn_timeout(state)
 
     wo1 = yaml.safe_load((active_dir / "WO-001.yaml").read_text(encoding="utf-8"))
-    assert wo1["status"] == "BLOCKED_TIMEOUT"
+    assert wo1["status"] == "BLOCKED"
+    assert "BLOCKED_TIMEOUT" in str(wo1.get("blocked_reason", ""))
     assert "cancellation_reason" not in wo1
+
+    from cli.validate import WORK_ORDER_ALLOWED_STATUSES
+    schema = json.loads((Path(__file__).resolve().parents[1] / "schemas" / "work-order.schema.json").read_text(encoding="utf-8"))
+    assert wo1["status"] in schema["properties"]["status"]["enum"]
+    assert wo1["status"] in WORK_ORDER_ALLOWED_STATUSES["ACTIVE"]
 
     # Graph self-healing must NOT prune dependencies on a BLOCKED_TIMEOUT work order.
     heal_work_order_graph(ws)

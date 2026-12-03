@@ -1173,10 +1173,13 @@ def required_wo_ids_for_run(state: Any, workspace: Path | str) -> list[str]:
                 wdata = yaml.safe_load(wf.read_text(encoding="utf-8")) or {}
             except Exception:
                 continue
-            if isinstance(wdata, dict) and str(wdata.get("status", "")).upper() == "BLOCKED_TIMEOUT":
-                wid = str(wdata.get("id") or wf.stem)
-                if wid and wid not in ids:
-                    ids.append(wid)
+            if isinstance(wdata, dict):
+                w_st = str(wdata.get("status", "")).upper()
+                w_reason = str(wdata.get("blocked_reason", "")).upper()
+                if w_st == "BLOCKED_TIMEOUT" or (w_st == "BLOCKED" and "BLOCKED_TIMEOUT" in w_reason):
+                    wid = str(wdata.get("id") or wf.stem)
+                    if wid and wid not in ids:
+                        ids.append(wid)
     for wo_id in ids:
         wo_id = str(wo_id)
         if not wo_id or wo_id in superseded or wo_id in excluded:
