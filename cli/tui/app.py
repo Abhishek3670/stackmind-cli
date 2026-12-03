@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 import click
@@ -514,7 +515,7 @@ def tui(
                         session,
                         pending_input,
                         state,
-                        client_timeout=effective_timeout,
+                        client_timeout=getattr(state, "client_timeout", client_timeout),
                         live_manager=live_ws,
                     )
                     if should_exit:
@@ -1112,6 +1113,7 @@ def tui(
                     visible_lines = getattr(state, "visible_conversation_lines", [])
                     if not visible_lines:
                         # Fallback: compute from state messages
+                        from rich.text import Text
                         from cli.tui.chat import render_chat_transcript_str
                         from cli.tui.layout import slice_conversation_viewport
                         active_scroll = getattr(state, "conversation_scroll", None)

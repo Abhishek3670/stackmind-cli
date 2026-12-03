@@ -6,6 +6,7 @@ Part of the :mod:`validators.harness.runner` package.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess

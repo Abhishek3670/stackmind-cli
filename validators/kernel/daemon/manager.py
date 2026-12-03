@@ -2116,13 +2116,29 @@ class SessionManager:
                             wo_data = yaml.safe_load(wo_file.read_text(encoding="utf-8")) or {}
                             agents = wo_data.get("assigned_agents") or []
                             agent = str(agents[0]) if agents else "backend"
-                            from .authoring import synthesize_child_work_order
-                            synthesize_child_work_order(
-                                ws,
-                                wo_id,
-                                wo_data.get("title", ""),
-                                agent,
-                                wo_data.get("deliverable", {}).get("path", ""),
+                            from .authoring import build_child_contract
+                            deliv_spec = wo_data.get("deliverable")
+                            deliv_path = deliv_spec.get("path", "") if isinstance(deliv_spec, dict) else ""
+                            est = (
+                                wo_data.get("implementation_estimate")
+                                if isinstance(wo_data.get("implementation_estimate"), dict)
+                                else {}
+                            )
+                            max_files = est.get("max_files_touched")
+                            contract_data = build_child_contract(
+                                wo_id=wo_id,
+                                agent_id=agent,
+                                role=self.supervisor._role_for_agent(agent),
+                                deliverable_path=deliv_path or None,
+                                max_files_touched=max_files if isinstance(max_files, int) else 5,
+                                title=wo_data.get("title", ""),
+                                description=wo_data.get("description"),
+                            )
+                            contract_data["work_order"] = wo_id
+                            contract_data["contract_revision"] = 1
+                            wo_contract_path.write_text(
+                                yaml.safe_dump(contract_data, sort_keys=False),
+                                encoding="utf-8",
                             )
                         except Exception:
                             pass

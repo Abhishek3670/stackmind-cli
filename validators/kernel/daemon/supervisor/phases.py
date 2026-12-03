@@ -394,6 +394,7 @@ class _PhasesMixin:
             start_wo_idx = get_next_work_order_int(ws)
             example_wo = f"WO-{start_wo_idx:03d}"
         except Exception:
+            start_wo_idx = 1
             example_wo = "WO-001"
 
         # Supervisor directly dispatches Turn 2 (Authoring child WOs and Contracts)
@@ -430,6 +431,7 @@ class _PhasesMixin:
             authoring_prompt += "\n\n" + authoring_prompt_digest()
             plan_milestones = load_plan_milestones(Path(state.workspace))
             if plan_milestones:
+                active_ids = [f"WO-{start_wo_idx + i:03d}" for i in range(len(plan_milestones))]
                 milestone_table_lines = []
                 for idx, ref in enumerate(plan_milestones):
                     line = f"  - {ref['id']}: '{ref['title']}'"

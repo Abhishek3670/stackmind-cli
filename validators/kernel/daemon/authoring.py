@@ -2374,8 +2374,9 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     m_obj = PlanMilestone(
                         id=m.get("id", ""),
                         title=m_title,
+                        status=str(m.get("status") or "PENDING"),
                         tasks=[],
-                        agent_hint=m.get("agent"),
+                        agent=m.get("agent"),
                     )
 
                 start_idx = get_next_work_order_int(ws)
