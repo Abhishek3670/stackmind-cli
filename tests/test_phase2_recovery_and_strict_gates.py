@@ -426,3 +426,75 @@ def test_incomplete_wo_never_marked_completed_and_dir_deliverables_hash(tmp_path
     assert "missing_deliverables" not in rec_ok
     assert "src/frontend/assets" in rec_ok["deliverable_hashes"]
 
+
+def test_completed_directory_wo_satisfies_dependencies_and_stays_immutable_to_agents(tmp_path: Path):
+    from validators.kernel.daemon.supervisor.dependencies import DependencyStatus, evaluate_dependencies
+    from validators.kernel.daemon.supervisor.release import archive_completed_work_orders
+    from validators.kernel.identity import is_architect_writable_path, is_immutable_completed_wo_path
+    from validators.kernel.tools import ToolGateway
+
+    # 1. Immutability guards block agent mutations on COMPLETED/ paths.
+    assert is_immutable_completed_wo_path(".sync/work-orders/COMPLETED/WO-083.yaml") is True
+    assert is_immutable_completed_wo_path("work-orders/COMPLETED/WO-083.yaml") is True
+    assert is_architect_writable_path(".sync/work-orders/COMPLETED/WO-083.yaml") is False
+    assert is_architect_writable_path(".sync/work-orders/ACTIVE/WO-083.yaml") is True
+
+    class _NoopWorkspace:
+        authoritative_root = tmp_path
+
+    class _NoopBoundary:
+        pass
+
+    rt = ToolGateway.__new__(ToolGateway)
+    rt.actor_id = "claude"
+    rt.workspace = _NoopWorkspace()
+    rt.boundary = _NoopBoundary()
+    with pytest.raises(PermissionError, match="immutability"):
+        rt.write_file(".sync/work-orders/COMPLETED/WO-083.yaml", "id: WO-083\n")
+    with pytest.raises(PermissionError, match="immutability"):
+        rt.edit_file(".sync/work-orders/COMPLETED/WO-083.yaml", "a", "b")
+    with pytest.raises(PermissionError, match="immutability"):
+        rt.apply_patch(".sync/work-orders/COMPLETED/WO-083.yaml", "--- a\n+++ b\n")
+    with pytest.raises(PermissionError, match="immutability"):
+        rt.move_file(".sync/work-orders/ACTIVE/WO-083.yaml", ".sync/work-orders/COMPLETED/WO-083.yaml")
+    with pytest.raises(PermissionError, match="immutability"):
+        rt.delete_file(".sync/work-orders/COMPLETED/WO-083.yaml")
+
+    # 2. Archived directory-deliverable WO satisfies downstream dependencies cleanly.
+    assets_dir = tmp_path / "src" / "frontend"
+    assets_dir.mkdir(parents=True)
+    (assets_dir / "main.js").write_text("export default 1;\n", encoding="utf-8")
+    active_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    comp_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
+    active_dir.mkdir(parents=True)
+    comp_dir.mkdir(parents=True)
+    (active_dir / "WO-092.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-092",
+            "title": "Frontend tree",
+            "status": "COMPLETED",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["frontend"],
+            "dependencies": [],
+            "deliverable": {"type": "module", "path": "src/frontend"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-083.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-083",
+            "title": "Frontend assets",
+            "status": "ACTIVE",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["frontend"],
+            "dependencies": ["WO-092"],
+            "deliverable": {"type": "code", "path": "index.html"},
+        }),
+        encoding="utf-8",
+    )
+    assert archive_completed_work_orders(tmp_path, ["WO-092"]) == ["WO-092"]
+    dep_res = evaluate_dependencies(tmp_path, "WO-083")
+    assert dep_res.status is DependencyStatus.SATISFIED, dep_res.detail
+

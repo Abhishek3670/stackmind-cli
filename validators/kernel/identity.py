@@ -74,8 +74,21 @@ def is_architect_role(role_or_agent: str) -> bool:
     return any(key in norm for key in ARCHITECT_ROLE_KEYS)
 
 
+def is_immutable_completed_wo_path(target: str) -> bool:
+    """True when *target* points inside .sync/work-orders/COMPLETED/."""
+    norm = str(target or "").replace("\\", "/").strip().lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm.lower().startswith("work-orders/"):
+        norm = f".sync/{norm}"
+    lower = norm.lower()
+    return lower == ".sync/work-orders/completed" or lower.startswith(".sync/work-orders/completed/")
+
+
 def is_architect_writable_path(target: str) -> bool:
     """True when an architecture role is allowed to write this path directly."""
+    if is_immutable_completed_wo_path(target):
+        return False
     norm = str(target or "").replace("\\", "/").strip().lstrip("/")
     if norm.startswith("./"):
         norm = norm[2:]

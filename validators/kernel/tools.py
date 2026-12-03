@@ -275,6 +275,18 @@ class ToolGateway:
             "routes QA findings to the architect."
         )
 
+    def _completed_wo_immutability_denial(self, target: str) -> str | None:
+        """Reject direct agent writes, edits, moves, or deletes under .sync/work-orders/COMPLETED/."""
+        from validators.kernel.identity import is_immutable_completed_wo_path
+
+        if not is_immutable_completed_wo_path(target):
+            return None
+        return (
+            f"Work-order immutability violation: '{target}' is inside .sync/work-orders/COMPLETED/. "
+            "Completed work orders are terminal and immutable to agents; only the supervisor archive "
+            "boundary may move work orders after verification/QA passes. Author .sync/work-orders/ACTIVE/ only."
+        )
+
     def _architect_source_write_denial(self, target: str) -> str | None:
         """Deny source writes to the architecture/planning role.
 
@@ -308,6 +320,9 @@ class ToolGateway:
         verdict_denial = self._verdict_channel_denial(target)
         if verdict_denial:
             raise PermissionError(verdict_denial)
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
         architect_denial = self._architect_source_write_denial(target)
         if architect_denial:
             raise PermissionError(architect_denial)
@@ -763,14 +778,22 @@ class ToolGateway:
         return matches
 
     def apply_patch(self, target: str, patch_content: str) -> None:
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
+        from .patch import apply_unified_diff, extract_patch_paths
+
+        hunk_paths = extract_patch_paths(patch_content)
+        for hp in hunk_paths:
+            hp_completed = self._completed_wo_immutability_denial(hp)
+            if hp_completed:
+                raise PermissionError(hp_completed)
+
         record = self._authorize(OperationType.APPLY_PATCH, f"workspace/{target}")
         if not record.authorized:
             raise PermissionError(record.reason)
 
-        from .patch import apply_unified_diff, extract_patch_paths
-
         # Pre-validate EVERY path declared in diff hunk headers against contract scope BEFORE opening/modifying
-        hunk_paths = extract_patch_paths(patch_content)
         for hp in hunk_paths:
             rec_hdr = self._authorize(OperationType.APPLY_PATCH, f"workspace/{hp}")
             if not rec_hdr.authorized:
@@ -818,6 +841,9 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, "patched")
 
     def edit_file(self, target: str, search_text: str, replace_text: str) -> None:
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
         record = self._authorize(OperationType.EDIT_FILE, f"workspace/{target}")
         if not record.authorized:
             raise PermissionError(record.reason)
@@ -878,6 +904,10 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, "edited")
 
     def move_file(self, source: str, destination: str) -> None:
+        for endpoint in (source, destination):
+            completed_denial = self._completed_wo_immutability_denial(endpoint)
+            if completed_denial:
+                raise PermissionError(completed_denial)
         rec_src = self._authorize(OperationType.MOVE_FILE, f"workspace/{source}")
         if not rec_src.authorized:
             raise PermissionError(rec_src.reason)
@@ -895,6 +925,9 @@ class ToolGateway:
         self.boundary.journal.complete(rec_dst.request.operation_id, f"moved {source} to {destination}")
 
     def delete_file(self, target: str) -> None:
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
         record = self._authorize(OperationType.DELETE_FILE, f"workspace/{target}")
         if not record.authorized:
             raise PermissionError(record.reason)

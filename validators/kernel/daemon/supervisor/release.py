@@ -252,6 +252,32 @@ def _current_contract_revision(ws: Path, wo_id: str) -> int:
     return rev if isinstance(rev, int) else 0
 
 
+def hash_deliverable_path(ws: Path, rel_path: str) -> str | None:
+    """Return a deterministic SHA-256 digest for a non-empty file or directory deliverable inside *ws*."""
+    resolved = _contained_deliverable_file(ws, rel_path, allow_dir=True)
+    if resolved is None:
+        return None
+    from validators.kernel.work_order_ops import sha256_file
+
+    if resolved.is_dir():
+        dir_files = sorted(
+            p for p in resolved.rglob("*")
+            if p.is_file() and p.stat().st_size > 0
+        )
+        if not dir_files:
+            return None
+        import hashlib
+
+        dir_h = hashlib.sha256()
+        for df in dir_files:
+            dir_h.update(df.relative_to(resolved).as_posix().encode("utf-8"))
+            dir_h.update((sha256_file(df) or "").encode("utf-8"))
+        return dir_h.hexdigest()
+    if not resolved.is_file() or resolved.stat().st_size == 0:
+        return None
+    return sha256_file(resolved)
+
+
 def completion_record_for(
     ws: Path, wo_id: str, wo_data: Any, timestamp: str,
 ) -> dict[str, Any]:
@@ -267,8 +293,6 @@ def completion_record_for(
         "work_order_id": wo_id,
     }
 
-    from validators.kernel.work_order_ops import sha256_file
-
     revision = wo_data.get("revision") if isinstance(wo_data, dict) else None
     record["work_order_id"] = wo_id
     record["verified_at_revision"] = revision if isinstance(revision, int) else 1
@@ -277,31 +301,11 @@ def completion_record_for(
     hashes: dict[str, str] = {}
     missing_deliverables: list[str] = []
     for rel_path in _declared_deliverable_paths(wo_data):
-        resolved = _contained_deliverable_file(ws, rel_path, allow_dir=True)
-        if resolved is None:
-            missing_deliverables.append(rel_path)
-            continue
-        if resolved.is_dir():
-            dir_files = sorted(
-                p for p in resolved.rglob("*")
-                if p.is_file() and p.stat().st_size > 0
-            )
-            if not dir_files:
-                missing_deliverables.append(rel_path)
-                continue
-            import hashlib
-            dir_h = hashlib.sha256()
-            for df in dir_files:
-                dir_h.update(df.relative_to(resolved).as_posix().encode("utf-8"))
-                dir_h.update((sha256_file(df) or "").encode("utf-8"))
-            hashes[rel_path] = dir_h.hexdigest()
-            continue
-        if not resolved.is_file() or resolved.stat().st_size == 0:
-            missing_deliverables.append(rel_path)
-            continue
-        digest = sha256_file(resolved)
+        digest = hash_deliverable_path(ws, rel_path)
         if digest:
             hashes[rel_path] = digest
+        else:
+            missing_deliverables.append(rel_path)
 
     if missing_deliverables:
         record["missing_deliverables"] = missing_deliverables
