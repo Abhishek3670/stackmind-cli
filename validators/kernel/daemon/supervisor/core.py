@@ -120,6 +120,7 @@ class LifecycleSupervisor(
                 self.reaper = None
 
         self.timeouts = dict(DEFAULT_TIMEOUTS)
+        self._has_explicit_timeouts = bool(timeouts)
         if timeouts:
             self.timeouts.update(timeouts)
         self.ci_wait_timeout = float(
@@ -143,49 +144,62 @@ class LifecycleSupervisor(
         self._wrap_manager_for_budget()
 
     def get_timeout_for_phase(self, phase: Phase | str) -> float:
-        """Retrieve the configured timeout for a given phase."""
+        """Retrieve the configured timeout for a given phase (0.0 disables deadline)."""
         base_to: float | None = None
-        if phase in self.timeouts:
-            base_to = float(self.timeouts[phase])
-        elif isinstance(phase, Phase):
-            if phase.value in self.timeouts:
-                base_to = float(self.timeouts[phase.value])
-            elif phase.name.lower() in self.timeouts:
-                base_to = float(self.timeouts[phase.name.lower()])
-            else:
-                env_key = f"SUPERVISOR_TIMEOUT_{phase.name.upper()}"
-                if env_key in os.environ:
-                    try:
-                        base_to = float(os.environ[env_key])
-                    except ValueError:
-                        pass
+        env_key: str | None = None
+        if isinstance(phase, Phase):
+            env_key = f"SUPERVISOR_TIMEOUT_{phase.name.upper()}"
         elif isinstance(phase, str):
-            for k, v in self.timeouts.items():
-                if isinstance(k, Phase) and (k.value == phase or k.name.lower() == phase.lower()):
-                    base_to = float(v)
-                    break
-                if isinstance(k, str) and k.lower() == phase.lower():
-                    base_to = float(v)
-                    break
-            if base_to is None:
-                env_key = f"SUPERVISOR_TIMEOUT_{phase.upper()}"
-                if env_key in os.environ:
-                    try:
-                        base_to = float(os.environ[env_key])
-                    except ValueError:
-                        pass
-        if base_to is None:
-            base_to = float(DEFAULT_TIMEOUTS.get(phase, 600.0))
+            env_key = f"SUPERVISOR_TIMEOUT_{phase.upper()}"
+        has_env_override = bool(env_key and env_key in os.environ)
 
-        # Dynamically honor client_timeout from settings.json if configured higher
+        if self._has_explicit_timeouts and phase in self.timeouts:
+            base_to = float(self.timeouts[phase])
+        elif has_env_override and env_key is not None:
+            try:
+                base_to = float(os.environ[env_key])
+            except ValueError:
+                pass
+        if base_to is None:
+            if phase in self.timeouts:
+                base_to = float(self.timeouts[phase])
+            elif isinstance(phase, Phase):
+                if phase.value in self.timeouts:
+                    base_to = float(self.timeouts[phase.value])
+                elif phase.name.lower() in self.timeouts:
+                    base_to = float(self.timeouts[phase.name.lower()])
+            elif isinstance(phase, str):
+                for k, v in self.timeouts.items():
+                    if isinstance(k, Phase) and (k.value == phase or k.name.lower() == phase.lower()):
+                        base_to = float(v)
+                        break
+                    if isinstance(k, str) and k.lower() == phase.lower():
+                        base_to = float(v)
+                        break
+        if base_to is None:
+            base_to = float(DEFAULT_TIMEOUTS.get(phase, 3600.0))
+
+        # Honor settings.json client_timeout (0 disables interactive turn deadline unless explicitly overridden)
         try:
-            from validators.kernel.settings import load_settings
+            from validators.kernel.settings import find_settings_file, load_settings
+
             ws_path = getattr(self.manager, "workspace", None) or (
                 getattr(self, "_current_state", None) and getattr(self._current_state, "workspace", None)
             )
-            s_obj = load_settings(ws_path)
-            if getattr(s_obj, "client_timeout", 0) and s_obj.client_timeout > 0:
-                base_to = max(base_to, float(s_obj.client_timeout))
+            if ws_path:
+                has_settings = find_settings_file(ws_path) is not None
+                s_obj = load_settings(ws_path)
+                configured_to = int(getattr(s_obj, "client_timeout", 0) or 0)
+                if configured_to > 0:
+                    base_to = max(base_to, float(configured_to))
+                elif (
+                    has_settings
+                    and configured_to <= 0
+                    and not self._has_explicit_timeouts
+                    and not self.headless
+                    and not has_env_override
+                ):
+                    return 0.0
         except Exception:
             pass
 
@@ -813,8 +827,9 @@ class LifecycleSupervisor(
         )
         if state.turn_deadline is None and state.phase not in terminal_or_waiting:
             timeout = self.get_timeout_for_phase(state.phase)
-            state.turn_deadline = now_mono + timeout
-            state.turn_started_at = now_mono
+            if timeout > 0:
+                state.turn_deadline = now_mono + timeout
+                state.turn_started_at = now_mono
 
         handler = {
             Phase.INIT: self._advance_init,

@@ -1820,6 +1820,45 @@ def test_tui_reconstructed_operation_preserves_journal_elapsed_age():
     assert cur_op["elapsed_seconds"] >= 90
 
 
+def test_supervisor_honors_client_timeout_zero_and_raised_default_timeouts(tmp_path: Path):
+    """Interactive runs with settings client_timeout=0 omit turn_deadline; default active timeouts are >= 3600s."""
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import DEFAULT_TIMEOUTS, Phase, RunState
+
+    assert DEFAULT_TIMEOUTS[Phase.EXECUTING] >= 3600.0
+    assert DEFAULT_TIMEOUTS[Phase.QA_REVIEW] >= 3600.0
+    assert DEFAULT_TIMEOUTS[Phase.ARCHITECT_RECOVERY_DECISION] >= 3600.0
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True)
+    (ws / ".sync" / "settings.json").write_text(
+        json.dumps({"client_timeout": 0, "stream_idle_timeout": 600}),
+        encoding="utf-8",
+    )
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr, headless=False)
+    state = RunState(
+        run_id="run-no-turn-deadline",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.EXECUTING,
+        worker_wo_ids=["WO-001"],
+    )
+    sup.advance(state)
+    assert sup.get_timeout_for_phase(Phase.EXECUTING) == 0.0
+    assert state.turn_deadline is None
+
+    # Headless mode still enforces bounded deadlines
+    sup_headless = LifecycleSupervisor(mgr, headless=True)
+    sup_headless._current_state = state
+    assert sup_headless.get_timeout_for_phase(Phase.EXECUTING) == 3600.0
+
+
+
 
 
 
