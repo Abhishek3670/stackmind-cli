@@ -3646,6 +3646,14 @@ def dispatch_delivery_command(
             )
         else:
             click.echo(render_user_message_str(prompt_text))
+    else:
+        recorded = getattr(state, "_queued_user_recorded", None)
+        if not isinstance(recorded, list):
+            recorded = []
+            state._queued_user_recorded = recorded
+        if not recorded or recorded[0] != normalized:
+            state.add_message("user", prompt_text)
+            recorded.insert(0, normalized)
     op_id = "turn"
 
     try:
@@ -3666,6 +3674,9 @@ def dispatch_delivery_command(
             # Queue non-command follow-ups FIFO instead of cancelling the active operation;
             # explicit :cancel / :stop / Ctrl+C still abort immediately.
             state.pending_user_queue.append(normalized)
+            recorded = getattr(state, "_queued_user_recorded", None)
+            if isinstance(recorded, list):
+                recorded.append(normalized)
             pos = len(state.pending_user_queue)
             state.composer_alert = f"Operation {active_op} active; queued follow-up #{pos}"
             msg = (
@@ -3676,6 +3687,28 @@ def dispatch_delivery_command(
             if live_manager is None:
                 click.echo(f"\n  \x1b[33m{msg}\x1b[0m\n")
             return session, False
+
+        if on_accepted is None and getattr(state, "pending_user_queue", None):
+            # A previously retained FIFO head is waiting; append newer prompt at the tail
+            # and drain head-first so newer prompts can never bypass a failed queue head.
+            state.pending_user_queue.append(normalized)
+            recorded = getattr(state, "_queued_user_recorded", None)
+            if isinstance(recorded, list):
+                recorded.append(normalized)
+            pos = len(state.pending_user_queue)
+            msg = (
+                f"⏳ Retained follow-up at queue head; new prompt queued "
+                f"(#{pos} in FIFO order)."
+            )
+            state.add_message("system", msg)
+            return drain_pending_user_queue(
+                adapter,
+                client,
+                session,
+                state,
+                client_timeout=effective_timeout,
+                live_manager=live_manager,
+            )
 
         turn_kwargs: dict[str, Any] = {}
         if not is_goal and hasattr(state, "messages") and state.messages:
@@ -3825,18 +3858,29 @@ def drain_pending_user_queue(
     """Dispatch the next FIFO queued user prompt once no operation is active.
 
     Keeps the head element in ``state.pending_user_queue`` until the daemon
-    accepts the turn so connection drops or contention never lose prompts.
+    accepts the turn (including reconciling whether a failed RPC actually
+    started the turn on the daemon), and surfaces retained failures cleanly.
     """
     queue = getattr(state, "pending_user_queue", None)
     if not queue or session.get("active_operation"):
         return session, False
     next_prompt = queue[0]
+    state._last_queue_drain_attempt_at = time.monotonic()
+    pre_active_op = session.get("active_operation")
+    accepted = False
 
     def _pop_accepted() -> None:
+        nonlocal accepted
+        if accepted:
+            return
+        accepted = True
         if queue and queue[0] == next_prompt:
             queue.pop(0)
+        recorded = getattr(state, "_queued_user_recorded", None)
+        if isinstance(recorded, list) and recorded and recorded[0] == next_prompt:
+            recorded.pop(0)
 
-    return dispatch_delivery_command(
+    res_session, should_exit = dispatch_delivery_command(
         adapter,
         client,
         session,
@@ -3846,6 +3890,36 @@ def drain_pending_user_queue(
         live_manager=live_manager,
         on_accepted=_pop_accepted,
     )
+    if not accepted and hasattr(client, "get_session") and res_session.get("session_id"):
+        try:
+            fresh_s = client.get_session(res_session["session_id"])
+            cand_op = fresh_s.get("active_operation") if isinstance(fresh_s, Mapping) else None
+            if cand_op and cand_op != pre_active_op and hasattr(client, "operation_get"):
+                op_rec = client.operation_get(cand_op)
+                if isinstance(op_rec, Mapping):
+                    op_prompt = str(op_rec.get("prompt") or op_rec.get("input") or "").strip()
+                    op_status = str(op_rec.get("status") or "").upper()
+                    clean_next = next_prompt[8:].strip() if next_prompt.startswith(":prompt ") else next_prompt.strip()
+                    if op_prompt in (next_prompt.strip(), clean_next) and op_status != "CANCELLED":
+                        _pop_accepted()
+                        res_session["active_operation"] = cand_op
+                        if op_status not in ("COMPLETED", "FAILED", "CANCELLED", "BLOCKED"):
+                            return _stream_turn_execution(
+                                adapter,
+                                client,
+                                res_session,
+                                state,
+                                op_id=str(cand_op),
+                                is_tty=bool(sys.stdin.isatty() and sys.stdout.isatty()),
+                                live_manager=live_manager,
+                            )
+        except Exception:
+            pass
+    if not accepted and queue:
+        state.composer_alert = (
+            f"Retained queued prompt (1/{len(queue)}): dispatch failed — will retry automatically"
+        )
+    return res_session, should_exit
 
 
 # Legacy dispatch adapter wrapper for backward compatibility with _dispatch_command

@@ -41,6 +41,7 @@ except Exception:
     pass
 
 from .models import (
+    _OPERATION_TERMINAL,
     DEFAULT_TIMEOUTS,
     EXIT_BUDGET_EXHAUSTED,
     EXIT_FAILURE,
@@ -635,6 +636,8 @@ class LifecycleSupervisor(
             if state is not None:
                 state.global_turn_budget = max(0, state.global_turn_budget - 1)
                 self._sync_budget_file(state)
+                if getattr(state, "workspace", None):
+                    self.sync_tree_state(state)
             return result
 
         self.manager.start_turn = hooked_start_turn
@@ -961,6 +964,9 @@ class LifecycleSupervisor(
             state.error = f"{type(exc).__name__}: {exc}"
             self._transition(state, Phase.FAILED)
             return AdvanceResult.FAILED
+        finally:
+            if getattr(state, "workspace", None):
+                self.sync_tree_state(state)
 
     def drive(
         self,
@@ -1010,6 +1016,43 @@ class LifecycleSupervisor(
 
         state.error = f"Exceeded max advance steps ({max_steps})"
         return AdvanceResult.BLOCKED
+
+    def _live_manager_operations(self, state: RunState) -> list[dict[str, Any]]:
+        """Return active non-batch operations tracked by the session manager."""
+        manager = getattr(self, "manager", None)
+        if manager is None or not hasattr(manager, "list_operations"):
+            return []
+        try:
+            ops = manager.list_operations(state.session_id)
+        except Exception:
+            return []
+        if not isinstance(ops, list):
+            return []
+        ignored = set(getattr(state, "ignored_operation_ids", []) or [])
+        batch_id = getattr(state, "batch_operation_id", None)
+        live: list[dict[str, Any]] = []
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            op_id = op.get("operation_id")
+            if op_id and (op_id == batch_id or op_id in ignored):
+                continue
+            if str(op.get("status") or "").upper() in _OPERATION_TERMINAL:
+                continue
+            live.append(op)
+        return live
+
+    def sync_tree_state(self, state: RunState) -> bool:
+        """Project RunState plus live manager operations onto workspace TREE.yaml."""
+        if not getattr(state, "workspace", None):
+            return True
+        from .release import sync_tree_from_run_state
+
+        return sync_tree_from_run_state(
+            state.workspace,
+            state,
+            live_operations=self._live_manager_operations(state),
+        )
 
     def _transition(
         self,
@@ -1141,9 +1184,7 @@ class LifecycleSupervisor(
             self._finalize_in_flight_work_orders(state, new_phase.value)
 
         if getattr(state, "workspace", None):
-            from .release import sync_tree_from_run_state
-
-            sync_tree_from_run_state(state.workspace, state)
+            self.sync_tree_state(state)
 
     def _notify_waiting_for_human(self, state: RunState, reason: str) -> None:
         """Active multi-channel notification and state reconciliation when supervisor halts."""

@@ -639,11 +639,38 @@ def archive_blocked_work_orders(
     return archived
 
 
+def _agent_for_operation(
+    op: dict[str, Any], wo_agent_map: dict[str, str],
+) -> str | None:
+    """Resolve canonical lowercase TREE agent key for a live operation record."""
+    ag = str(op.get("agent_id") or "").strip().lower()
+    if ag:
+        return ag
+    wo = str(op.get("work_order_id") or "").strip()
+    if wo and wo in wo_agent_map:
+        return wo_agent_map[wo]
+    role = str(op.get("role") or "").strip().lower()
+    if not role:
+        return None
+    if role in ("architecture", "architect", "claude"):
+        return "claude"
+    if role in ("qa", "q/a", "validation", "gemma"):
+        return "gemma"
+    if role in ("gitops", "release", "local-llm"):
+        return "local-llm"
+    if role in ("opencode", "agy"):
+        return role
+    if role in ("backend", "frontend", "developer", "codex", "engineer", "worker"):
+        return "codex"
+    return None
+
+
 def sync_tree_from_run_state(
     workspace: Path | str,
     state: Any,
     *,
     active_op: dict[str, Any] | None = None,
+    live_operations: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Project authoritative RunState phase, work-order totals, and blockers onto TREE.yaml."""
     if state is None:
@@ -724,13 +751,24 @@ def sync_tree_from_run_state(
                 running_by_agent.setdefault("gemma", []).append(str(qa_wo))
             if getattr(state, "gitops_operation_id", None) and getattr(state, "gitops_wo_id", None):
                 running_by_agent.setdefault("local-llm", []).append(str(state.gitops_wo_id))
+            live_active_agents: set[str] = set()
+            ops_to_project: list[dict[str, Any]] = []
+            if isinstance(live_operations, list):
+                ops_to_project.extend(op for op in live_operations if isinstance(op, dict))
             if isinstance(active_op, dict):
-                ag = str(active_op.get("agent_id") or "").strip().lower()
-                wo = str(active_op.get("work_order_id") or "").strip()
-                if ag:
-                    running_by_agent.setdefault(ag, [])
-                    if wo and wo not in running_by_agent[ag]:
-                        running_by_agent[ag].append(wo)
+                ops_to_project.append(active_op)
+            terminal_op_states = {"COMPLETED", "FAILED", "CANCELLED", "CANCELED", "TIMED_OUT", "BLOCKED"}
+            for op in ops_to_project:
+                if str(op.get("status") or "").upper() in terminal_op_states:
+                    continue
+                ag = _agent_for_operation(op, wo_agent_map)
+                if not ag:
+                    continue
+                live_active_agents.add(ag)
+                wo = str(op.get("work_order_id") or "").strip()
+                running_by_agent.setdefault(ag, [])
+                if wo and wo not in running_by_agent[ag]:
+                    running_by_agent[ag].append(wo)
 
             arch_running = (
                 phase_upper in (
@@ -785,6 +823,9 @@ def sync_tree_from_run_state(
                 if active_wos:
                     ag_info["status"] = "active"
                     ag_info["last_task"] = f"Executing {', '.join(active_wos)}"
+                elif ag_low in live_active_agents:
+                    ag_info["status"] = "active"
+                    ag_info["last_task"] = f"Executing in phase {phase_val}"
                 elif ag_low in ("claude", "architecture") and arch_running:
                     ag_info["status"] = "active"
                     ag_info["last_task"] = f"Phase {phase_val}"

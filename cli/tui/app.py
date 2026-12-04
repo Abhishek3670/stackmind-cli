@@ -280,6 +280,10 @@ class _ActiveOperationDetected(Exception):
         super().__init__(operation_id)
 
 
+class _PendingQueueReady(Exception):
+    """Internal control-flow exception raised when the daemon is idle and queued prompts await retry."""
+
+
 @click.command("tui")
 @click.option("--daemon-url", default=None, help="URL of an existing local daemon.")
 @click.option("--agent", "-a", "agent", default="claude", show_default=True)
@@ -992,11 +996,19 @@ def tui(
                                             if editor is not None and hasattr(editor, "buffer"):
                                                 preserve_composer_buffer(state, "".join(editor.buffer))
                                             raise _ActiveOperationDetected(active_op_cand)
-                            except _ActiveOperationDetected:
+                                    elif (
+                                        not session.get("active_operation")
+                                        and getattr(state, "pending_user_queue", None)
+                                        and (now - getattr(state, "_last_queue_drain_attempt_at", 0.0)) >= 2.0
+                                    ):
+                                        if editor is not None and hasattr(editor, "buffer"):
+                                            preserve_composer_buffer(state, "".join(editor.buffer))
+                                        raise _PendingQueueReady()
+                            except (_ActiveOperationDetected, _PendingQueueReady):
                                 raise
                             except Exception:
                                 pass
-                    except _ActiveOperationDetected:
+                    except (_ActiveOperationDetected, _PendingQueueReady):
                         raise
                     except Exception:
                         pass
@@ -1284,6 +1296,20 @@ def tui(
                             live_ws.stop()
                         break
                 continue
+            except _PendingQueueReady:
+                session, should_exit = drain_pending_user_queue(
+                    adapter,
+                    client,
+                    session,
+                    state,
+                    client_timeout=state.client_timeout,
+                    live_manager=live_ws,
+                )
+                if should_exit:
+                    if live_ws is not None:
+                        live_ws.stop()
+                    break
+                continue
             except (EOFError, KeyboardInterrupt):
                 if live_ws is not None:
                     live_ws.stop()
@@ -1310,6 +1336,26 @@ def tui(
                     if live_ws is not None:
                         live_ws.stop()
                     break
+                if not session.get("active_operation") and getattr(state, "pending_user_queue", None) and (
+                    time.monotonic() - getattr(state, "_last_queue_drain_attempt_at", 0.0)
+                ) >= 0.5:
+                    prev_len = len(state.pending_user_queue)
+                    session, should_exit = drain_pending_user_queue(
+                        adapter,
+                        client,
+                        session,
+                        state,
+                        client_timeout=state.client_timeout,
+                        live_manager=live_ws,
+                    )
+                    if should_exit:
+                        if live_ws is not None:
+                            live_ws.stop()
+                        break
+                    if len(state.pending_user_queue) == prev_len:
+                        state.composer_alert = state.composer_alert or (
+                            f"Retained queued prompt (1/{prev_len}): dispatch pending"
+                        )
             except KeyboardInterrupt:
                 if not is_tty:
                     click.echo()

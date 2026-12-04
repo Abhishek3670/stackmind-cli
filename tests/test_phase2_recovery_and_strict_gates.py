@@ -1325,13 +1325,77 @@ def test_tree_yaml_projects_authoritative_run_state(tmp_path: Path):
     state.worker_blockers = {}
     state.completed_wo_ids = ["WO-001", "WO-002", "WO-003"]
     state.worker_wo_ids = []
-    ok = sup._transition(state, Phase.COMPLETE)
+    sup._transition(state, Phase.COMPLETE)
     tree2 = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
     assert tree2["current_phase"] == "COMPLETE"
     assert tree2["phase_status"] == "COMPLETE"
     assert tree2["agents"]["codex"]["status"] == "idle"
     assert tree2["agents"]["codex"]["assigned_work_orders"] == []
     assert tree2["agents"]["codex"]["blockers"] == []
+
+
+def test_real_worker_dispatch_updates_tree_from_live_manager_operations(tmp_path: Path):
+    """Real Phase.DISPATCHING worker dispatch projects 'active' onto TREE.yaml without setting executing_wo_id."""
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True)
+    (ws / ".sync" / "contracts").mkdir(parents=True)
+    (ws / ".sync" / "work-orders" / "ACTIVE" / "WO-001.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-001",
+            "title": "Build API",
+            "status": "ACTIVE",
+            "priority": "P0",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": [],
+            "deliverable": {"type": "code", "path": "src/api.py"},
+        }),
+        encoding="utf-8",
+    )
+    (ws / ".sync" / "contracts" / "WO-001.yaml").write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "work_order": "WO-001",
+            "agent_id": "codex",
+            "allowed_paths": ["src/api.py"],
+            "max_files_touched": 3,
+            "status": "ACTIVE",
+        }),
+        encoding="utf-8",
+    )
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-real-dispatch",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.DISPATCHING,
+        worker_wo_ids=["WO-001"],
+    )
+    # Note: executing_wo_id intentionally left None; real dispatch records operation in SessionManager.
+    assert state.executing_wo_id is None
+    sup.advance(state)
+
+    tree = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert tree["agents"]["codex"]["status"] == "active"
+    assert tree["agents"]["codex"]["assigned_work_orders"] == ["WO-001"]
+
+    # Completing all live operations resets codex back to idle on next advance/sync
+    for op in mgr.list_operations(sess["session_id"]):
+        mgr.complete_operation(op["operation_id"], status="COMPLETED")
+    state.completed_wo_ids = ["WO-001"]
+    state.batch_operation_id = None
+    sup.sync_tree_state(state)
+    tree_done = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert tree_done["agents"]["codex"]["status"] == "idle"
+    assert tree_done["agents"]["codex"]["assigned_work_orders"] == []
 
 
 def test_tree_projection_logs_errors_and_returns_false(tmp_path: Path, monkeypatch, caplog):
@@ -1633,17 +1697,48 @@ def test_tui_followup_queues_fifo_and_surfaces_op_and_blocker(monkeypatch):
 
     monkeypatch.setattr("cli.tui.commands._stream_turn_execution", lambda *a, **kw: (session, False))
     session["active_operation"] = None
+    client.get_session.return_value = {"session_id": "sess-fifo", "active_operation": None}
     # Failed dispatch must retain the queued prompt at head instead of dropping it
     adapter.command.side_effect = ConnectionError("daemon unreachable")
     drain_pending_user_queue(adapter, client, session, state)
     assert state.pending_user_queue == ["check WO-013 status"]
+    assert "Retained queued prompt" in (state.composer_alert or "")
 
-    # Successful dispatch accepts and pops head FIFO
-    adapter.command.side_effect = None
-    adapter.command.return_value = {"operation_id": "op-next-1"}
+    # Newer prompt submitted while retained head exists must queue behind it (no FIFO bypass)
+    dispatched_prompts: list[str] = []
+
+    def _record_dispatch(cmd, **kw):
+        dispatched_prompts.append(cmd)
+        return {"operation_id": f"op-{len(dispatched_prompts)}"}
+
+    adapter.command.side_effect = _record_dispatch
+    dispatch_delivery_command(adapter, client, session, "second prompt", state)
+    assert dispatched_prompts == ["check WO-013 status"]
+    assert state.pending_user_queue == ["second prompt"]
+
+    # Draining remaining item dispatches second prompt; user prompts appear in transcript once each
     drain_pending_user_queue(adapter, client, session, state)
+    assert dispatched_prompts == ["check WO-013 status", "second prompt"]
     assert state.pending_user_queue == []
-    assert adapter.command.call_count == 2
+    user_msgs = [m.content for m in state.messages if m.role == "user"]
+    assert user_msgs == ["check WO-013 status", "second prompt"]
+
+    # Reconcile if failed RPC actually started the turn on daemon, plus transcript recording when directly queued
+    state2 = AutonomousDeliveryState()
+    sess2 = {"session_id": "sess-recon", "active_operation": None}
+    client2 = MagicMock()
+    client2.get_session.return_value = {"session_id": "sess-recon", "active_operation": "op-daemon-99"}
+    client2.operation_get.return_value = {
+        "operation_id": "op-daemon-99",
+        "prompt": "direct queued follow-up",
+        "status": "COMPLETED",
+    }
+    adapter2 = MagicMock()
+    adapter2.command.side_effect = TimeoutError("read timed out after daemon accepted")
+    state2.pending_user_queue.append("direct queued follow-up")
+    drain_pending_user_queue(adapter2, client2, sess2, state2)
+    assert state2.pending_user_queue == []
+    assert [m.content for m in state2.messages if m.role == "user"] == ["direct queued follow-up"]
 
 
 def test_tui_reconstructed_operation_preserves_journal_elapsed_age():
