@@ -48,6 +48,7 @@ from .release import (
     _current_contract_revision,
     archive_completed_work_orders,
     completion_record_for,
+    hash_deliverable_path,
 )
 
 logger = logging.getLogger("stackmind.supervisor")
@@ -1676,8 +1677,16 @@ class _ExecutionMixin:
             raw_comp = dep_data.get("completion")
             comp: dict[str, Any] = raw_comp if isinstance(raw_comp, dict) else {}
             verified_contract_rev = comp.get("verified_at_contract_revision")
-            if verified_contract_rev is not None and verified_contract_rev != _current_contract_revision(ws, dep_id):
-                continue
+            disk_contract_rev = _current_contract_revision(ws, dep_id)
+            if isinstance(verified_contract_rev, int) and disk_contract_rev != verified_contract_rev:
+                # Forward contract amendments stay blocked; only heal monotonic
+                # downward drift when deliverables still match recorded completion hashes.
+                recorded_hashes = comp.get("deliverable_hashes") if isinstance(comp.get("deliverable_hashes"), dict) else {}
+                hashes_intact = bool(recorded_hashes) and all(
+                    hash_deliverable_path(ws, str(rp)) == hv for rp, hv in recorded_hashes.items()
+                )
+                if not (0 < disk_contract_rev < verified_contract_rev and hashes_intact):
+                    continue
             verified_rev = comp.get("verified_at_revision")
             wo_rev = dep_data.get("revision")
             if verified_rev is not None and wo_rev is not None and verified_rev != wo_rev:

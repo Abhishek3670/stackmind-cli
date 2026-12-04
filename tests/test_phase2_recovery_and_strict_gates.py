@@ -1105,5 +1105,176 @@ def test_shared_deliverable_dedup_merges_scope_and_avoids_backend_fallback(tmp_p
     assert "MILESTONE_UNCOVERED" not in res.issue_codes(), [i.to_dict() for i in res.issues]
 
 
+def test_contract_revision_never_downgraded_and_completed_contract_protected(tmp_path: Path):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+
+    ws = tmp_path / "ws"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    contracts_dir = ws / ".sync" / "contracts"
+    active_dir.mkdir(parents=True)
+    completed_dir.mkdir(parents=True)
+    contracts_dir.mkdir(parents=True)
+
+    (active_dir / "WO-003.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-003",
+            "title": "Models",
+            "status": "ACTIVE",
+            "assigned_agents": ["codex"],
+            "deliverable": {"type": "code", "path": "src/models.py"},
+        }),
+        encoding="utf-8",
+    )
+    disk_contract = {
+        "schema_version": 1,
+        "agent_id": "codex",
+        "work_order": "WO-003",
+        "contract_revision": 4,
+        "identity": {"role": "backend", "reports_to": "claude"},
+        "scope": {"allow": [{"module": "src/models.py"}], "deny": [], "write": "read-write"},
+        "budget": {"max_files_touched": 5, "max_tokens": 50000},
+    }
+    (contracts_dir / "WO-003.yaml").write_text(yaml.safe_dump(disk_contract, sort_keys=False), encoding="utf-8")
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    stale_orig = {**disk_contract, "contract_revision": 2}
+    state = RunState(
+        run_id="run-rev-guard",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.ARCHITECT_REPAIR,
+        contract_revisions={"WO-003": 2},
+        repair_context={"original_contract": stale_orig},
+    )
+
+    sup._write_recovery_repair_authorization(ws, "WO-003", "amend_contract", stale_orig, state=state)
+    sup._restore_worker_contract_after_recovery(ws, "WO-003", state=state)
+    loaded = yaml.safe_load((contracts_dir / "WO-003.yaml").read_text(encoding="utf-8"))
+    assert loaded["contract_revision"] >= 4
+    assert state.contract_revisions["WO-003"] >= 4
+
+    # Completed WO contracts are sealed against restoration overwrites.
+    (active_dir / "WO-003.yaml").rename(completed_dir / "WO-003.yaml")
+    state.repair_context = {"original_contract": {**disk_contract, "agent_id": "codex", "contract_revision": 1}}
+    sup._restore_worker_contract_after_recovery(ws, "WO-003", state=state)
+    loaded_after = yaml.safe_load((contracts_dir / "WO-003.yaml").read_text(encoding="utf-8"))
+    assert loaded_after["contract_revision"] == 4
+
+
+def test_idle_stall_targets_stale_wait_root_and_heals_downgraded_contract(tmp_path: Path):
+    from validators.harness import review_gate
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.dependencies import DependencyStatus, evaluate_dependencies
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+    from validators.kernel.daemon.supervisor.release import archive_completed_work_orders
+
+    ws = tmp_path / "ws"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    contracts_dir = ws / ".sync" / "contracts"
+    qa_dir = ws / ".sync" / "reviews" / "qa"
+    active_dir.mkdir(parents=True)
+    completed_dir.mkdir(parents=True)
+    contracts_dir.mkdir(parents=True)
+    qa_dir.mkdir(parents=True)
+    (ws / "app").mkdir(parents=True)
+    (ws / "app" / "models.py").write_text("X = 1\n", encoding="utf-8")
+
+    (active_dir / "WO-003.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-003",
+            "title": "Models",
+            "status": "COMPLETED",
+            "priority": "P0",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": [],
+            "deliverable": {"type": "code", "path": "app/models.py"},
+        }),
+        encoding="utf-8",
+    )
+    (contracts_dir / "WO-003.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "agent_id": "codex", "work_order": "WO-003", "contract_revision": 4}),
+        encoding="utf-8",
+    )
+    assert archive_completed_work_orders(ws, ["WO-003"]) == ["WO-003"]
+
+    # Downgrade WO-003 contract on disk from r4 -> r2, matching clean_test failure,
+    # with valid QA PASS on current models.py bytes.
+    (contracts_dir / "WO-003.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "agent_id": "codex", "work_order": "WO-003", "contract_revision": 2}),
+        encoding="utf-8",
+    )
+    (qa_dir / "WO-003.json").write_text(
+        json.dumps({
+            "schema": review_gate.QA_VERDICT_SCHEMA,
+            "work_order_id": "WO-003",
+            "verdict": review_gate.QA_PASS,
+            "subject_hash": review_gate.subject_hash(ws, "WO-003"),
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-004.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-004",
+            "title": "Storage",
+            "status": "ACTIVE",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": ["WO-003"],
+            "deliverable": {"type": "code", "path": "app/storage.py"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-005.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-005",
+            "title": "CLI",
+            "status": "ACTIVE",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": ["WO-004"],
+            "deliverable": {"type": "code", "path": "app/cli.py"},
+        }),
+        encoding="utf-8",
+    )
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-stale-downgrade",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.DISPATCHING,
+        completed_wo_ids=["WO-003"],
+        worker_wo_ids=["WO-004", "WO-005"],
+        dependency_waits={"WO-004": {"work_order_id": "WO-004", "blocking_dependency_ids": ["WO-003"]}},
+    )
+
+    # Idle-stall must escalate root stale waiter WO-004, never downstream WO-005.
+    sup._escalate_idle_stall_to_recovery(state)
+    assert state.recovery_wo_id == "WO-004"
+
+    # Reevaluating dependency waits heals the r4 -> r2 downgrade when hashes & QA PASS match.
+    state.phase = Phase.EXECUTING
+    sup._reevaluate_dependency_waits(state, ws, set(), set())
+    assert "WO-004" not in state.dependency_waits
+    assert evaluate_dependencies(ws, "WO-004").status is DependencyStatus.SATISFIED
+
+
+
 
 

@@ -2148,10 +2148,29 @@ class _RecoveryMixin:
                 else {"max_files_touched": 10, "max_tokens": 50000}
             )
 
+        existing_disk_rev = 0
+        if contract_file.is_file():
+            try:
+                disk_loaded = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
+                if isinstance(disk_loaded, dict) and isinstance(disk_loaded.get("contract_revision"), int):
+                    existing_disk_rev = int(disk_loaded["contract_revision"])
+            except Exception:
+                pass
+        orig_rev = (
+            int(original_contract["contract_revision"])
+            if isinstance(original_contract, dict) and isinstance(original_contract.get("contract_revision"), int)
+            else 0
+        )
+        state_rev = int(state.contract_revisions.get(wo_id, 1) or 1) if state else 1
+        preserved_rev = max(existing_disk_rev, orig_rev, state_rev, 1)
+        if state is not None:
+            state.contract_revisions[wo_id] = preserved_rev
+
         record: dict[str, Any] = {
             "schema_version": 1,
             "agent_id": "claude",
             "work_order": wo_id,
+            "contract_revision": preserved_rev,
             "identity": {"role": "architecture", "reports_to": "ceo"},
             "scope": {
                 "allow": allow,
@@ -2179,16 +2198,31 @@ class _RecoveryMixin:
         """Ensure the contract for a redispatched work order is assigned to the worker,
         not left with transitional architect repair authorization.
         """
+        if (ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml").is_file():
+            return  # Completed WO contracts are sealed; never downgrade/overwrite them.
         agent = self._agent_for_wo(wo_id, ws)
         contract_file = ws / ".sync" / "contracts" / f"{wo_id}.yaml"
+
+        disk_rev = 0
+        if contract_file.is_file():
+            try:
+                disk_loaded = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
+                if isinstance(disk_loaded, dict) and isinstance(disk_loaded.get("contract_revision"), int):
+                    disk_rev = int(disk_loaded["contract_revision"])
+            except Exception:
+                pass
+        state_rev = int(state.contract_revisions.get(wo_id, 1) or 1) if state else 1
 
         # 1. Try restoring the saved original contract if it belonged to the worker
         if state and getattr(state, "repair_context", None):
             orig = state.repair_context.get("original_contract")
             if isinstance(orig, dict) and str(orig.get("agent_id", "")).lower().strip() == str(agent).lower().strip():
                 try:
+                    restored = dict(orig)
+                    orig_rev = restored.get("contract_revision") if isinstance(restored.get("contract_revision"), int) else 0
+                    restored["contract_revision"] = max(int(orig_rev), disk_rev, state_rev, 1)
                     contract_file.parent.mkdir(parents=True, exist_ok=True)
-                    contract_file.write_text(yaml.safe_dump(orig, sort_keys=False), encoding="utf-8")
+                    contract_file.write_text(yaml.safe_dump(restored, sort_keys=False), encoding="utf-8")
                     return
                 except Exception:
                     pass
@@ -2209,12 +2243,15 @@ class _RecoveryMixin:
                 "schema_version": 1,
                 "agent_id": agent,
                 "work_order": wo_id,
+                "contract_revision": max(disk_rev, state_rev, 1),
                 "identity": {"role": self._role_for_agent(agent), "reports_to": "claude"},
                 "scope": {"allow": [], "deny": [{"module": ".git/**"}], "write": "read-write"},
                 "budget": {"max_files_touched": 20, "max_tokens": 50000},
             }
         else:
             data["agent_id"] = agent
+            cur_rev = data.get("contract_revision") if isinstance(data.get("contract_revision"), int) else 0
+            data["contract_revision"] = max(int(cur_rev), disk_rev, state_rev, 1)
             ident = data.setdefault("identity", {})
             if isinstance(ident, dict):
                 ident["role"] = self._role_for_agent(agent)
@@ -2622,42 +2659,33 @@ class _RecoveryMixin:
         if not incomplete_wos:
             return None
 
-        # Determine unmet dependencies for each incomplete work order
+        # Determine unmet prerequisites authoritatively (including COMPLETED_STALE)
+        from .dependencies import PrerequisiteState
+
         unmet_map: dict[str, list[str]] = {}
+        stale_candidates: list[str] = []
+        root_blocked_candidates: list[str] = []
+        incomplete_set = set(incomplete_wos)
         for wid in incomplete_wos:
-            deps: list[str] = []
-            if wid in state.wo_dependencies:
-                w_deps = state.wo_dependencies[wid]
-                if isinstance(w_deps, list):
-                    deps.extend(w_deps)
-                elif isinstance(w_deps, dict):
-                    deps.extend(w_deps.keys())
-                elif w_deps:
-                    deps.append(str(w_deps))
-            wo_file = ws / ".sync" / "work-orders" / "ACTIVE" / f"{wid}.yaml"
-            if wo_file.is_file():
-                try:
-                    data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        file_deps = data.get("dependencies") or []
-                        if isinstance(file_deps, list):
-                            for fd in file_deps:
-                                fd_str = str(fd).strip()
-                                if fd_str and fd_str not in deps:
-                                    deps.append(fd_str)
-                except Exception:
-                    pass
+            dep_res = self._dependency_result(state, wid, ws)
+            blocking_obs = [obs for obs in dep_res.prerequisites if not obs.state.satisfies]
             unmet = [
-                d for d in deps
-                if d not in state.completed_wo_ids
-                and d != state.planning_wo_id
-                and d != "WO-000"
-                and d != state.gitops_wo_id
+                obs.wo_id for obs in blocking_obs
+                if obs.wo_id != state.planning_wo_id
+                and obs.wo_id != "WO-000"
+                and obs.wo_id != state.gitops_wo_id
             ]
             unmet_map[wid] = unmet
+            if any(obs.state == PrerequisiteState.COMPLETED_STALE for obs in blocking_obs):
+                stale_candidates.append(wid)
+            elif unmet and not any(u in incomplete_set for u in unmet):
+                root_blocked_candidates.append(wid)
 
-        # Pick candidate stalled work order: prefer one with unmet dependencies, else first incomplete
-        candidates = [wid for wid in incomplete_wos if unmet_map.get(wid)]
+        # Prefer root-blocked / COMPLETED_STALE waiters (e.g. WO-004 waiting on stale WO-003)
+        # before downstream transitive waiters (WO-005 waiting on WO-004).
+        candidates = stale_candidates or root_blocked_candidates or [
+            wid for wid in incomplete_wos if unmet_map.get(wid)
+        ]
         target_wo = candidates[0] if candidates else incomplete_wos[0]
 
         if not re.match(r"^WO-[0-9]{3,}$", target_wo):
