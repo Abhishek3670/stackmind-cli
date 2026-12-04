@@ -423,6 +423,8 @@ class ProcessSandbox:
         env["CI"] = "true"
         env["npm_config_yes"] = "true"
         env["NONINTERACTIVE"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
         return env
 
     @staticmethod
@@ -521,6 +523,8 @@ class ProcessSandbox:
                     env=limit_env,
                     shell=False,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     start_new_session=(sys.platform != "win32"),

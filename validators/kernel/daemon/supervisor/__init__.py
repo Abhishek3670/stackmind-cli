@@ -57,6 +57,7 @@ from .release import (
     commit_feature_deliverable,
     create_gitops_commit,
     format_release_commit_message,
+    sync_tree_from_run_state,
 )
 
 __all__ = [
@@ -69,4 +70,5 @@ __all__ = [
     "commit_feature_deliverable",
     "create_gitops_commit",
     "format_release_commit_message",
+    "sync_tree_from_run_state",
 ]

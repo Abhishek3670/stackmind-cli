@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -114,6 +115,7 @@ class OperationNode:
     children: list[str] = field(default_factory=list)
     model: str | None = None
     error: str | None = None
+    started_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -599,6 +601,7 @@ class AutonomousDeliveryState:
         )
         self.composer_buffer: str = ""
         self.composer_alert: str | None = None
+        self.pending_user_queue: list[str] = []
         self.is_typing: bool = False
         self.focus_target: str = "composer"
         self.scroll_focus: str = "conversation"
@@ -2045,14 +2048,23 @@ class AutonomousDeliveryState:
 
     def get_current_operation(self) -> dict[str, Any] | None:
         """Return the currently active running operation, or None if idle (§6, §7)."""
+        last_step: str | None = None
+        if self.activity_log:
+            last_entry = self.activity_log[-1]
+            target_part = f" {last_entry.target}" if last_entry.target else ""
+            last_step = f"{last_entry.role}: {last_entry.action}{target_part}".strip()
         for op in reversed(list(self.operations.values())):
             if str(op.status).upper() in {"RUNNING", "ACTIVE"}:
+                started = getattr(op, "started_at", None)
+                elapsed_s = max(0, int(time.monotonic() - started)) if isinstance(started, (int, float)) else None
                 return {
                     "name": op.name,
                     "operation_id": op.operation_id,
                     "role": op.role,
                     "backend": op.backend,
                     "status": op.status.lower(),
+                    "elapsed_seconds": elapsed_s,
+                    "last_completed_step": last_step,
                 }
         return None
 

@@ -5,6 +5,7 @@ Part of the :mod:`validators.harness.runner` package.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -765,7 +766,15 @@ class _ExecutionMixin:
                     )
                     if is_arch:
                         declaration_matches = True
-                    elif is_qa and any(str(f).startswith(('.sync/reviews/qa', '.sync/qa')) for f in observed_task_files):
+                    elif is_qa and (
+                        not observed_task_files
+                        or decision.status != 'completed'
+                        or any(str(f).startswith(('.sync/reviews/qa', '.sync/qa')) for f in observed_task_files)
+                    ):
+                        declaration_matches = True
+                    elif decision.status != 'completed' and not observed_task_files:
+                        # Blocked/no-progress turns with an empty diff did not violate scope;
+                        # route failure diagnostics through outcome/loop verification instead.
                         declaration_matches = True
                     mismatch_reason = (
                         None if declaration_matches
@@ -796,10 +805,27 @@ class _ExecutionMixin:
                             'command': r.args,
                             'returncode': r.returncode,
                             'denied': 'command denied' in (r.stderr or ''),
-                            'stderr_tail': (r.stderr or '')[-200:],
+                            'stdout_tail': (r.stdout or '')[-600:],
+                            'stderr_tail': (r.stderr or '')[-400:],
                         }
                         for r in command_results
                     ]
+                    artifact_hashes: dict[str, str] = {}
+                    for candidate_rel in ([task.deliverable_path] if task.deliverable_path else []) + list(observed_task_files):
+                        norm_rel = Path(candidate_rel).as_posix().lstrip('/')
+                        cand_file = staged_root / norm_rel
+                        if cand_file.is_file():
+                            artifact_hashes[norm_rel] = hashlib.sha256(cand_file.read_bytes()).hexdigest()[:16]
+                    stage_inputs['artifact_hashes'] = artifact_hashes
+                    if decision.status == 'blocked':
+                        blocker_blob = " ".join(str(b) for b in (decision.blockers or ())).lower()
+                        if "noprogress" in blocker_blob or "no progress" in blocker_blob or "loop guard" in blocker_blob:
+                            stage_inputs['failure'] = {
+                                'failure_code': 'NO_PROGRESS_LOOP',
+                                'work_order_id': task.work_order_id,
+                                'canonical_message': blocker_blob[:300] or 'Validation tripped loop guard: NoProgress',
+                                'artifact_hashes': artifact_hashes,
+                            }
                     if not dimensions.all_passed:
                         failed = [name for name, passed in dimensions.to_dict().items() if name != 'all_passed' and not passed]
                         reason_msg = 'verification gate failed: ' + ', '.join(failed)
@@ -808,6 +834,7 @@ class _ExecutionMixin:
                         meta_dict: dict[str, Any] = {
                             'commands_audit': stage_inputs.get('commands_audit', []),
                             'blocker_details': stage_inputs.get('blocker_details', []),
+                            'artifact_hashes': artifact_hashes,
                         }
                         if 'verification_evidence' in stage_inputs:
                             meta_dict['verification_evidence'] = stage_inputs['verification_evidence']
@@ -833,10 +860,20 @@ class _ExecutionMixin:
                                 reason_msg += f" ({diag})"
                                 meta_dict['blocker'] = diag
                         if not dimensions.outcome_verified and task.work_order_id and str(task.work_order_id) != "WO-000" and not getattr(task, 'is_authoring', False) and str(self.agent).lower().strip() not in ('claude', 'architecture', 'architect'):
+                            blocker_blob = " ".join(str(b) for b in (decision.blockers or ())).lower()
+                            err_blob = " ".join(staged_errors).lower()
+                            is_no_progress = (
+                                "noprogress" in blocker_blob
+                                or "no progress" in blocker_blob
+                                or "loop guard" in blocker_blob
+                                or "noprogress" in err_blob
+                            )
+                            failure_code = 'NO_PROGRESS_LOOP' if is_no_progress else 'OUTCOME_NOT_VERIFIED'
                             meta_dict['failure'] = {
-                                'failure_code': 'OUTCOME_NOT_VERIFIED',
+                                'failure_code': failure_code,
                                 'work_order_id': task.work_order_id,
                                 'canonical_message': reason_msg,
+                                'artifact_hashes': artifact_hashes,
                                 'verification_evidence': stage_inputs.get('verification_evidence'),
                             }
                         return HarnessRunResult(

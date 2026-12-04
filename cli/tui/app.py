@@ -42,6 +42,7 @@ from cli.tui.commands import (
     _show_status,
     _stream_turn_execution,
     dispatch_delivery_command,
+    drain_pending_user_queue,
     get_help_str,
     get_status_str,
     reconnect_and_sync,
@@ -1269,6 +1270,19 @@ def tui(
                     if live_ws is not None:
                         live_ws.stop()
                     break
+                if not session.get("active_operation") and getattr(state, "pending_user_queue", None):
+                    session, should_exit = drain_pending_user_queue(
+                        adapter,
+                        client,
+                        session,
+                        state,
+                        client_timeout=state.client_timeout,
+                        live_manager=live_ws,
+                    )
+                    if should_exit:
+                        if live_ws is not None:
+                            live_ws.stop()
+                        break
                 continue
             except (EOFError, KeyboardInterrupt):
                 if live_ws is not None:

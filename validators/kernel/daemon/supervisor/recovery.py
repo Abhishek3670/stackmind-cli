@@ -5,6 +5,7 @@ Part of the :mod:`validators.kernel.daemon.supervisor` package.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -1598,6 +1599,36 @@ class _RecoveryMixin:
 
         return None, f"no recovery decision found for {wo_id} (expected {decision_file.name} or decision JSON in the turn summary)"
 
+    def _recovery_evidence_digest(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        failure_code: str | None,
+        evidence: dict[str, Any],
+    ) -> str:
+        """Compute deterministic digest tying recovery decisions to immutable failure evidence."""
+        subj_hash = evidence.get("subject_hash")
+        if not subj_hash:
+            try:
+                from validators.harness.review_gate import subject_hash
+
+                subj_hash = subject_hash(ws, wo_id)
+            except Exception:
+                subj_hash = ""
+        payload = {
+            "run_id": state.run_id,
+            "wo_id": wo_id,
+            "contract_revision": state.contract_revisions.get(wo_id, 1),
+            "failure_code": str(failure_code or "").strip(),
+            "subject_hash": str(subj_hash or ""),
+            "contract_hash": str(evidence.get("contract_hash") or ""),
+            "canonical_message": str(evidence.get("canonical_message") or evidence.get("reason") or ""),
+            "artifact_hashes": evidence.get("artifact_hashes") or {},
+        }
+        raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
     def _apply_recovery_decision(
         self, state: RunState, ws: Path, wo_id: str, decision: dict[str, Any],
     ) -> tuple[AdvanceResult | None, str | None]:
@@ -1619,13 +1650,50 @@ class _RecoveryMixin:
             action = "architect_fix"
             decision["action"] = "architect_fix"
 
+        evidence_key = self._recovery_evidence_digest(state, ws, wo_id, failure_code, evidence)
         record: dict[str, Any] = {
             "work_order": wo_id,
             "action": action,
             "reason": reason,
+            "evidence_key": evidence_key,
             "decided_at": _now(),
-            **{k: v for k, v in decision.items() if k not in ("work_order", "action", "reason")},
+            **{k: v for k, v in decision.items() if k not in ("work_order", "action", "reason", "evidence_key")},
         }
+
+        completed_wo_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
+        repeatable_actions = (
+            "architect_fix",
+            "resolve_blocker",
+            "add_work_order",
+            "decompose_work_orders",
+            "amend_plan",
+            "retry_unchanged",
+            "amend_contract",
+            "split_work_order",
+        )
+        if (
+            action in repeatable_actions
+            and not (action in ("architect_fix", "resolve_blocker") and completed_wo_file.is_file())
+            and any(
+                isinstance(entry, dict)
+                and entry.get("applied") is True
+                and entry.get("evidence_key") == evidence_key
+                for entry in state.recovery_decisions
+            )
+        ):
+            state.recovery_decisions.append({
+                **record,
+                "applied": False,
+                "deduplicated": True,
+                "rejected_reason": "duplicate recovery evidence replayed",
+            })
+            state.error = (
+                f"Duplicate recovery evidence detected for {wo_id} "
+                f"({failure_code or 'UNKNOWN'} / {evidence_key}); halting for human intervention."
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN, None
 
         if action in ("architect_fix", "resolve_blocker"):
             # ponytail: if the work order is ALREADY terminal in COMPLETED/, it cannot and must not be rewritten in place.

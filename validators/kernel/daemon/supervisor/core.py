@@ -1140,6 +1140,11 @@ class LifecycleSupervisor(
         if new_phase in (Phase.FAILED, Phase.BLOCKED):
             self._finalize_in_flight_work_orders(state, new_phase.value)
 
+        if getattr(state, "workspace", None):
+            from .release import sync_tree_from_run_state
+
+            sync_tree_from_run_state(state.workspace, state)
+
     def _notify_waiting_for_human(self, state: RunState, reason: str) -> None:
         """Active multi-channel notification and state reconciliation when supervisor halts."""
         ws = Path(state.workspace).resolve() if getattr(state, "workspace", None) else None
@@ -1253,6 +1258,9 @@ class LifecycleSupervisor(
             "# =====================================================================\n"
         )
         path.write_text(header + yaml.safe_dump(state.to_dict(), sort_keys=False), encoding="utf-8")
+        from .release import sync_tree_from_run_state
+
+        sync_tree_from_run_state(ws, state)
         return path
 
     @classmethod

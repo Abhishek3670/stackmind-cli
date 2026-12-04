@@ -523,12 +523,20 @@ class _StagingMixin:
             'blockers': list(decision.blockers) if decision.blockers else [],
         }
 
+        if stage_inputs.get('commands_audit'):
+            meta_out['commands_audit'] = stage_inputs['commands_audit']
+        if 'artifact_hashes' in stage_inputs:
+            meta_out['artifact_hashes'] = stage_inputs['artifact_hashes']
+
         if decision.status == 'blocked':
             gt = completion.meta.get('guard_trip') if hasattr(completion, 'meta') else None
             if gt:
+                gt_low = str(gt).lower()
+                fcode = 'NO_PROGRESS_LOOP' if ('noprogress' in gt_low or 'no progress' in gt_low) else 'LOOP_GUARD_TRIPPED'
                 meta_out['failure'] = {
-                    'failure_code': 'LOOP_GUARD_TRIPPED',
+                    'failure_code': fcode,
                     'canonical_message': str(gt),
+                    'artifact_hashes': stage_inputs.get('artifact_hashes', {}),
                 }
             elif stage_inputs.get('failure'):
                 meta_out['failure'] = stage_inputs['failure']

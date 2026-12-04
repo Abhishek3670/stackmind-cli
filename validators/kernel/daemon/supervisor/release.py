@@ -639,10 +639,157 @@ def archive_blocked_work_orders(
     return archived
 
 
+def sync_tree_from_run_state(
+    workspace: Path | str,
+    state: Any,
+    *,
+    active_op: dict[str, Any] | None = None,
+) -> None:
+    """Project authoritative RunState phase, work-order totals, and blockers onto TREE.yaml."""
+    if state is None:
+        return
+    ws = Path(workspace).resolve()
+    tree_file = ws / ".sync" / "runtime" / "TREE.yaml"
+    index_file = ws / ".sync" / "work-orders" / "INDEX.yaml"
+    try:
+        from cli.init import ensure_canonical_tree
+        from validators.kernel.io import durable_write_yaml
+
+        tree_data = ensure_canonical_tree(ws)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        phase_obj = getattr(state, "phase", None)
+        phase_val = phase_obj.value if hasattr(phase_obj, "value") else str(phase_obj or "ACTIVE")
+        phase_upper = phase_val.upper()
+
+        tree_data["current_phase"] = phase_val
+        if phase_upper in ("BLOCKED", "FAILED", "WAITING_FOR_HUMAN"):
+            tree_data["phase_status"] = phase_upper
+        elif phase_upper in ("COMPLETE", "COMPLETED", "PROJECT_COMPLETE"):
+            tree_data["phase_status"] = "COMPLETED"
+        else:
+            tree_data["phase_status"] = "ACTIVE"
+        tree_data["last_updated"] = now_iso
+
+        completed_ids = list(dict.fromkeys(str(w) for w in (getattr(state, "completed_wo_ids", None) or [])))
+        blocked_ids = [
+            str(w) for w in dict.fromkeys(str(w) for w in (getattr(state, "blocked_wo_ids", None) or []))
+            if w not in set(completed_ids)
+        ]
+        active_ops = getattr(state, "active_operations", None) or {}
+        if not isinstance(active_ops, dict):
+            active_ops = {}
+
+        idx_counts: dict[str, int] = {}
+        if index_file.is_file():
+            try:
+                loaded_idx = yaml.safe_load(index_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_idx, dict):
+                    for key in ("total_active", "total_completed", "total_blocked"):
+                        if isinstance(loaded_idx.get(key), int):
+                            idx_counts[key] = loaded_idx[key]
+            except Exception:
+                pass
+
+        wo_sec = tree_data.setdefault("work_orders", {})
+        if isinstance(wo_sec, dict):
+            worker_ids = [str(w) for w in (getattr(state, "worker_wo_ids", None) or []) if str(w) not in set(completed_ids)]
+            wo_sec["total_active"] = max(idx_counts.get("total_active", 0), len(worker_ids))
+            wo_sec["total_completed"] = max(idx_counts.get("total_completed", 0), len(completed_ids))
+            wo_sec["total_blocked"] = max(idx_counts.get("total_blocked", 0), len(blocked_ids))
+
+        agents_sec = tree_data.setdefault("agents", {})
+        if isinstance(agents_sec, dict):
+            running_by_agent: dict[str, list[str]] = {}
+            wo_agent_map: dict[str, str] = {}
+            for bucket in ("ACTIVE", "BLOCKED", "COMPLETED"):
+                b_dir = ws / ".sync" / "work-orders" / bucket
+                if b_dir.is_dir():
+                    for wf in b_dir.glob("*.yaml"):
+                        try:
+                            wdata = yaml.safe_load(wf.read_text(encoding="utf-8")) or {}
+                            if isinstance(wdata, dict):
+                                wid = str(wdata.get("id") or wf.stem)
+                                ags = wdata.get("assigned_agents") or []
+                                if isinstance(ags, list) and ags:
+                                    wo_agent_map[wid] = str(ags[0]).strip().lower()
+                        except Exception:
+                            pass
+
+            exec_wo = getattr(state, "executing_wo_id", None)
+            if exec_wo:
+                ag = wo_agent_map.get(str(exec_wo), "codex")
+                running_by_agent.setdefault(ag, []).append(str(exec_wo))
+            for qa_wo in (getattr(state, "qa_review_operations", None) or {}):
+                running_by_agent.setdefault("gemma", []).append(str(qa_wo))
+            if isinstance(active_op, dict):
+                ag = str(active_op.get("agent_id") or "").strip().lower()
+                wo = str(active_op.get("work_order_id") or "").strip()
+                if ag:
+                    running_by_agent.setdefault(ag, [])
+                    if wo and wo not in running_by_agent[ag]:
+                        running_by_agent[ag].append(wo)
+
+            worker_blockers = getattr(state, "worker_blockers", None) or {}
+            if not isinstance(worker_blockers, dict):
+                worker_blockers = {}
+            canonical_blockers: list[str] = []
+            blockers_by_agent: dict[str, list[str]] = {}
+            for b_wo in blocked_ids:
+                ev = worker_blockers.get(b_wo, {})
+                msg = ""
+                if isinstance(ev, dict):
+                    code = str(ev.get("failure_code") or "").strip()
+                    detail = str(ev.get("canonical_message") or ev.get("reason") or "").strip()
+                    msg = f"{b_wo}: {code} {detail}".strip() if code or detail else b_wo
+                else:
+                    msg = f"{b_wo}: {ev}".strip() if ev else b_wo
+                if msg and msg not in canonical_blockers:
+                    canonical_blockers.append(msg[:200])
+                owner_ag = wo_agent_map.get(b_wo, "codex")
+                blockers_by_agent.setdefault(owner_ag, []).append(msg[:200])
+
+            for ag_name, ag_info in agents_sec.items():
+                if not isinstance(ag_info, dict):
+                    continue
+                ag_low = str(ag_name).lower()
+                active_wos = running_by_agent.get(ag_low, [])
+                if active_wos:
+                    ag_info["status"] = "running"
+                    ag_info["last_task"] = f"Executing {', '.join(active_wos)}"
+                    ag_info["assigned_work_orders"] = active_wos
+                elif ag_low in ("claude", "architecture") and phase_upper in (
+                    "PLANNING",
+                    "AUTHORING",
+                    "ARCHITECT_REPAIR",
+                    "ARCHITECT_RECOVERY_DECISION",
+                    "FINAL_REVIEW",
+                ):
+                    ag_info["status"] = "running"
+                    ag_info["last_task"] = f"Phase {phase_val}"
+                elif ag_info.get("last_task") == "Runtime initialized" and (completed_ids or blocked_ids):
+                    ag_info["status"] = "waiting_for_human" if phase_upper == "WAITING_FOR_HUMAN" else "idle"
+                    ag_info["last_task"] = f"Phase {phase_val} ({len(completed_ids)} completed, {len(blocked_ids)} blocked)"
+
+                if ag_low in ("claude", "architecture"):
+                    ag_info["blockers"] = list(canonical_blockers)
+                elif ag_low in blockers_by_agent:
+                    ag_info["blockers"] = blockers_by_agent[ag_low]
+                elif ag_info.get("blockers"):
+                    ag_info["blockers"] = [
+                        b for b in ag_info["blockers"]
+                        if not any(c_id in str(b) for c_id in completed_ids)
+                    ]
+
+        durable_write_yaml(tree_file, tree_data)
+    except Exception:
+        pass
+
+
 __all__ = [
     "archive_blocked_work_orders",
     "archive_completed_work_orders",
     "commit_feature_deliverable",
     "create_gitops_commit",
     "format_release_commit_message",
+    "sync_tree_from_run_state",
 ]

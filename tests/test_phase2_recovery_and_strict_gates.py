@@ -1275,6 +1275,337 @@ def test_idle_stall_targets_stale_wait_root_and_heals_downgraded_contract(tmp_pa
     assert evaluate_dependencies(ws, "WO-004").status is DependencyStatus.SATISFIED
 
 
+def test_tree_yaml_projects_authoritative_run_state(tmp_path: Path):
+    """RunState transitions and active/blocked work orders project onto TREE.yaml."""
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True)
+    (ws / ".sync" / "work-orders" / "ACTIVE" / "WO-003.yaml").write_text(
+        yaml.safe_dump({"id": "WO-003", "title": "Core", "status": "ACTIVE", "assigned_agents": ["codex"]}),
+        encoding="utf-8",
+    )
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-tree-proj",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.EXECUTING,
+        completed_wo_ids=["WO-001", "WO-002"],
+        worker_wo_ids=["WO-003"],
+        blocked_wo_ids=["WO-003"],
+        executing_wo_id="WO-003",
+        worker_blockers={
+            "WO-003": {
+                "failure_code": "NO_PROGRESS_LOOP",
+                "canonical_message": "Validation tripped loop guard: NoProgress",
+            },
+        },
+    )
+
+    sup._transition(state, Phase.WAITING_FOR_HUMAN)
+    tree = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert tree["current_phase"] == "WAITING_FOR_HUMAN"
+    assert tree["phase_status"] == "WAITING_FOR_HUMAN"
+    assert tree["work_orders"]["total_completed"] == 2
+    assert tree["work_orders"]["total_blocked"] == 1
+    assert tree["agents"]["codex"]["status"] == "running"
+    assert tree["agents"]["codex"]["assigned_work_orders"] == ["WO-003"]
+    assert any("WO-003: NO_PROGRESS_LOOP" in b for b in tree["agents"]["codex"]["blockers"])
+
+
+def test_sandbox_utf8_subprocess_capture_and_qa_prompt(tmp_path: Path):
+    """Sandbox enforces UTF-8 env/capture on Windows and QA prompt checks behavior/exit codes."""
+    import sys
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+    from validators.kernel.sandbox import ProcessSandbox
+    from validators.kernel.workspace import ScratchWorkspace
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True)
+    (ws / ".sync" / "work-orders" / "ACTIVE" / "WO-008.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-008",
+            "title": "CLI Commands",
+            "status": "ACTIVE",
+            "deliverable": {"type": "code", "path": "src/cli.py"},
+            "acceptance_criteria": ["CLI exits 0 on valid input"],
+        }),
+        encoding="utf-8",
+    )
+
+    scratch = ScratchWorkspace.create(ws, "utf8-test")
+    sb = ProcessSandbox(scratch)
+    env = sb._child_env()
+    assert env["PYTHONIOENCODING"] == "utf-8"
+    assert env["PYTHONUTF8"] == "1"
+
+    pytest_like_script = scratch.root / "emit_utf8.py"
+    pytest_like_script.write_text("print('✓ utf8 arrow → done — ok')\n", encoding="utf-8")
+    res = sb.run([sys.executable, "emit_utf8.py"])
+    assert res.returncode == 0
+    assert "✓ utf8 arrow → done — ok" in res.stdout
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(run_id="run-qa", product_goal="CLI", workspace=str(ws), session_id=sess["session_id"], phase=Phase.EXECUTING)
+    prompt = sup._qa_review_prompt(state, ws, "WO-008")
+    assert "exit codes" in prompt
+    assert "target implementation/CLI source" in prompt
+
+
+def test_harness_empty_diff_no_progress_preserves_scope_verified(tmp_path: Path):
+    """Blocked QA / empty-diff NoProgress turns fail outcome_verified, not scope_verified."""
+    from click.testing import CliRunner
+    from cli.main import cli
+    from validators.harness import AgentRunner
+    from validators.harness.runner import CompletionRecord
+
+    class _StaticProvider:
+        provider_name = "static"
+        model_name = "static-v1"
+
+        def complete(self, request):
+            return CompletionRecord(
+                provider=self.provider_name,
+                model=self.model_name,
+                payload={
+                    "status": "blocked",
+                    "summary": "QA loop halted",
+                    "report_markdown": "QA loop halted due to NoProgress",
+                    "blockers": ["Validation tripped loop guard: NoProgress"],
+                    "modified_files": ["tests/test_cli_expenses.py"],
+                    "retrieval_queries": [],
+                    "uncertainty": [],
+                    "commands": [],
+                },
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_estimate=0.0,
+            )
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    res = CliRunner().invoke(cli, ["init", str(project)])
+    assert res.exit_code == 0, res.output
+    wo_file = project / ".sync" / "work-orders" / "ACTIVE" / "WO-013.yaml"
+    wo_file.parent.mkdir(parents=True, exist_ok=True)
+    wo_file.write_text(
+        yaml.safe_dump({
+            "id": "WO-013",
+            "type": "VALIDATION",
+            "title": "CLI Expense Tests",
+            "description": "CLI tests",
+            "status": "ACTIVE",
+            "priority": "P0",
+            "assigned_agents": ["gemma"],
+            "dependencies": [],
+            "deliverable": {
+                "type": "code",
+                "path": "tests/test_cli_expenses.py",
+                "description": "CLI tests",
+            },
+        }),
+        encoding="utf-8",
+    )
+    contract_file = project / ".sync" / "contracts" / "WO-013.yaml"
+    contract_file.parent.mkdir(parents=True, exist_ok=True)
+    contract_file.write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "work_order": "WO-013",
+            "agent_id": "gemma",
+            "allowed_paths": ["tests/test_cli_expenses.py", ".sync/reviews/"],
+            "max_files_touched": 5,
+            "status": "ACTIVE",
+        }),
+        encoding="utf-8",
+    )
+    AgentRunner._sync_index_and_tree_yaml(project)
+
+    result = AgentRunner(project, "gemma", llm_provider=_StaticProvider()).run_once(work_order_id="WO-013")
+    assert result.status == "blocked"
+    assert "scope_verified" not in (result.reason or "")
+    assert result.meta["verification_dimensions"]["scope_verified"] is True
+    assert result.meta["failure"]["failure_code"] == "NO_PROGRESS_LOOP"
+    assert "artifact_hashes" in result.meta
+
+    class _EmptyCompletedProvider:
+        provider_name = "static"
+        model_name = "static-v1"
+
+        def complete(self, request):
+            return CompletionRecord(
+                provider=self.provider_name,
+                model=self.model_name,
+                payload={
+                    "status": "completed",
+                    "summary": "Claimed done with no file writes",
+                    "report_markdown": "Claimed done with no file writes",
+                    "blockers": [],
+                    "modified_files": [],
+                    "retrieval_queries": [],
+                    "uncertainty": [],
+                    "commands": [],
+                },
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_estimate=0.0,
+            )
+
+    (project / ".sync" / "work-orders" / "ACTIVE" / "WO-014.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-014",
+            "type": "FEATURE",
+            "title": "CLI Feature",
+            "description": "CLI feature",
+            "status": "ACTIVE",
+            "priority": "P0",
+            "assigned_agents": ["codex"],
+            "dependencies": [],
+            "deliverable": {
+                "type": "code",
+                "path": "src/cli_feature.py",
+                "description": "CLI feature",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (project / ".sync" / "contracts" / "WO-014.yaml").write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "work_order": "WO-014",
+            "agent_id": "codex",
+            "allowed_paths": ["src/cli_feature.py"],
+            "max_files_touched": 3,
+            "status": "ACTIVE",
+        }),
+        encoding="utf-8",
+    )
+    AgentRunner._sync_index_and_tree_yaml(project)
+
+    res2 = AgentRunner(project, "codex", llm_provider=_EmptyCompletedProvider()).run_once(work_order_id="WO-014")
+    assert res2.status == "blocked"
+    assert "scope_verified" not in (res2.reason or "")
+    assert "outcome_verified" in (res2.reason or "")
+    assert res2.meta["failure"]["failure_code"] == "OUTCOME_NOT_VERIFIED"
+    assert "artifact_hashes" in res2.meta
+
+
+def test_recovery_decision_deduplicates_identical_evidence_and_loop_classification(tmp_path: Path):
+    """Duplicate recovery evidence halts to WAITING_FOR_HUMAN; NO_PROGRESS_LOOP & contention classify cleanly."""
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.attempts import FailureClass, classify_failure
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, OperationContentionError, Phase, RunState
+
+    assert classify_failure("NO_PROGRESS_LOOP") is FailureClass.RECOVERY_REQUIRED
+    assert classify_failure(exception=OperationContentionError("op in flight")) is FailureClass.CONTENTION
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True)
+    (ws / ".sync" / "work-orders" / "ACTIVE" / "WO-013.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-013",
+            "title": "CLI Tests",
+            "status": "ACTIVE",
+            "assigned_agents": ["codex"],
+            "deliverable": {"type": "code", "path": "tests/test_cli.py"},
+        }),
+        encoding="utf-8",
+    )
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-dedup",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.ARCHITECT_RECOVERY_DECISION,
+        worker_wo_ids=["WO-013"],
+        blocked_wo_ids=["WO-013"],
+        worker_blockers={
+            "WO-013": {
+                "failure_code": "NO_PROGRESS_LOOP",
+                "canonical_message": "Validation tripped loop guard: NoProgress",
+                "contract_hash": "hash-rev1",
+                "subject_hash": "subj-rev1",
+            },
+        },
+    )
+
+    # Seed an already-applied recovery record with identical evidence_key
+    ev_key = sup._recovery_evidence_digest(state, ws, "WO-013", "NO_PROGRESS_LOOP", state.worker_blockers["WO-013"])
+    state.recovery_decisions.append({
+        "work_order": "WO-013",
+        "action": "architect_fix",
+        "evidence_key": ev_key,
+        "applied": True,
+    })
+
+    adv, err = sup._apply_recovery_decision(
+        state, ws, "WO-013", {"action": "architect_fix", "reason": "Try same fix again"},
+    )
+    assert err is None
+    assert adv is AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase is Phase.WAITING_FOR_HUMAN
+    assert state.recovery_decisions[-1]["deduplicated"] is True
+    assert state.recovery_decisions[-1]["applied"] is False
+
+
+def test_tui_followup_queues_fifo_and_surfaces_op_and_blocker(monkeypatch):
+    """Follow-up message queues FIFO without cancelling active op; panel shows ID, age, last step, blocker."""
+    from unittest.mock import MagicMock
+    from cli.tui.commands import dispatch_delivery_command, drain_pending_user_queue
+    from cli.tui.runtime_panel import format_current_operation
+    from cli.tui.state import AutonomousDeliveryState, OperationNode, WorkOrderItem
+
+    state = AutonomousDeliveryState(
+        work_orders=[WorkOrderItem("WO-013", "Test CLI", status="BLOCKED")],
+        operations={"op-run-42": OperationNode("op-run-42", "Executing", role="Backend", backend="Codex", status="RUNNING")},
+    )
+    state.add_activity("Backend", "ran pytest", "WO-012 passed")
+    state.error = "NO_PROGRESS_LOOP"
+    session = {"session_id": "sess-fifo", "active_operation": "op-run-42"}
+    client = MagicMock()
+    adapter = MagicMock()
+    adapter.command.return_value = {"operation_id": "op-next-1"}
+
+    dispatch_delivery_command(adapter, client, session, "check WO-013 status", state)
+    client.operation_cancel.assert_not_called()
+    adapter.command.assert_not_called()
+    assert state.pending_user_queue == ["check WO-013 status"]
+
+    cur_op = state.get_current_operation()
+    assert cur_op is not None
+    cur_op["status"] = "blocked"
+    cur_op["error"] = "Validation tripped loop guard"
+    rendered = "\n".join(line.plain for line in format_current_operation(cur_op, width=80, state=state))
+    assert "op-run-42" in rendered
+    assert "Last: Backend: ran pytest WO-012 passed" in rendered
+    assert "[WO-013]" in rendered
+    assert "Queued: 1 follow-up(s)" in rendered
+
+    monkeypatch.setattr("cli.tui.commands._stream_turn_execution", lambda *a, **kw: (session, False))
+    session["active_operation"] = None
+    drain_pending_user_queue(adapter, client, session, state)
+    assert state.pending_user_queue == []
+    adapter.command.assert_called_once()
+
+
+
 
 
 

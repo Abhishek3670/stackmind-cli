@@ -3658,21 +3658,19 @@ def dispatch_delivery_command(
                 pass
 
         if active_op:
-            # Halt the in-flight/upcoming operation immediately so user's message executes
-            try:
-                if hasattr(client, "operation_cancel") and active_op != "turn":
-                    client.operation_cancel(active_op, cascade=True)
-                elif hasattr(client, "cancel"):
-                    client.cancel(session["session_id"])
-                elif hasattr(adapter, "command"):
-                    adapter.command(f":cancel {active_op}", session_id=session["session_id"])
-            except Exception:
-                pass
-            if active_op in state.operations:
-                state.operations[active_op].status = "CANCELLED"
-            session.pop("active_operation", None)
-            active_op = None
-            state.active_working_status = None
+            # Queue non-command follow-ups FIFO instead of cancelling the active operation;
+            # explicit :cancel / :stop / Ctrl+C still abort immediately.
+            state.pending_user_queue.append(normalized)
+            pos = len(state.pending_user_queue)
+            state.composer_alert = f"Operation {active_op} active; queued follow-up #{pos}"
+            msg = (
+                f"⏳ Operation {active_op} is currently running in the background; "
+                f"follow-up queued (#{pos} in FIFO order)."
+            )
+            state.add_message("system", msg)
+            if live_manager is None:
+                click.echo(f"\n  \x1b[33m{msg}\x1b[0m\n")
+            return session, False
 
         turn_kwargs: dict[str, Any] = {}
         if not is_goal and hasattr(state, "messages") and state.messages:
@@ -3806,6 +3804,31 @@ def dispatch_delivery_command(
             live_manager.start(include_composer=False)
     restore_composer_focus(state)
     return session, False
+
+
+def drain_pending_user_queue(
+    adapter: StackMindTuiAdapter,
+    client: DaemonClient,
+    session: dict[str, Any],
+    state: AutonomousDeliveryState,
+    *,
+    client_timeout: float = 0.0,
+    live_manager: Any = None,
+) -> tuple[dict[str, Any], bool]:
+    """Dispatch the next FIFO queued user prompt once no operation is active."""
+    queue = getattr(state, "pending_user_queue", None)
+    if not queue or session.get("active_operation"):
+        return session, False
+    next_prompt = queue.pop(0)
+    return dispatch_delivery_command(
+        adapter,
+        client,
+        session,
+        next_prompt,
+        state,
+        client_timeout=client_timeout,
+        live_manager=live_manager,
+    )
 
 
 # Legacy dispatch adapter wrapper for backward compatibility with _dispatch_command
