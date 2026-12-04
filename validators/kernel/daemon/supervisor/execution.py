@@ -1594,47 +1594,16 @@ class _ExecutionMixin:
                 reason=record.get("expected_resolution_actions") or result.detail,
             )
 
-    def _try_revalidate_stale_config_dep(self, ws: Path, dep_id: str) -> bool:
-        """Revalidate an immutable-revision config manifest WO whose deliverable was updated in-place."""
+    def _refresh_completed_completion_record(
+        self, ws: Path, dep_id: str, comp_file: Path, dep_data: dict[str, Any],
+    ) -> bool:
+        """Refresh completion hashes in COMPLETED/{dep_id}.yaml when static/QA verification passes."""
         from validators.harness import review_gate
         from validators.kernel.io import durable_write_yaml
-
-        active_file = ws / ".sync" / "work-orders" / "ACTIVE" / f"{dep_id}.yaml"
-        comp_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{dep_id}.yaml"
-        if active_file.is_file() or not comp_file.is_file():
-            return False
-        try:
-            dep_data = yaml.safe_load(comp_file.read_text(encoding="utf-8")) or {}
-        except Exception:
-            return False
-        if not isinstance(dep_data, dict):
-            return False
-        if str(dep_data.get("status", "")).upper() != "COMPLETED":
-            return False
-        if dep_data.get("evidence_stale"):
-            return False
-        deliv = dep_data.get("deliverable")
-        if not isinstance(deliv, dict) or str(deliv.get("type", "")).strip().lower() != "config":
-            return False
-        if dep_data.get("deliverables"):
-            return False
-        verdict = review_gate.load_qa_verdict(ws, dep_id)
-        if isinstance(verdict, dict) and str(verdict.get("verdict", "")).upper() == review_gate.QA_FAIL:
-            return False
-        raw_comp = dep_data.get("completion")
-        comp: dict[str, Any] = raw_comp if isinstance(raw_comp, dict) else {}
-        verified_contract_rev = comp.get("verified_at_contract_revision")
-        if verified_contract_rev is not None and verified_contract_rev != _current_contract_revision(ws, dep_id):
-            return False
-        verified_rev = comp.get("verified_at_revision")
-        wo_rev = dep_data.get("revision")
-        if verified_rev is not None and wo_rev is not None and verified_rev != wo_rev:
-            return False
 
         passed, _msg, _ev = review_gate.run_stack_appropriate_verifier(ws, dep_id, dep_data)
         if not passed:
             return False
-
         ts = _now()
         updated_comp = completion_record_for(ws, dep_id, dep_data, ts)
         if updated_comp.get("missing_deliverables"):
@@ -1644,9 +1613,131 @@ class _ExecutionMixin:
         durable_write_yaml(comp_file, dep_data)
         return True
 
+    def _resolve_stale_completed_deps(
+        self, state: RunState, ws: Path, dependency: DependencyResult,
+    ) -> tuple[bool, AdvanceResult | None]:
+        """Resolve root COMPLETED_STALE prerequisites without skipping QA for code edits.
+
+        Config-only manifests (and code deliverables with already-passing QA) refresh
+        completion hashes in place; stale code deliverables trigger a single QA review
+        through ``_handle_qa_gate_pending`` rather than freezing dependents indefinitely.
+        """
+        from validators.harness import review_gate
+        from validators.kernel.daemon.supervisor.dependencies import (
+            PrerequisiteState,
+            _completion_invalidation_reason,
+            contract_revision,
+            load_all_work_orders,
+            read_dependency_declaration,
+        )
+
+        queue = [
+            obs.wo_id for obs in dependency.prerequisites
+            if obs.state == PrerequisiteState.COMPLETED_STALE
+        ]
+        if not queue:
+            return False, None
+
+        records = load_all_work_orders(ws)
+        visited: set[str] = set()
+        revalidated = False
+
+        while queue and len(visited) < 64:
+            dep_id = queue.pop(0)
+            if dep_id in visited:
+                continue
+            visited.add(dep_id)
+
+            ref = records.get(dep_id)
+            if ref is None or ref.bucket != "COMPLETED":
+                continue
+
+            own_stale = _completion_invalidation_reason(
+                ws, ref.data, ref.revision, contract_revision(ws, dep_id)
+            )
+            if own_stale is None:
+                # Local completion is valid; walk upstream to find the root stale ancestor.
+                decl = read_dependency_declaration(ws, dep_id)
+                for parent_id in decl.dependencies:
+                    if parent_id not in visited:
+                        queue.append(parent_id)
+                continue
+
+            active_file = ws / ".sync" / "work-orders" / "ACTIVE" / f"{dep_id}.yaml"
+            comp_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{dep_id}.yaml"
+            if active_file.is_file() or not comp_file.is_file():
+                continue
+            dep_data = dict(ref.data) if isinstance(ref.data, dict) else None
+            if not dep_data or str(dep_data.get("status", "")).upper() != "COMPLETED":
+                continue
+            if dep_data.get("evidence_stale"):
+                continue
+
+            raw_comp = dep_data.get("completion")
+            comp: dict[str, Any] = raw_comp if isinstance(raw_comp, dict) else {}
+            verified_contract_rev = comp.get("verified_at_contract_revision")
+            if verified_contract_rev is not None and verified_contract_rev != _current_contract_revision(ws, dep_id):
+                continue
+            verified_rev = comp.get("verified_at_revision")
+            wo_rev = dep_data.get("revision")
+            if verified_rev is not None and wo_rev is not None and verified_rev != wo_rev:
+                continue
+
+            verdict = review_gate.load_qa_verdict(ws, dep_id)
+            if isinstance(verdict, dict) and str(verdict.get("verdict", "")).upper() == review_gate.QA_FAIL:
+                continue
+
+            deliv = dep_data.get("deliverable")
+            is_config_only = (
+                isinstance(deliv, dict)
+                and str(deliv.get("type", "")).strip().lower() == "config"
+                and not dep_data.get("deliverables")
+            )
+            if is_config_only or not review_gate.requires_qa(ws, dep_id, dep_data):
+                if self._refresh_completed_completion_record(ws, dep_id, comp_file, dep_data):
+                    revalidated = True
+                continue
+
+            # Code deliverable requiring QA: confirm static syntax before requesting QA,
+            # so broken syntax isn't verified as clean without a worker fix.
+            static_ok, _msg, _ev = review_gate.run_stack_appropriate_verifier(ws, dep_id, dep_data)
+            if not static_ok:
+                continue
+
+            cur_subject = review_gate.subject_hash(ws, dep_id, dep_data)
+            has_fresh_qa = (
+                isinstance(verdict, dict)
+                and str(verdict.get("verdict", "")).upper() == review_gate.QA_PASS
+                and verdict.get("subject_hash") == cur_subject
+            )
+            if not has_fresh_qa:
+                qa_dec = review_gate.evaluate_qa_gate(ws, dep_id)
+                if qa_dec.passed:
+                    # Do not let the stale completion record in COMPLETED/ bypass fresh QA.
+                    qa_dec = review_gate.GateDecision(
+                        passed=False,
+                        subject_id=dep_id,
+                        reason="Deliverable modified after completion",
+                        detail=f"stale completion for {dep_id}",
+                        verdict=verdict,
+                    )
+                outcome = self._handle_qa_gate_pending(state, ws, dep_id, qa_dec)
+                if outcome is not None:
+                    return revalidated, outcome
+                refreshed = review_gate.load_qa_verdict(ws, dep_id)
+                has_fresh_qa = (
+                    isinstance(refreshed, dict)
+                    and str(refreshed.get("verdict", "")).upper() == review_gate.QA_PASS
+                    and refreshed.get("subject_hash") == cur_subject
+                )
+            if has_fresh_qa and self._refresh_completed_completion_record(ws, dep_id, comp_file, dep_data):
+                revalidated = True
+
+        return revalidated, None
+
     def _reevaluate_dependency_waits(
         self, state: RunState, ws: Path, published: set[str], superseded: set[str],
-    ) -> None:
+    ) -> AdvanceResult | None:
         """Reevaluate all persisted dependency waits against current authoritative state.
 
         Wait lifecycle:
@@ -1673,12 +1764,12 @@ class _ExecutionMixin:
             # Reevaluate the dependency against current state
             dependency = self._dependency_result(state, wo_id, ws)
 
-            if any([
-                self._try_revalidate_stale_config_dep(ws, obs.wo_id)
-                for obs in dependency.prerequisites
-                if obs.state == PrerequisiteState.COMPLETED_STALE
-            ]):
-                dependency = self._dependency_result(state, wo_id, ws)
+            if any(obs.state == PrerequisiteState.COMPLETED_STALE for obs in dependency.prerequisites):
+                revalidated, outcome = self._resolve_stale_completed_deps(state, ws, dependency)
+                if outcome is not None:
+                    return outcome
+                if revalidated:
+                    dependency = self._dependency_result(state, wo_id, ws)
 
             if dependency.status is DependencyStatus.SATISFIED:
                 # Prerequisite completed with fresh evidence -- wait is resolved
@@ -2534,6 +2625,21 @@ class _ExecutionMixin:
 
         review_gate.persist_qa_verdict(ws, canonical_verdict)
 
+    def _escalate_qa_or_halt(self, state: RunState, wo_id: str, reason: str) -> AdvanceResult:
+        """Escalate QA failure to Architect recovery, or halt for human once max_retries is reached."""
+        state.exit_code = 3
+        if state.recovery_attempts.get(wo_id, 0) >= state.max_retries:
+            state.error = (
+                f"{reason}; recovery attempts exhausted "
+                f"({state.recovery_attempts.get(wo_id, 0)}/{state.max_retries}), human intervention required"
+            )
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+        state.error = reason
+        self.escalate_wo_to_recovery(state, wo_id, reason=reason)
+        self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
+        return AdvanceResult.TRANSITIONED
+
     def _handle_qa_gate_pending(
         self,
         state: RunState,
@@ -2572,14 +2678,14 @@ class _ExecutionMixin:
                 # The dispatch path already counted this review turn (prior_attempts + 1).
                 # Counting it again here made ONE failed review exhaust a budget of two.
                 if state.qa_review_attempts.get(wo_id, 0) >= state.max_qa_review_attempts:
-                    state.error = (
-                        f"QA review for {wo_id} produced no verdict after "
-                        f"{state.qa_review_attempts[wo_id]} attempt(s): {decision.detail}"
+                    return self._escalate_qa_or_halt(
+                        state,
+                        wo_id,
+                        (
+                            f"QA review for {wo_id} produced no verdict after "
+                            f"{state.qa_review_attempts[wo_id]} attempt(s): {decision.detail}"
+                        ),
                     )
-                    state.exit_code = 3
-                    self.escalate_wo_to_recovery(state, wo_id, reason=state.error)
-                    self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
-                    return AdvanceResult.TRANSITIONED
 
         verdict = decision.verdict
         stale = "stale" in str(decision.detail or "")
@@ -2592,15 +2698,15 @@ class _ExecutionMixin:
             if not stale:
                 reworks = state.qa_reworks.get(wo_id, 0)
                 if reworks >= state.max_qa_reworks:
-                    state.error = (
-                        f"Work order {wo_id} exceeded QA rework limit "
-                        f"({reworks}/{state.max_qa_reworks}); findings: "
-                        + "; ".join(decision.findings or (decision.detail or "",))
+                    return self._escalate_qa_or_halt(
+                        state,
+                        wo_id,
+                        (
+                            f"Work order {wo_id} exceeded QA rework limit "
+                            f"({reworks}/{state.max_qa_reworks}); findings: "
+                            + "; ".join(decision.findings or (decision.detail or "",))
+                        ),
                     )
-                    state.exit_code = 3
-                    self.escalate_wo_to_recovery(state, wo_id, reason=state.error)
-                    self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
-                    return AdvanceResult.TRANSITIONED
                 state.qa_reworks[wo_id] = reworks + 1
                 findings_items = list(decision.findings or ())
                 if not findings_items and decision.verdict:
@@ -2636,6 +2742,10 @@ class _ExecutionMixin:
 
                 if wo_id in state.completed_wo_ids:
                     state.completed_wo_ids.remove(wo_id)
+                if (ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml").is_file():
+                    self._unarchive_work_order(ws, wo_id)
+                    if wo_id not in state.worker_wo_ids:
+                        state.worker_wo_ids.append(wo_id)
                 if self._retry_worker(state, ws, wo_id, _qa_rework_prompt):
                     return None
 
@@ -2666,16 +2776,12 @@ class _ExecutionMixin:
                 failure_code="QA_REVIEW_BUDGET_EXHAUSTED",
                 consume=False,
             )
-            self.escalate_wo_to_recovery(state, wo_id, reason=state.error)
-            self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
-            return AdvanceResult.TRANSITIONED
+            return self._escalate_qa_or_halt(state, wo_id, state.error)
         state.qa_review_attempts[wo_id] = prior_attempts + 1
         if state.qa_review_attempts[wo_id] > state.max_qa_review_attempts + state.max_qa_reworks:
-            state.error = f"QA review for {wo_id} exhausted its bounded review attempts"
-            state.exit_code = 3
-            self.escalate_wo_to_recovery(state, wo_id, reason=state.error)
-            self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
-            return AdvanceResult.TRANSITIONED
+            return self._escalate_qa_or_halt(
+                state, wo_id, f"QA review for {wo_id} exhausted its bounded review attempts"
+            )
         try:
             # No work_order_id: the reviewer runs under the QA agent contract
             # (.sync/agents/gemma.contract.yaml), never under the reviewed

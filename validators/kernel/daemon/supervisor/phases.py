@@ -831,7 +831,9 @@ class _PhasesMixin:
         superseded = set(state.superseded_wo_ids)
 
         # Reevaluate dependency waits: resolve satisfied, invalidate stale/obsolete
-        self._reevaluate_dependency_waits(state, ws, published, superseded)
+        wait_outcome = self._reevaluate_dependency_waits(state, ws, published, superseded)
+        if wait_outcome is not None:
+            return wait_outcome
 
         for wo_id in state.worker_wo_ids:
             if wo_id in superseded:

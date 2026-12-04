@@ -569,8 +569,7 @@ class _ControlsMixin:
         details: dict[str, Any] | None = None,
     ) -> None:
         """Escalate a work order to Architect recovery and update blocked dependents."""
-        if wo_id not in state.recovery_attempts:
-            state.recovery_attempts[wo_id] = 1
+        state.recovery_attempts[wo_id] = state.recovery_attempts.get(wo_id, 0) + 1
         state.recovery_wo_id = wo_id
         state.repair_context = {"work_order_id": wo_id, "reason": reason}
         blocker = state.worker_blockers.setdefault(wo_id, {})

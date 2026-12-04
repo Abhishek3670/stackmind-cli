@@ -568,6 +568,11 @@ def compile_worker_task_contract(
         except Exception:
             pass
 
+    existing_deliv = bool(
+        deliverable
+        and (Path(workspace) / deliverable).is_file()
+        and (Path(workspace) / deliverable).stat().st_size > 0
+    )
     result: dict[str, Any] = {
         "work_order": {
             "id": getattr(task, "work_order_id", None),
@@ -578,7 +583,12 @@ def compile_worker_task_contract(
         "your_deliverable": {
             "path": deliverable or None,
             "must_exist_after_your_turn": bool(deliverable),
-            "content": "complete final file content, written in one write_file call",
+            "already_exists_on_disk": existing_deliv,
+            "content": (
+                "complete final file content; inspect first with read_file and only modify if changes are needed, otherwise verify with run_tests or a verification command (no blind rewrite)"
+                if existing_deliv
+                else "complete final file content, written in one write_file call"
+            ),
         },
         "read_only_files": peer_files,
         "read_only_prefixes": peer_prefixes,

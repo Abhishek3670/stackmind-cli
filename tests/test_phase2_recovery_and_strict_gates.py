@@ -753,3 +753,250 @@ def test_reevaluate_dependency_waits_auto_revalidates_stale_config_manifest(tmp_
     assert evaluate_dependencies(ws, "WO-003").status is DependencyStatus.SATISFIED
 
 
+def test_clear_worker_blocker_defers_when_dependency_waiting(tmp_path: Path, monkeypatch):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+
+    ws = tmp_path / "ws"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    active_dir.mkdir(parents=True)
+    completed_dir.mkdir(parents=True)
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+    (active_dir / "WO-008.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-008",
+            "title": "CLI commands",
+            "status": "ACTIVE",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": [],
+            "deliverable": {"type": "code", "path": "src/cli.py"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-009.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-009",
+            "title": "Entry point",
+            "status": "ACTIVE",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": ["WO-008"],
+            "deliverable": {"type": "code", "path": "src/main.py"},
+        }),
+        encoding="utf-8",
+    )
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    dispatched: list[str] = []
+
+    def _spy_start_turn(*_args, **kwargs):
+        dispatched.append(str(kwargs.get("work_order_id")))
+        return {"operation_id": "op-unexpected"}
+
+    monkeypatch.setattr(mgr, "start_turn", _spy_start_turn)
+
+    state = RunState(
+        run_id="run-wait-guard",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.ARCHITECT_REPAIR,
+        worker_wo_ids=["WO-008", "WO-009"],
+        blocked_wo_ids=["WO-009"],
+        worker_blockers={"WO-009": {"failure_code": "LOOP_GUARD_TRIPPED"}},
+    )
+
+    sup._clear_worker_blocker(state, ws, "WO-009", redispatch=True)
+    assert dispatched == []
+    assert "WO-009" in state.dependency_waits
+    assert state.phase in (Phase.DISPATCHING, Phase.EXECUTING)
+
+
+def test_escalate_wo_to_recovery_increments_and_halts_at_max_retries(tmp_path: Path):
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, Phase, RunState
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "work-orders" / "ACTIVE").mkdir(parents=True)
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-cap",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.EXECUTING,
+        max_retries=2,
+        qa_review_attempts={"WO-009": 2},
+    )
+
+    sup.escalate_wo_to_recovery(state, "WO-009", reason="first")
+    assert state.recovery_attempts["WO-009"] == 1
+    sup.escalate_wo_to_recovery(state, "WO-009", reason="second")
+    assert state.recovery_attempts["WO-009"] == 2
+
+    res = sup._handle_qa_gate_pending(
+        state,
+        ws,
+        "WO-009",
+        SimpleNamespace(passed=False, verdict=None, detail="no verdict", findings=(), required_actions=()),
+    )
+    assert res == AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase == Phase.WAITING_FOR_HUMAN
+
+
+def test_transitive_completed_stale_code_dep_runs_qa_and_unblocks_chain(tmp_path: Path, monkeypatch):
+    from validators.harness import review_gate
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+    from validators.kernel.daemon.supervisor.core import LifecycleSupervisor
+    from validators.kernel.daemon.supervisor.dependencies import (
+        DependencyStatus,
+        PrerequisiteState,
+        evaluate_dependencies,
+    )
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+    from validators.kernel.daemon.supervisor.release import archive_completed_work_orders
+
+    ws = tmp_path / "ws"
+    active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    active_dir.mkdir(parents=True)
+    completed_dir.mkdir(parents=True)
+    (ws / "app").mkdir(parents=True)
+    (ws / "app" / "models.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (ws / "app" / "storage.py").write_text("from app.models import VALUE\n", encoding="utf-8")
+
+    (active_dir / "WO-003.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-003",
+            "title": "Models",
+            "status": "COMPLETED",
+            "priority": "P0",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": [],
+            "deliverable": {"type": "code", "path": "app/models.py"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-004.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-004",
+            "title": "Storage",
+            "status": "COMPLETED",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": ["WO-003"],
+            "deliverable": {"type": "code", "path": "app/storage.py"},
+        }),
+        encoding="utf-8",
+    )
+    (active_dir / "WO-008.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-008",
+            "title": "CLI",
+            "status": "ACTIVE",
+            "priority": "P1",
+            "revision": 1,
+            "assigned_agents": ["codex"],
+            "dependencies": ["WO-004"],
+            "deliverable": {"type": "code", "path": "app/cli.py"},
+        }),
+        encoding="utf-8",
+    )
+    assert archive_completed_work_orders(ws, ["WO-003", "WO-004"]) == ["WO-003", "WO-004"]
+
+    # Modify upstream WO-003 deliverable bytes cleanly, making WO-004 -> WO-003 COMPLETED_STALE.
+    (ws / "app" / "models.py").write_text("VALUE = 2\n", encoding="utf-8")
+    stale_eval = evaluate_dependencies(ws, "WO-008")
+    assert stale_eval.status is DependencyStatus.WAITING
+    assert stale_eval.prerequisites[0].state is PrerequisiteState.COMPLETED_STALE
+
+    mgr = SessionManager(DaemonStorage(tmp_path / "daemon.json"))
+    sess = mgr.create_session("codex", "openai", {}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+
+    ops_by_id: dict[str, dict] = {}
+    qa_dispatches: list[tuple[str | None, str]] = []
+
+    def _fake_start_turn(session_id, prompt, **kwargs):
+        op_id = f"op-{len(ops_by_id) + 1}"
+        rec = {"operation_id": op_id, "status": "RUNNING", "result": {}}
+        ops_by_id[op_id] = rec
+        qa_dispatches.append((kwargs.get("role"), prompt))
+        return rec
+
+    monkeypatch.setattr(mgr, "start_turn", _fake_start_turn)
+    monkeypatch.setattr(sup, "_get_operation", lambda oid: ops_by_id.get(oid))
+
+    state = RunState(
+        run_id="run-stale-code",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.EXECUTING,
+        dependency_waits={"WO-008": {"work_order_id": "WO-008", "blocking_dependency_ids": ["WO-004"]}},
+        blocked_wo_ids=["WO-008"],
+    )
+
+    sup._reevaluate_dependency_waits(state, ws, set(), set())
+    assert "WO-003" in state.qa_review_operations
+    assert qa_dispatches and qa_dispatches[0][0] == "qa"
+    assert "WO-008" in state.dependency_waits
+
+    # Complete QA with a valid PASS verdict bound to the updated models.py bytes.
+    qa_op_id = state.qa_review_operations["WO-003"]
+    ops_by_id[qa_op_id]["status"] = "COMPLETED"
+    qa_dir = ws / ".sync" / "reviews" / "qa"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    (qa_dir / "WO-003.json").write_text(
+        json.dumps({
+            "schema": review_gate.QA_VERDICT_SCHEMA,
+            "work_order_id": "WO-003",
+            "verdict": review_gate.QA_PASS,
+            "subject_hash": review_gate.subject_hash(ws, "WO-003"),
+        }),
+        encoding="utf-8",
+    )
+
+    sup._reevaluate_dependency_waits(state, ws, set(), set())
+    assert "WO-008" not in state.dependency_waits
+    assert evaluate_dependencies(ws, "WO-008").status is DependencyStatus.SATISFIED
+
+
+def test_task_contract_existing_deliverable_avoids_blind_rewrite_instruction(tmp_path: Path):
+    from validators.harness.task_contract import compile_worker_task_contract
+
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "main.py").write_text("def main():\n    pass\n", encoding="utf-8")
+
+    task = SimpleNamespace(
+        work_order_id="WO-009",
+        title="Entry point",
+        deliverable_path="src/main.py",
+        acceptance_criteria=["src/main.py exists"],
+        body="Create src/main.py",
+    )
+    wo_data = {"id": "WO-009", "title": "Entry point", "deliverable": {"path": "src/main.py"}}
+    contract = compile_worker_task_contract(task, wo_data, None, tmp_path)
+    deliv_info = contract["your_deliverable"]
+    assert deliv_info["already_exists_on_disk"] is True
+    assert "written in one write_file call" not in deliv_info["content"]
+
+
+

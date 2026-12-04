@@ -2437,6 +2437,19 @@ class _RecoveryMixin:
         else:
             self._mark_wo_status_on_disk(ws, wo_id, "ACTIVE", clear_error=True)
         if redispatch:
+            from .dependencies import DependencyStatus
+
+            dep_res = self._dependency_result(state, wo_id, ws)
+            if dep_res.status is DependencyStatus.WAITING:
+                # Prerequisite still unfinished (e.g. WO-009 waiting on WO-008): defer instead of thrashing.
+                self._record_dependency_wait(state, wo_id, dep_res)
+                redispatch = False
+            elif dep_res.status is DependencyStatus.INVALID:
+                redispatch = False
+                handled = self._handle_invalid_dependency(state, ws, wo_id, dep_res)
+                if handled is not None:
+                    return handled
+        if redispatch:
             # Only archive prior verdicts if redispatching worker for code changes;
             # preserving valid verdicts for completed unchanged deliverables.
             self._archive_verdicts_for_wo(wo_id, ws)
