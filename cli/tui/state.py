@@ -630,6 +630,7 @@ class AutonomousDeliveryState:
         self.composer_alert: str | None = None
         self.pending_user_queue: list[str] = []
         self._queued_user_recorded: list[str] = []
+        self._head_idempotency_key: tuple[str, str] | None = None
         self._last_queue_drain_attempt_at: float = 0.0
         self.is_typing: bool = False
         self.focus_target: str = "composer"

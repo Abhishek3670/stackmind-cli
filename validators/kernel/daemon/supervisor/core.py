@@ -1040,6 +1040,7 @@ class LifecycleSupervisor(
             if str(op.get("status") or "").upper() in _OPERATION_TERMINAL:
                 continue
             live.append(op)
+        setattr(state, "_live_operations_snapshot", [dict(op) for op in live])
         return live
 
     def sync_tree_state(self, state: RunState) -> bool:
@@ -1272,37 +1273,48 @@ class LifecycleSupervisor(
 
     # ── Persistence ───────────────────────────────────────────────────
 
-    @classmethod
-    def save_run_state(
-        cls,
-        state: RunState,
-        ws: Path,
-        state_manager: SupervisorStateManager | None = None,
-    ) -> Path:
-        """Persist authoritative state in memory/HMAC store and mirror shadow telemetry.
+    class _SaveRunStateDescriptor:
+        """Bind save_run_state to instance (live manager ops) or class cleanly."""
 
-        Per Amendment A: Authoritative state is kept in memory and signed checkpoints outside
-        the workspace. Workspace copy is write-only shadow telemetry.
-        """
-        if state_manager is not None:
-            state_manager.register_state(state.run_id, state)
-            state_manager.create_checkpoint(state, workspace=ws)
+        def __get__(self, instance: Any, owner: Any) -> Any:
+            def _save(
+                state: RunState,
+                ws: Path,
+                state_manager: SupervisorStateManager | None = None,
+            ) -> Path:
+                if state_manager is not None:
+                    state_manager.register_state(state.run_id, state)
+                    state_manager.create_checkpoint(state, workspace=ws)
 
-        state_dir = ws / ".sync" / "runtime" / "supervisor"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        path = state_dir / f"{state.run_id}.yaml"
-        header = (
-            "# =====================================================================\n"
-            "# SHADOW TELEMETRY COPY ONLY -- NOT AN INPUT TO SUPERVISOR ADVANCE LOOP\n"
-            "# Authoritative state is maintained in supervisor memory with HMAC chain.\n"
-            "# Any edits made here by agents or child processes will be ignored.\n"
-            "# =====================================================================\n"
-        )
-        path.write_text(header + yaml.safe_dump(state.to_dict(), sort_keys=False), encoding="utf-8")
-        from .release import sync_tree_from_run_state
+                state_dir = ws / ".sync" / "runtime" / "supervisor"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                path = state_dir / f"{state.run_id}.yaml"
+                header = (
+                    "# =====================================================================\n"
+                    "# SHADOW TELEMETRY COPY ONLY -- NOT AN INPUT TO SUPERVISOR ADVANCE LOOP\n"
+                    "# Authoritative state is maintained in supervisor memory with HMAC chain.\n"
+                    "# Any edits made here by agents or child processes will be ignored.\n"
+                    "# =====================================================================\n"
+                )
+                path.write_text(
+                    header + yaml.safe_dump(state.to_dict(), sort_keys=False),
+                    encoding="utf-8",
+                )
+                if instance is not None:
+                    instance.sync_tree_state(state)
+                else:
+                    from .release import sync_tree_from_run_state
 
-        sync_tree_from_run_state(ws, state)
-        return path
+                    sync_tree_from_run_state(
+                        ws,
+                        state,
+                        live_operations=getattr(state, "_live_operations_snapshot", None),
+                    )
+                return path
+
+            return _save
+
+    save_run_state = _SaveRunStateDescriptor()
 
     @classmethod
     def load_run_state(

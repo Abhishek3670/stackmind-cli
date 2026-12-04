@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 import click
 from rich.text import Text
@@ -2005,6 +2006,7 @@ def dispatch_delivery_command(
     client_timeout: float | None = None,
     live_manager: Any | None = None,
     on_accepted: Any | None = None,
+    idempotency_key: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Dispatch interactive TUI commands, updating delivery state reactively."""
     effective_timeout = (
@@ -3729,6 +3731,8 @@ def dispatch_delivery_command(
                     c_hist.append({"role": m_role, "content": clean})
             if c_hist:
                 turn_kwargs["chat_history"] = c_hist[-12:]
+        if idempotency_key:
+            turn_kwargs["idempotency_key"] = idempotency_key
         result = adapter.command(normalized, session_id=session["session_id"], **turn_kwargs)
         if on_accepted is not None:
             on_accepted()
@@ -3846,6 +3850,82 @@ def dispatch_delivery_command(
     return session, False
 
 
+def _collect_session_operations(
+    client: Any,
+    session: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Collect recent operation records from session journal, operation.list, and operation.get."""
+    ops: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    sid = session.get("session_id")
+
+    def _add(rec: Any) -> None:
+        if isinstance(rec, Mapping) and rec.get("operation_id"):
+            oid = str(rec["operation_id"])
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                ops.append(dict(rec))
+
+    if hasattr(client, "operation_list") and sid:
+        try:
+            listed = client.operation_list(sid)
+            if isinstance(listed, list):
+                for rec in listed:
+                    _add(rec)
+        except Exception:
+            pass
+    cand_op = None
+    if hasattr(client, "get_session") and sid:
+        try:
+            fresh_s = client.get_session(sid)
+            if isinstance(fresh_s, Mapping):
+                journal = fresh_s.get("journal")
+                if isinstance(journal, list):
+                    for rec in journal:
+                        _add(rec)
+                cand_op = fresh_s.get("active_operation")
+        except Exception:
+            pass
+    if cand_op and str(cand_op) not in seen_ids and hasattr(client, "operation_get"):
+        try:
+            _add(client.operation_get(cand_op))
+        except Exception:
+            pass
+    return ops
+
+
+def _operation_matches_submission(
+    rec: Mapping[str, Any],
+    next_prompt: str,
+    clean_next: str,
+    sub_key: str,
+    pre_known_op_ids: set[str],
+    pre_active_op: Any,
+) -> bool:
+    """Return True if operation record matches the queued turn (including terminal completed turns)."""
+    op_id = str(rec.get("operation_id") or "")
+    if not op_id:
+        return False
+    op_status = str(rec.get("status") or "").upper()
+    if op_status in ("CANCELLED", "CANCELED"):
+        return False
+    meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+    if meta.get("idempotency_key") == sub_key:
+        return True
+    # Fall back to prompt matching only for new/active operations not present before dispatch.
+    if op_id in pre_known_op_ids and op_id == pre_active_op:
+        return False
+    if pre_known_op_ids and op_id in pre_known_op_ids:
+        return False
+    candidates = (
+        meta.get("prompt"),
+        meta.get("input"),
+        rec.get("prompt"),
+        rec.get("input"),
+    )
+    return any(isinstance(c, str) and c.strip() in (next_prompt.strip(), clean_next) for c in candidates)
+
+
 def drain_pending_user_queue(
     adapter: StackMindTuiAdapter,
     client: DaemonClient,
@@ -3858,15 +3938,26 @@ def drain_pending_user_queue(
     """Dispatch the next FIFO queued user prompt once no operation is active.
 
     Keeps the head element in ``state.pending_user_queue`` until the daemon
-    accepts the turn (including reconciling whether a failed RPC actually
-    started the turn on the daemon), and surfaces retained failures cleanly.
+    accepts the turn (including reconciling recent/terminal operations via
+    ``metadata.prompt`` and ``idempotency_key``), preventing double submits.
     """
     queue = getattr(state, "pending_user_queue", None)
     if not queue or session.get("active_operation"):
         return session, False
     next_prompt = queue[0]
+    clean_next = next_prompt[8:].strip() if next_prompt.startswith(":prompt ") else next_prompt.strip()
+    head_key_pair = getattr(state, "_head_idempotency_key", None)
+    if isinstance(head_key_pair, tuple) and len(head_key_pair) == 2 and head_key_pair[0] == next_prompt:
+        sub_key = head_key_pair[1]
+    else:
+        sub_key = uuid4().hex[:12]
+        state._head_idempotency_key = (next_prompt, sub_key)
+
     state._last_queue_drain_attempt_at = time.monotonic()
     pre_active_op = session.get("active_operation")
+    pre_known_op_ids = {
+        str(op.get("operation_id")) for op in _collect_session_operations(client, session) if op.get("operation_id")
+    }
     accepted = False
 
     def _pop_accepted() -> None:
@@ -3879,6 +3970,9 @@ def drain_pending_user_queue(
         recorded = getattr(state, "_queued_user_recorded", None)
         if isinstance(recorded, list) and recorded and recorded[0] == next_prompt:
             recorded.pop(0)
+        cur_pair = getattr(state, "_head_idempotency_key", None)
+        if isinstance(cur_pair, tuple) and cur_pair[0] == next_prompt:
+            state._head_idempotency_key = None
 
     res_session, should_exit = dispatch_delivery_command(
         adapter,
@@ -3889,30 +3983,28 @@ def drain_pending_user_queue(
         client_timeout=client_timeout,
         live_manager=live_manager,
         on_accepted=_pop_accepted,
+        idempotency_key=sub_key,
     )
-    if not accepted and hasattr(client, "get_session") and res_session.get("session_id"):
+    if not accepted and res_session.get("session_id"):
         try:
-            fresh_s = client.get_session(res_session["session_id"])
-            cand_op = fresh_s.get("active_operation") if isinstance(fresh_s, Mapping) else None
-            if cand_op and cand_op != pre_active_op and hasattr(client, "operation_get"):
-                op_rec = client.operation_get(cand_op)
-                if isinstance(op_rec, Mapping):
-                    op_prompt = str(op_rec.get("prompt") or op_rec.get("input") or "").strip()
-                    op_status = str(op_rec.get("status") or "").upper()
-                    clean_next = next_prompt[8:].strip() if next_prompt.startswith(":prompt ") else next_prompt.strip()
-                    if op_prompt in (next_prompt.strip(), clean_next) and op_status != "CANCELLED":
-                        _pop_accepted()
+            for rec in reversed(_collect_session_operations(client, res_session)):
+                if _operation_matches_submission(rec, next_prompt, clean_next, sub_key, pre_known_op_ids, pre_active_op):
+                    _pop_accepted()
+                    cand_op = str(rec["operation_id"])
+                    op_status = str(rec.get("status") or "").upper()
+                    if op_status not in ("COMPLETED", "FAILED", "CANCELLED", "CANCELED", "BLOCKED"):
                         res_session["active_operation"] = cand_op
-                        if op_status not in ("COMPLETED", "FAILED", "CANCELLED", "BLOCKED"):
-                            return _stream_turn_execution(
-                                adapter,
-                                client,
-                                res_session,
-                                state,
-                                op_id=str(cand_op),
-                                is_tty=bool(sys.stdin.isatty() and sys.stdout.isatty()),
-                                live_manager=live_manager,
-                            )
+                        return _stream_turn_execution(
+                            adapter,
+                            client,
+                            res_session,
+                            state,
+                            op_id=cand_op,
+                            is_tty=bool(sys.stdin.isatty() and sys.stdout.isatty()),
+                            live_manager=live_manager,
+                        )
+                    res_session["active_operation"] = None
+                    break
         except Exception:
             pass
     if not accepted and queue:

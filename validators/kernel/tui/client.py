@@ -115,6 +115,17 @@ class DaemonClient:
             return result["children"]
         return []
 
+    def operation_list(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if session_id is not None:
+            params["session_id"] = session_id
+        result = self.call("operation.list", **params)
+        if isinstance(result, list):
+            return result
+        if isinstance(result, dict) and "operations" in result and isinstance(result["operations"], list):
+            return result["operations"]
+        return []
+
     def operation_cancel(self, operation_id: str, cascade: bool = True) -> dict[str, Any]:
         return self.call("operation.cancel", operation_id=operation_id, cascade=cascade)
 

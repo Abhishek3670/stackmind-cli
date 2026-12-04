@@ -1387,6 +1387,12 @@ def test_real_worker_dispatch_updates_tree_from_live_manager_operations(tmp_path
     assert tree["agents"]["codex"]["status"] == "active"
     assert tree["agents"]["codex"]["assigned_work_orders"] == ["WO-001"]
 
+    # Saving run state (as _drive_run does) while worker op is live must NOT erase active worker status.
+    sup.save_run_state(state, ws)
+    tree_after_save = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert tree_after_save["agents"]["codex"]["status"] == "active"
+    assert tree_after_save["agents"]["codex"]["assigned_work_orders"] == ["WO-001"]
+
     # Completing all live operations resets codex back to idle on next advance/sync
     for op in mgr.list_operations(sess["session_id"]):
         mgr.complete_operation(op["operation_id"], status="COMPLETED")
@@ -1662,7 +1668,7 @@ def test_recovery_decision_deduplicates_identical_evidence_and_loop_classificati
     assert state.recovery_decisions[-1]["applied"] is False
 
 
-def test_tui_followup_queues_fifo_and_surfaces_op_and_blocker(monkeypatch):
+def test_tui_followup_queues_fifo_and_surfaces_op_and_blocker(monkeypatch, tmp_path: Path):
     """Follow-up message queues FIFO without cancelling active op; panel shows ID, age, last step, blocker."""
     from unittest.mock import MagicMock
     from cli.tui.commands import dispatch_delivery_command, drain_pending_user_queue
@@ -1723,22 +1729,41 @@ def test_tui_followup_queues_fifo_and_surfaces_op_and_blocker(monkeypatch):
     user_msgs = [m.content for m in state.messages if m.role == "user"]
     assert user_msgs == ["check WO-013 status", "second prompt"]
 
-    # Reconcile if failed RPC actually started the turn on daemon, plus transcript recording when directly queued
+    # Reconcile if failed RPC actually started the turn on daemon, even if terminal (active_operation is None)
+    # and prompt only appears in metadata.prompt; also verify start_turn idempotency_key deduplication.
+    from validators.kernel.daemon.manager import SessionManager
+    from validators.kernel.daemon.storage import DaemonStorage
+
     state2 = AutonomousDeliveryState()
     sess2 = {"session_id": "sess-recon", "active_operation": None}
     client2 = MagicMock()
-    client2.get_session.return_value = {"session_id": "sess-recon", "active_operation": "op-daemon-99"}
-    client2.operation_get.return_value = {
-        "operation_id": "op-daemon-99",
-        "prompt": "direct queued follow-up",
-        "status": "COMPLETED",
-    }
+    client2.get_session.return_value = {"session_id": "sess-recon", "active_operation": None, "journal": []}
+    client2.operation_list.side_effect = [
+        [],
+        [
+            {
+                "operation_id": "op-daemon-100",
+                "status": "COMPLETED",
+                "metadata": {"prompt": "completed timed-out follow-up"},
+            },
+        ],
+    ]
     adapter2 = MagicMock()
     adapter2.command.side_effect = TimeoutError("read timed out after daemon accepted")
-    state2.pending_user_queue.append("direct queued follow-up")
+    state2.pending_user_queue.append("completed timed-out follow-up")
     drain_pending_user_queue(adapter2, client2, sess2, state2)
     assert state2.pending_user_queue == []
-    assert [m.content for m in state2.messages if m.role == "user"] == ["direct queued follow-up"]
+    assert [m.content for m in state2.messages if m.role == "user"] == ["completed timed-out follow-up"]
+
+    ws_i = tmp_path / "idem_ws"
+    (ws_i / ".sync").mkdir(parents=True)
+    mgr_i = SessionManager(DaemonStorage(tmp_path / "idem.json"))
+    s_i = mgr_i.create_session("codex", "openai", {}, str(ws_i))
+    op_a = mgr_i.start_turn(s_i["session_id"], "same prompt", idempotency_key="idem-xyz")
+    op_b = mgr_i.start_turn(s_i["session_id"], "same prompt", idempotency_key="idem-xyz")
+    assert op_a["operation_id"] == op_b["operation_id"]
+    for t in list(getattr(mgr_i, "_turn_threads", {}).values()):
+        t.join(timeout=2.0)
 
 
 def test_tui_reconstructed_operation_preserves_journal_elapsed_age():
