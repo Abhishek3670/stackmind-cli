@@ -999,4 +999,111 @@ def test_task_contract_existing_deliverable_avoids_blind_rewrite_instruction(tmp
     assert "written in one write_file call" not in deliv_info["content"]
 
 
+def test_config_manifest_wo_exempt_from_runtime_qa(tmp_path: Path):
+    from validators.harness import review_gate
+
+    wo_pkg = {
+        "id": "WO-001",
+        "title": "Configure pyproject.toml",
+        "status": "ACTIVE",
+        "assigned_agents": ["codex"],
+        "deliverable": {"type": "config", "path": "pyproject.toml"},
+    }
+    wo_py_cfg = {
+        "id": "WO-002",
+        "title": "App config module",
+        "status": "ACTIVE",
+        "assigned_agents": ["codex"],
+        "deliverable": {"type": "config", "path": "src/config.py"},
+    }
+    assert review_gate.requires_qa(tmp_path, "WO-001", wo_pkg) is False
+    assert review_gate.requires_qa(tmp_path, "WO-002", wo_py_cfg) is True
+
+
+def test_shared_deliverable_dedup_merges_scope_and_avoids_backend_fallback(tmp_path: Path):
+    from validators.harness.authoring_readiness import (
+        load_plan_milestones,
+        validate_authoring_readiness,
+    )
+    from validators.kernel.daemon.authoring import reconcile_active_work_orders_with_plan
+
+    playbook_dir = tmp_path / ".sync" / "playbook"
+    active_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    contracts_dir = tmp_path / ".sync" / "contracts"
+    playbook_dir.mkdir(parents=True)
+    active_dir.mkdir(parents=True)
+    contracts_dir.mkdir(parents=True)
+
+    (playbook_dir / "PLAN.md").write_text(
+        "# Plan\n\n## Work Orders\n\n"
+        "| Work Order | Title | Agent |\n"
+        "| ---------- | ----- | ----- |\n"
+        "| WO-005 | Implement add command | codex |\n"
+        "| WO-006 | Implement list command | codex |\n"
+        "| WO-007 | Implement done command | codex |\n",
+        encoding="utf-8",
+    )
+
+    for wid, title, desc, ac in (
+        ("WO-005", "Implement add command", "Implement tasker add", ["tasker add works"]),
+        ("WO-006", "Implement list command", "Implement tasker list", ["tasker list works"]),
+        ("WO-007", "Implement done command", "Implement tasker done", ["tasker done works"]),
+    ):
+        (active_dir / f"{wid}.yaml").write_text(
+            yaml.safe_dump({
+                "id": wid,
+                "milestone_id": wid,
+                "title": title,
+                "description": desc,
+                "status": "ACTIVE",
+                "priority": "P1",
+                "assigned_agents": ["codex"],
+                "dependencies": [],
+                "deliverable": {"type": "code", "path": "src/tasker/cli.py"},
+                "acceptance_criteria": ac,
+            }, sort_keys=False),
+            encoding="utf-8",
+        )
+        (contracts_dir / f"{wid}.yaml").write_text(
+            yaml.safe_dump({
+                "schema_version": 1,
+                "agent_id": "codex",
+                "work_order": wid,
+                "identity": {"role": "backend", "reports_to": "claude"},
+                "scope": {
+                    "allow": [
+                        {"module": "src/tasker/cli.py"},
+                        {"module": ".sync/inbox/claude/**"},
+                    ],
+                    "deny": [],
+                    "write": "read-write",
+                },
+                "budget": {"max_files_touched": 3, "max_tokens": 50000},
+            }, sort_keys=False),
+            encoding="utf-8",
+        )
+
+    reconcile_active_work_orders_with_plan(tmp_path)
+
+    active_names = sorted(p.stem for p in active_dir.glob("WO-*.yaml"))
+    assert active_names == ["WO-005"]
+    wo5 = yaml.safe_load((active_dir / "WO-005.yaml").read_text(encoding="utf-8"))
+    assert "Merged from WO-006" in wo5["description"]
+    assert "Merged from WO-007" in wo5["description"]
+    assert set(wo5["acceptance_criteria"]) == {
+        "tasker add works",
+        "tasker list works",
+        "tasker done works",
+    }
+
+    cancelled_dir = tmp_path / ".sync" / "work-orders" / "CANCELLED"
+    for cid in ("WO-006", "WO-007"):
+        cdata = yaml.safe_load((cancelled_dir / f"{cid}.yaml").read_text(encoding="utf-8"))
+        assert cdata["superseded_by"] == "WO-005"
+
+    res = validate_authoring_readiness(tmp_path, expected_milestones=load_plan_milestones(tmp_path))
+    assert "MILESTONE_UNCOVERED" not in res.issue_codes(), [i.to_dict() for i in res.issues]
+
+
+
 

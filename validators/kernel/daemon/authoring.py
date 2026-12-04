@@ -1810,6 +1810,35 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
         except Exception:
             continue
 
+    def _merge_into_survivor(
+        target_file: Path,
+        target_data: dict[str, Any],
+        src_id: str,
+        src_data: dict[str, Any],
+    ) -> None:
+        """Fold a superseded sibling's description and acceptance criteria into its surviving creator."""
+        if not target_file.is_file() or str(target_data.get("status", "")).upper() == "COMPLETED":
+            return
+        src_title = str(src_data.get("title") or src_id).strip()
+        src_desc = str(src_data.get("description") or "").strip()
+        cur_desc = str(target_data.get("description") or "").rstrip()
+        marker = f"### Merged from {src_id}:"
+        changed = False
+        if marker not in cur_desc:
+            addition = f"{marker} {src_title}" + (f"\n{src_desc}" if src_desc else "")
+            target_data["description"] = f"{cur_desc}\n\n{addition}" if cur_desc else addition
+            changed = True
+        cur_ac = target_data.get("acceptance_criteria")
+        ac_list = list(cur_ac) if isinstance(cur_ac, list) else []
+        for ac in (src_data.get("acceptance_criteria") or []):
+            if ac and ac not in ac_list:
+                ac_list.append(ac)
+                changed = True
+        if ac_list:
+            target_data["acceptance_criteria"] = ac_list
+        if changed:
+            durable_write_yaml(target_file, target_data)
+
     # Pass 2: Milestone component and duplicate resolution (Rule 1b)
     # A milestone can contain multiple distinct component work orders (e.g. package.json,
     # styles.css, main.js). Group and deduplicate only work orders that claim the SAME
@@ -1836,6 +1865,8 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                 canonical = group[0]
                 surviving_entries.append(canonical)
                 for s_file, s_id, s_data, _ in group[1:]:
+                    if p_val:
+                        _merge_into_survivor(canonical[0], canonical[2], s_id, s_data)
                     _cancel_wo(s_file, s_data, s_id, f"Superseded by {canonical[1]} for milestone {m_key} ({t_key})")
                     superseded_map[s_id] = canonical[1]
             elif group:
@@ -1968,6 +1999,7 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     collided_with = other
                     break
             if collided_with is not None:
+                _merge_into_survivor(collided_with[0], collided_with[2], str(entry[1]), entry[2])
                 _cancel_wo(entry[0], entry[2], entry[1], f"Superseded by {collided_with[1]} (duplicate deliverable '{norm_p}')")
                 superseded_map[entry[1]] = collided_with[1]
                 continue
@@ -2350,6 +2382,14 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                 for cp in clean_cands
             )
 
+        from validators.harness.authoring_readiness import (
+            load_superseded_wos,
+            superseded_milestone_is_covered,
+        )
+
+        surviving_ids_all = {str(w.get("id")) for w in existing_wos if w.get("id")} | {str(cid) for cid in completed_ids}
+        superseded_wos = load_superseded_wos(ws, surviving_ids_all)
+
         uncovered_milestones = [
             m for m in plan_milestones
             if not (
@@ -2357,6 +2397,7 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                 or _is_architecture_or_meta_milestone(m)
                 or str(m.get("status") or "").strip().upper() == "COMPLETED"
                 or any(_wo_matches_milestone(w, m) for w in existing_wos)
+                or superseded_milestone_is_covered(m, superseded_wos)
                 or _milestone_deliverables_satisfied(m)
             )
         ]

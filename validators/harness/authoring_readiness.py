@@ -366,6 +366,32 @@ def _extract_paths_from_text(text: str) -> set[str]:
     return found
 
 
+def load_superseded_wos(workspace: Path | str, surviving_ids: set[str]) -> list[dict[str, Any]]:
+    """Return CANCELLED work-order payloads whose ``superseded_by`` resolves to a surviving WO."""
+    cancelled_dir = Path(workspace) / ".sync" / "work-orders" / "CANCELLED"
+    if not cancelled_dir.is_dir():
+        return []
+    superseded: list[dict[str, Any]] = []
+    for cf in sorted(cancelled_dir.glob("*.yaml")):
+        try:
+            data = yaml.safe_load(cf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        sup = str(data.get("superseded_by") or "").strip()
+        if sup and sup in surviving_ids:
+            superseded.append(data)
+    return superseded
+
+
+def superseded_milestone_is_covered(
+    ref: dict[str, Any], superseded_wos: Sequence[dict[str, Any]]
+) -> bool:
+    """True when a plan milestone row was merged/superseded into an active or completed WO."""
+    return any(_wo_matches_milestone(cw, ref) for cw in superseded_wos)
+
+
 def _wo_matches_milestone(data: dict[str, Any], ref: dict[str, Any]) -> bool:
     """Match an authored work order to a plan milestone reference.
 
@@ -378,6 +404,12 @@ def _wo_matches_milestone(data: dict[str, Any], ref: dict[str, Any]) -> bool:
     ref_id = str(ref.get("id") or "").strip()
     if wo_id_val and ref_id and wo_id_val == ref_id.lower():
         return True
+    if (
+        re.fullmatch(r"wo-\d+", wo_id_val)
+        and re.fullmatch(r"wo-\d+", ref_id.lower())
+        and wo_id_val != ref_id.lower()
+    ):
+        return False
     if wo_mid and ref_id:
         if wo_mid.lower() == ref_id.lower():
             return True
@@ -872,6 +904,7 @@ def validate_authoring_readiness(
         else:
             plan_completed_wos = dict(completed_wo_files)
         all_known_wos = {**plan_completed_wos, **wo_files}
+        superseded_wos = load_superseded_wos(ws, set(all_known_wos.keys()))
         refs: list[dict[str, Any]] = []
         for entry in expected_milestones:
             if isinstance(entry, dict):
@@ -894,6 +927,8 @@ def validate_authoring_readiness(
             if len(matched) == 1:
                 continue
             elif len(matched) == 0:
+                if superseded_milestone_is_covered(ref, superseded_wos):
+                    continue
                 _issue(
                     issues,
                     "MILESTONE_UNCOVERED",

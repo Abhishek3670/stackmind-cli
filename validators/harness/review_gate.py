@@ -222,6 +222,13 @@ def requires_qa(workspace: Path | str, wo_id: str, data: dict[str, Any] | None =
     if role in ("architecture", "gitops", "qa"):
         return False
     types = wo_deliverable_types(data)
+    _source_exts = {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".cpp", ".html", ".css"}
+    if types and types <= {"config"} and not any(
+        Path(p).suffix.lower() in _source_exts for p in wo_deliverable_paths(data)
+    ):
+        # Config/packaging manifests (pyproject.toml, package.json, requirements.txt)
+        # are verified deterministically; downstream entry points they declare do not exist yet.
+        return False
     if role in QA_REQUIRED_ROLES:
         return True
     return bool(types & {"code", "module", "api", "component"})
