@@ -644,10 +644,10 @@ def sync_tree_from_run_state(
     state: Any,
     *,
     active_op: dict[str, Any] | None = None,
-) -> None:
+) -> bool:
     """Project authoritative RunState phase, work-order totals, and blockers onto TREE.yaml."""
     if state is None:
-        return
+        return True
     ws = Path(workspace).resolve()
     tree_file = ws / ".sync" / "runtime" / "TREE.yaml"
     index_file = ws / ".sync" / "work-orders" / "INDEX.yaml"
@@ -663,9 +663,13 @@ def sync_tree_from_run_state(
 
         tree_data["current_phase"] = phase_val
         if phase_upper in ("BLOCKED", "FAILED", "WAITING_FOR_HUMAN"):
-            tree_data["phase_status"] = phase_upper
+            tree_data["phase_status"] = "BLOCKED"
         elif phase_upper in ("COMPLETE", "COMPLETED", "PROJECT_COMPLETE"):
-            tree_data["phase_status"] = "COMPLETED"
+            tree_data["phase_status"] = "COMPLETE"
+        elif phase_upper in ("PLANNING", "PLAN_PROPOSED", "AWAITING_APPROVAL"):
+            tree_data["phase_status"] = "PLANNING"
+        elif phase_upper == "INIT":
+            tree_data["phase_status"] = "INIT"
         else:
             tree_data["phase_status"] = "ACTIVE"
         tree_data["last_updated"] = now_iso
@@ -675,9 +679,6 @@ def sync_tree_from_run_state(
             str(w) for w in dict.fromkeys(str(w) for w in (getattr(state, "blocked_wo_ids", None) or []))
             if w not in set(completed_ids)
         ]
-        active_ops = getattr(state, "active_operations", None) or {}
-        if not isinstance(active_ops, dict):
-            active_ops = {}
 
         idx_counts: dict[str, int] = {}
         if index_file.is_file():
@@ -687,8 +688,8 @@ def sync_tree_from_run_state(
                     for key in ("total_active", "total_completed", "total_blocked"):
                         if isinstance(loaded_idx.get(key), int):
                             idx_counts[key] = loaded_idx[key]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to read %s during TREE projection: %s", index_file, exc)
 
         wo_sec = tree_data.setdefault("work_orders", {})
         if isinstance(wo_sec, dict):
@@ -712,8 +713,8 @@ def sync_tree_from_run_state(
                                 ags = wdata.get("assigned_agents") or []
                                 if isinstance(ags, list) and ags:
                                     wo_agent_map[wid] = str(ags[0]).strip().lower()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("Skipping unreadable work order %s during TREE projection: %s", wf, exc)
 
             exec_wo = getattr(state, "executing_wo_id", None)
             if exec_wo:
@@ -721,6 +722,8 @@ def sync_tree_from_run_state(
                 running_by_agent.setdefault(ag, []).append(str(exec_wo))
             for qa_wo in (getattr(state, "qa_review_operations", None) or {}):
                 running_by_agent.setdefault("gemma", []).append(str(qa_wo))
+            if getattr(state, "gitops_operation_id", None) and getattr(state, "gitops_wo_id", None):
+                running_by_agent.setdefault("local-llm", []).append(str(state.gitops_wo_id))
             if isinstance(active_op, dict):
                 ag = str(active_op.get("agent_id") or "").strip().lower()
                 wo = str(active_op.get("work_order_id") or "").strip()
@@ -728,6 +731,26 @@ def sync_tree_from_run_state(
                     running_by_agent.setdefault(ag, [])
                     if wo and wo not in running_by_agent[ag]:
                         running_by_agent[ag].append(wo)
+
+            arch_running = (
+                phase_upper in (
+                    "PLANNING",
+                    "AUTHORING",
+                    "ARCHITECT_REPAIR",
+                    "ARCHITECT_RECOVERY_DECISION",
+                    "FINAL_REVIEW",
+                )
+                or any(
+                    bool(getattr(state, attr, None))
+                    for attr in (
+                        "planning_operation_id",
+                        "authoring_operation_id",
+                        "architect_repair_operation_id",
+                        "recovery_decision_operation_id",
+                        "final_review_operation_id",
+                    )
+                )
+            )
 
             worker_blockers = getattr(state, "worker_blockers", None) or {}
             if not isinstance(worker_blockers, dict):
@@ -753,36 +776,41 @@ def sync_tree_from_run_state(
                     continue
                 ag_low = str(ag_name).lower()
                 active_wos = running_by_agent.get(ag_low, [])
-                if active_wos:
-                    ag_info["status"] = "running"
-                    ag_info["last_task"] = f"Executing {', '.join(active_wos)}"
-                    ag_info["assigned_work_orders"] = active_wos
-                elif ag_low in ("claude", "architecture") and phase_upper in (
-                    "PLANNING",
-                    "AUTHORING",
-                    "ARCHITECT_REPAIR",
-                    "ARCHITECT_RECOVERY_DECISION",
-                    "FINAL_REVIEW",
-                ):
-                    ag_info["status"] = "running"
-                    ag_info["last_task"] = f"Phase {phase_val}"
-                elif ag_info.get("last_task") == "Runtime initialized" and (completed_ids or blocked_ids):
-                    ag_info["status"] = "waiting_for_human" if phase_upper == "WAITING_FOR_HUMAN" else "idle"
-                    ag_info["last_task"] = f"Phase {phase_val} ({len(completed_ids)} completed, {len(blocked_ids)} blocked)"
-
+                ag_info["assigned_work_orders"] = list(active_wos)
                 if ag_low in ("claude", "architecture"):
                     ag_info["blockers"] = list(canonical_blockers)
-                elif ag_low in blockers_by_agent:
-                    ag_info["blockers"] = blockers_by_agent[ag_low]
-                elif ag_info.get("blockers"):
-                    ag_info["blockers"] = [
-                        b for b in ag_info["blockers"]
-                        if not any(c_id in str(b) for c_id in completed_ids)
-                    ]
+                else:
+                    ag_info["blockers"] = list(blockers_by_agent.get(ag_low, []))
+
+                if active_wos:
+                    ag_info["status"] = "active"
+                    ag_info["last_task"] = f"Executing {', '.join(active_wos)}"
+                elif ag_low in ("claude", "architecture") and arch_running:
+                    ag_info["status"] = "active"
+                    ag_info["last_task"] = f"Phase {phase_val}"
+                elif ag_info["blockers"] and (ag_low in blockers_by_agent or phase_upper in ("BLOCKED", "FAILED", "WAITING_FOR_HUMAN")):
+                    ag_info["status"] = "blocked"
+                    ag_info["last_task"] = f"Phase {phase_val} ({len(completed_ids)} completed, {len(blocked_ids)} blocked)"
+                elif ag_low in ("claude", "architecture") and phase_upper in ("BLOCKED", "FAILED", "WAITING_FOR_HUMAN"):
+                    ag_info["status"] = "blocked"
+                    ag_info["last_task"] = f"Phase {phase_val} ({len(completed_ids)} completed, {len(blocked_ids)} blocked)"
+                else:
+                    was_running = str(ag_info.get("status") or "").lower() in ("active", "running") or str(ag_info.get("last_task") or "").startswith("Executing ")
+                    ag_info["status"] = "idle"
+                    if completed_ids or blocked_ids or was_running or phase_upper in ("COMPLETE", "COMPLETED", "PROJECT_COMPLETE"):
+                        ag_info["last_task"] = f"Phase {phase_val} ({len(completed_ids)} completed, {len(blocked_ids)} blocked)"
 
         durable_write_yaml(tree_file, tree_data)
-    except Exception:
-        pass
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Failed to project RunState %s onto %s: %s",
+            getattr(state, "run_id", "?"),
+            tree_file,
+            exc,
+            exc_info=True,
+        )
+        return False
 
 
 __all__ = [

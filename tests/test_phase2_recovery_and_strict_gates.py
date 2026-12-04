@@ -1309,15 +1309,48 @@ def test_tree_yaml_projects_authoritative_run_state(tmp_path: Path):
         },
     )
 
-    sup._transition(state, Phase.WAITING_FOR_HUMAN)
+    res = sup._transition(state, Phase.WAITING_FOR_HUMAN)
     tree = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
     assert tree["current_phase"] == "WAITING_FOR_HUMAN"
-    assert tree["phase_status"] == "WAITING_FOR_HUMAN"
+    assert tree["phase_status"] == "BLOCKED"
     assert tree["work_orders"]["total_completed"] == 2
     assert tree["work_orders"]["total_blocked"] == 1
-    assert tree["agents"]["codex"]["status"] == "running"
+    assert tree["agents"]["codex"]["status"] == "active"
     assert tree["agents"]["codex"]["assigned_work_orders"] == ["WO-003"]
     assert any("WO-003: NO_PROGRESS_LOOP" in b for b in tree["agents"]["codex"]["blockers"])
+
+    # When work completes and no active WO remains, status, assignments, and blockers reset even after 'Executing ...'.
+    state.executing_wo_id = None
+    state.blocked_wo_ids = []
+    state.worker_blockers = {}
+    state.completed_wo_ids = ["WO-001", "WO-002", "WO-003"]
+    state.worker_wo_ids = []
+    ok = sup._transition(state, Phase.COMPLETE)
+    tree2 = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert tree2["current_phase"] == "COMPLETE"
+    assert tree2["phase_status"] == "COMPLETE"
+    assert tree2["agents"]["codex"]["status"] == "idle"
+    assert tree2["agents"]["codex"]["assigned_work_orders"] == []
+    assert tree2["agents"]["codex"]["blockers"] == []
+
+
+def test_tree_projection_logs_errors_and_returns_false(tmp_path: Path, monkeypatch, caplog):
+    """Malformed or unwritable TREE.yaml logs a diagnostic with run ID and returns False."""
+    import logging
+    from validators.kernel.daemon.supervisor.models import Phase, RunState
+    from validators.kernel.daemon.supervisor.release import sync_tree_from_run_state
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "runtime").mkdir(parents=True)
+    state = RunState(run_id="run-tree-err", product_goal="Goal", workspace=str(ws), session_id="s-1", phase=Phase.EXECUTING)
+
+    def _boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("validators.kernel.io.durable_write_yaml", _boom)
+    with caplog.at_level(logging.WARNING, logger="stackmind.supervisor"):
+        assert sync_tree_from_run_state(ws, state) is False
+    assert any("run-tree-err" in rec.message for rec in caplog.records)
 
 
 def test_sandbox_utf8_subprocess_capture_and_qa_prompt(tmp_path: Path):
@@ -1600,9 +1633,45 @@ def test_tui_followup_queues_fifo_and_surfaces_op_and_blocker(monkeypatch):
 
     monkeypatch.setattr("cli.tui.commands._stream_turn_execution", lambda *a, **kw: (session, False))
     session["active_operation"] = None
+    # Failed dispatch must retain the queued prompt at head instead of dropping it
+    adapter.command.side_effect = ConnectionError("daemon unreachable")
+    drain_pending_user_queue(adapter, client, session, state)
+    assert state.pending_user_queue == ["check WO-013 status"]
+
+    # Successful dispatch accepts and pops head FIFO
+    adapter.command.side_effect = None
+    adapter.command.return_value = {"operation_id": "op-next-1"}
     drain_pending_user_queue(adapter, client, session, state)
     assert state.pending_user_queue == []
-    adapter.command.assert_called_once()
+    assert adapter.command.call_count == 2
+
+
+def test_tui_reconstructed_operation_preserves_journal_elapsed_age():
+    """Rebuilding an active operation from daemon journal preserves elapsed age across reconnects."""
+    import datetime
+    from cli.tui.state import AutonomousDeliveryState
+
+    started_iso = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=95)).isoformat()
+    state = AutonomousDeliveryState()
+    state.update_from_session({
+        "session_id": "sess-reconnect",
+        "active_operation": "op-long-1",
+        "journal": [
+            {
+                "operation_id": "op-long-1",
+                "operation": "execute",
+                "role": "Backend",
+                "backend": "Codex",
+                "status": "RUNNING",
+                "started_at": started_iso,
+            },
+        ],
+    })
+    cur_op = state.get_current_operation()
+    assert cur_op is not None
+    assert cur_op["operation_id"] == "op-long-1"
+    assert cur_op["elapsed_seconds"] is not None
+    assert cur_op["elapsed_seconds"] >= 90
 
 
 

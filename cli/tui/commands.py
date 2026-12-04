@@ -2004,6 +2004,7 @@ def dispatch_delivery_command(
     *,
     client_timeout: float | None = None,
     live_manager: Any | None = None,
+    on_accepted: Any | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Dispatch interactive TUI commands, updating delivery state reactively."""
     effective_timeout = (
@@ -3629,21 +3630,22 @@ def dispatch_delivery_command(
             click.echo(pending_msg)
         return session, False
 
-    state.add_message("user", prompt_text)
-    # Redraw at prompt submission time; reuse is_tty from top of function
-    if is_tty:
-        redraw_full_screen(
-            session,
-            state,
-            clear=False,
-            include_composer=True,
-            composer_is_active=False,
-            composer_placeholder=placeholder,
-            composer_content="",
-            live_manager=live_manager,
-        )
-    else:
-        click.echo(render_user_message_str(prompt_text))
+    if on_accepted is None:
+        state.add_message("user", prompt_text)
+        # Redraw at prompt submission time; reuse is_tty from top of function
+        if is_tty:
+            redraw_full_screen(
+                session,
+                state,
+                clear=False,
+                include_composer=True,
+                composer_is_active=False,
+                composer_placeholder=placeholder,
+                composer_content="",
+                live_manager=live_manager,
+            )
+        else:
+            click.echo(render_user_message_str(prompt_text))
     op_id = "turn"
 
     try:
@@ -3658,6 +3660,9 @@ def dispatch_delivery_command(
                 pass
 
         if active_op:
+            if on_accepted is not None:
+                # Retain the already-queued head item without duplicating it.
+                return session, False
             # Queue non-command follow-ups FIFO instead of cancelling the active operation;
             # explicit :cancel / :stop / Ctrl+C still abort immediately.
             state.pending_user_queue.append(normalized)
@@ -3692,6 +3697,8 @@ def dispatch_delivery_command(
             if c_hist:
                 turn_kwargs["chat_history"] = c_hist[-12:]
         result = adapter.command(normalized, session_id=session["session_id"], **turn_kwargs)
+        if on_accepted is not None:
+            on_accepted()
         op_id = result.get("operation_id", "turn") if isinstance(result, dict) else "turn"
         if is_goal:
             state.is_complete = False
@@ -3815,11 +3822,20 @@ def drain_pending_user_queue(
     client_timeout: float = 0.0,
     live_manager: Any = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Dispatch the next FIFO queued user prompt once no operation is active."""
+    """Dispatch the next FIFO queued user prompt once no operation is active.
+
+    Keeps the head element in ``state.pending_user_queue`` until the daemon
+    accepts the turn so connection drops or contention never lose prompts.
+    """
     queue = getattr(state, "pending_user_queue", None)
     if not queue or session.get("active_operation"):
         return session, False
-    next_prompt = queue.pop(0)
+    next_prompt = queue[0]
+
+    def _pop_accepted() -> None:
+        if queue and queue[0] == next_prompt:
+            queue.pop(0)
+
     return dispatch_delivery_command(
         adapter,
         client,
@@ -3828,6 +3844,7 @@ def drain_pending_user_queue(
         state,
         client_timeout=client_timeout,
         live_manager=live_manager,
+        on_accepted=_pop_accepted,
     )
 
 
