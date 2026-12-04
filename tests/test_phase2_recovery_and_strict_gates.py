@@ -1334,7 +1334,7 @@ def test_tree_yaml_projects_authoritative_run_state(tmp_path: Path):
     assert tree2["agents"]["codex"]["blockers"] == []
 
 
-def test_real_worker_dispatch_updates_tree_from_live_manager_operations(tmp_path: Path):
+def test_real_worker_dispatch_updates_tree_from_live_manager_operations(tmp_path: Path, caplog):
     """Real Phase.DISPATCHING worker dispatch projects 'active' onto TREE.yaml without setting executing_wo_id."""
     from validators.kernel.daemon.manager import SessionManager
     from validators.kernel.daemon.storage import DaemonStorage
@@ -1392,6 +1392,21 @@ def test_real_worker_dispatch_updates_tree_from_live_manager_operations(tmp_path
     tree_after_save = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
     assert tree_after_save["agents"]["codex"]["status"] == "active"
     assert tree_after_save["agents"]["codex"]["assigned_work_orders"] == ["WO-001"]
+
+    # Transient list_operations lookup failure must log warning and preserve active status instead of resetting to idle.
+    import logging
+
+    orig_list = mgr.list_operations
+    try:
+        mgr.list_operations = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("store locked"))
+        with caplog.at_level(logging.WARNING, logger="stackmind.supervisor"):
+            sup.sync_tree_state(state)
+    finally:
+        mgr.list_operations = orig_list
+    assert any("store locked" in rec.message for rec in caplog.records)
+    tree_after_err = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert tree_after_err["agents"]["codex"]["status"] == "active"
+    assert tree_after_err["agents"]["codex"]["assigned_work_orders"] == ["WO-001"]
 
     # Completing all live operations resets codex back to idle on next advance/sync
     for op in mgr.list_operations(sess["session_id"]):
@@ -1759,9 +1774,20 @@ def test_tui_followup_queues_fifo_and_surfaces_op_and_blocker(monkeypatch, tmp_p
     (ws_i / ".sync").mkdir(parents=True)
     mgr_i = SessionManager(DaemonStorage(tmp_path / "idem.json"))
     s_i = mgr_i.create_session("codex", "openai", {}, str(ws_i))
-    op_a = mgr_i.start_turn(s_i["session_id"], "same prompt", idempotency_key="idem-xyz")
-    op_b = mgr_i.start_turn(s_i["session_id"], "same prompt", idempotency_key="idem-xyz")
-    assert op_a["operation_id"] == op_b["operation_id"]
+    # Launch concurrent start_turn calls with the same idempotency_key behind a barrier.
+    barrier = threading.Barrier(4)
+
+    def _submit_concurrent():
+        barrier.wait()
+        return mgr_i.start_turn(s_i["session_id"], "same prompt", idempotency_key="idem-xyz")
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [f.result() for f in [pool.submit(_submit_concurrent) for _ in range(4)]]
+    op_ids = {r["operation_id"] for r in results}
+    assert len(op_ids) == 1
+    assert len([o for o in mgr_i.list_operations(s_i["session_id"]) if o.get("operation_id") in op_ids]) == 1
     for t in list(getattr(mgr_i, "_turn_threads", {}).values()):
         t.join(timeout=2.0)
 

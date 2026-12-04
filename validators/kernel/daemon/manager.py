@@ -3055,21 +3055,13 @@ class SessionManager:
             if not session:
                 raise KeyError("unknown session")
             idem_key = params.get("idempotency_key")
-            existing_op_id: str | None = None
             if isinstance(idem_key, str) and idem_key.strip():
                 for rec in reversed(session.get("journal", [])):
                     if not isinstance(rec, dict) or not rec.get("operation_id"):
                         continue
                     meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
                     if meta.get("idempotency_key") == idem_key and str(rec.get("status") or "").upper() not in ("CANCELLED", "CANCELED"):
-                        existing_op_id = str(rec["operation_id"])
-                        break
-        if existing_op_id is not None:
-            return self.get_operation(existing_op_id)
-        with self._lock:
-            session = self._sessions.get(session_id)
-            if not session:
-                raise KeyError("unknown session")
+                        return dict(rec)
             wo_id = params.get("work_order_id")
             if wo_id and not params.get("role") and not params.get("agent_id"):
                 ws_path = Path(session.get("workspace", "."))

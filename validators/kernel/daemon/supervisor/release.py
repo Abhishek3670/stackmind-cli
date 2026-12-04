@@ -814,6 +814,9 @@ def sync_tree_from_run_state(
                     continue
                 ag_low = str(ag_name).lower()
                 active_wos = running_by_agent.get(ag_low, [])
+                if live_operations is None and str(ag_info.get("status") or "").lower() == "active":
+                    # Preserve previously known active assignments when live operation lookup failed.
+                    active_wos = list(active_wos or ag_info.get("assigned_work_orders") or [])
                 ag_info["assigned_work_orders"] = list(active_wos)
                 if ag_low in ("claude", "architecture"):
                     ag_info["blockers"] = list(canonical_blockers)
@@ -823,9 +826,12 @@ def sync_tree_from_run_state(
                 if active_wos:
                     ag_info["status"] = "active"
                     ag_info["last_task"] = f"Executing {', '.join(active_wos)}"
-                elif ag_low in live_active_agents:
+                elif ag_low in live_active_agents or (
+                    live_operations is None and str(ag_info.get("status") or "").lower() == "active"
+                ):
                     ag_info["status"] = "active"
-                    ag_info["last_task"] = f"Executing in phase {phase_val}"
+                    if not str(ag_info.get("last_task") or "").startswith("Executing "):
+                        ag_info["last_task"] = f"Executing in phase {phase_val}"
                 elif ag_low in ("claude", "architecture") and arch_running:
                     ag_info["status"] = "active"
                     ag_info["last_task"] = f"Phase {phase_val}"

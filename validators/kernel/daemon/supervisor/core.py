@@ -1017,17 +1017,29 @@ class LifecycleSupervisor(
         state.error = f"Exceeded max advance steps ({max_steps})"
         return AdvanceResult.BLOCKED
 
-    def _live_manager_operations(self, state: RunState) -> list[dict[str, Any]]:
+    def _live_manager_operations(self, state: RunState) -> list[dict[str, Any]] | None:
         """Return active non-batch operations tracked by the session manager."""
         manager = getattr(self, "manager", None)
         if manager is None or not hasattr(manager, "list_operations"):
-            return []
+            return getattr(state, "_live_operations_snapshot", None)
         try:
             ops = manager.list_operations(state.session_id)
-        except Exception:
-            return []
+        except Exception as exc:
+            logger.warning(
+                "Failed to list live operations for session %s (run %s): %s; preserving last snapshot",
+                state.session_id,
+                getattr(state, "run_id", "?"),
+                exc,
+            )
+            return getattr(state, "_live_operations_snapshot", None)
         if not isinstance(ops, list):
-            return []
+            logger.warning(
+                "Invalid live operation listing (%s) for session %s (run %s); preserving last snapshot",
+                type(ops).__name__,
+                state.session_id,
+                getattr(state, "run_id", "?"),
+            )
+            return getattr(state, "_live_operations_snapshot", None)
         ignored = set(getattr(state, "ignored_operation_ids", []) or [])
         batch_id = getattr(state, "batch_operation_id", None)
         live: list[dict[str, Any]] = []
