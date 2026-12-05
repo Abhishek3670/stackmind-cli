@@ -1727,14 +1727,16 @@ class _RecoveryMixin:
         from validators.kernel.work_order_ops import reconcile_run_state_work_orders, scan_canonical_work_orders
 
         reg = scan_canonical_work_orders(ws)
-        if reg.duplicates:
-            dup_msg = "; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(reg.duplicates.items()))
+        if reg.duplicates or reg.mismatches:
+            conflict_parts = [f"{k}: {', '.join(v)}" for k, v in sorted(reg.duplicates.items())]
+            conflict_parts.extend(f"{k}: {', '.join(v)}" for k, v in sorted(reg.mismatches.items()))
+            conflict_msg = "; ".join(conflict_parts)
             state.recovery_decisions.append({
                 **record,
                 "applied": False,
-                "rejected_reason": f"duplicate work order records across buckets: {dup_msg}",
+                "rejected_reason": f"canonical work order registry conflict: {conflict_msg}",
             })
-            state.error = f"Duplicate work order IDs across buckets: {dup_msg}"
+            state.error = f"Canonical work order registry conflict: {conflict_msg}"
             state.exit_code = 3
             self._transition(state, Phase.WAITING_FOR_HUMAN)
             return AdvanceResult.WAITING_FOR_HUMAN, None

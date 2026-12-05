@@ -510,3 +510,123 @@ def test_clean_test_incident_replay(tmp_path: Path) -> None:
     assert tree["agents"]["gemma"]["assigned_work_orders"] == []
     recon = reconcile_run_state_work_orders(ws, state)
     assert recon["conflicts"] == []
+
+
+def test_authoring_batch_transaction_rolls_back_on_batch_record_or_index_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 1: failure writing INDEX.yaml or authoring-batches.json surfaces and rolls back all written files."""
+    ws = tmp_path / "ws_tx_full"
+    idx_file = ws / ".sync" / "work-orders" / "INDEX.yaml"
+    idx_file.parent.mkdir(parents=True, exist_ok=True)
+    orig_index_bytes = yaml.safe_dump({"schema_version": 1, "next_id": 1, "orders": []}).encode("utf-8")
+    idx_file.write_bytes(orig_index_bytes)
+
+    plan = """# Plan
+
+## Current Architecture
+Python utility project.
+
+## Milestones & Roadmap
+- [ ] Milestone 1: First Service (src/first.py)
+- [ ] Milestone 2: Second Service (src/second.py)
+"""
+    orig_write_text = Path.write_text
+
+    def _fail_batches_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self.name == "authoring-batches.json":
+            raise PermissionError("simulated read-only batches ledger")
+        return orig_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _fail_batches_write)
+    with pytest.raises(PermissionError, match="simulated read-only batches ledger"):
+        synthesize_child_work_orders(ws, plan)
+
+    # WOs, contracts, INDEX.yaml, and authoring-batches.json are all cleanly rolled back.
+    assert list((ws / ".sync" / "work-orders" / "ACTIVE").glob("*.yaml")) == []
+    assert list((ws / ".sync" / "contracts").glob("*.yaml")) == []
+    assert idx_file.read_bytes() == orig_index_bytes
+    assert not (ws / ".sync" / "runtime" / "authoring-batches.json").exists()
+
+    # Subsequent retry without the failure succeeds cleanly without duplicates.
+    monkeypatch.undo()
+    committed = synthesize_child_work_orders(ws, plan)
+    replayed = synthesize_child_work_orders(ws, plan)
+    assert [w["id"] for w in committed] == [w["id"] for w in replayed]
+
+
+def test_deliverable_path_normalizer_handles_parent_segments_and_windows_case(tmp_path: Path) -> None:
+    """Fix 2: shared path normalizer resolves ./.. and catches case-only Windows deliverable duplicates."""
+    import os
+    from validators.kernel.work_order_ops import normalize_deliverable_path
+
+    assert normalize_deliverable_path("./src/sub/../Task.py") == (
+        "src/task.py" if os.name == "nt" else "src/Task.py"
+    )
+    if os.name == "nt":
+        assert normalize_deliverable_path("src/Task.py") == normalize_deliverable_path("SRC\\sub\\../task.py")
+
+        ws = tmp_path / "ws_case"
+        _write_wo(ws, "COMPLETED", "WO-010", deliverable_path="src/Task.py")
+        plan_payload = {
+            "content": "# Plan\n\n## Current Architecture\nPython.\n\n## Milestones & Roadmap\n- [ ] Milestone 1: Task\n",
+            "metadata": {
+                "work_orders": [
+                    {
+                        "id": "WO-011",
+                        "title": "Case-different duplicate",
+                        "assigned_agents": ["codex"],
+                        "deliverable": {"type": "code", "description": "dup", "path": "./src/sub/../task.py"},
+                    }
+                ]
+            },
+        }
+        with pytest.raises(PlanValidationError, match="already owned"):
+            synthesize_child_work_orders(ws, plan_payload)
+
+
+def test_filename_id_mismatch_flagged_as_registry_conflict_and_halted(tmp_path: Path) -> None:
+    """Fix 3: ACTIVE/WO-001.yaml claiming id: WO-002 is not dispatchable and halts dispatch & recovery."""
+    ws = tmp_path / "ws_mismatch"
+    wo_path = ws / ".sync" / "work-orders" / "ACTIVE" / "WO-001.yaml"
+    wo_path.parent.mkdir(parents=True, exist_ok=True)
+    wo_path.write_text(
+        yaml.safe_dump({
+            "id": "WO-002",
+            "type": "FEATURE",
+            "title": "Mismatched ID",
+            "status": "ACTIVE",
+            "assigned_agents": ["codex"],
+            "dependencies": [],
+            "deliverable": {"type": "code", "path": "src/a.py"},
+        }),
+        encoding="utf-8",
+    )
+    _write_contract(ws, "WO-002")
+
+    reg = scan_canonical_work_orders(ws)
+    assert "WO-001" in reg.mismatches
+    assert not reg.is_dispatchable("WO-002")
+    assert not reg.is_dispatchable("WO-001")
+
+    mgr = MockSessionManager(ws)
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("run-mm", "Goal", ws, "sess-mm")
+    state.phase = Phase.DISPATCHING
+    state.worker_wo_ids = ["WO-002"]
+
+    res = sup.advance(state)
+    assert res == AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase == Phase.WAITING_FOR_HUMAN
+    assert "mismatch" in (state.error or "").lower()
+    assert mgr.list_operations("sess-mm") == []
+
+    # Recovery also halts deterministically without dispatching an LLM turn.
+    state.phase = Phase.ARCHITECT_RECOVERY_DECISION
+    state.recovery_wo_id = "WO-002"
+    state.error = None
+    res_rec = sup.advance(state)
+    assert res_rec == AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase == Phase.WAITING_FOR_HUMAN
+    assert "mismatch" in (state.error or "").lower()
+    assert mgr.list_operations("sess-mm") == []

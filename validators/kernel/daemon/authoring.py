@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import yaml
+
+logger = logging.getLogger("stackmind.authoring")
 
 from validators.harness.authoring_gate import AuthoringGate
 from validators.harness.plan import parse_plan, PlanStructure, TechStack, PlanValidationError, parse_tech_stack, PlanMilestone
@@ -1091,6 +1094,30 @@ def get_next_work_order_int(workspace: Path | str) -> int:
     return max_id + 1
 
 
+def _commit_authoring_transaction(commit_plan: list[tuple[Path, str]]) -> None:
+    """Write work orders, contracts, INDEX.yaml, and authoring-batches.json with full rollback on failure."""
+    backups: list[tuple[Path, bytes | None]] = []
+    seen_targets: set[Path] = set()
+    try:
+        for target_path, content in commit_plan:
+            if target_path not in seen_targets:
+                seen_targets.add(target_path)
+                backups.append((target_path, target_path.read_bytes() if target_path.exists() else None))
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(content, encoding="utf-8")
+    except Exception:
+        for orig_path, orig_bytes in reversed(backups):
+            try:
+                if orig_bytes is None:
+                    if orig_path.exists():
+                        orig_path.unlink()
+                else:
+                    orig_path.write_bytes(orig_bytes)
+            except Exception as rb_exc:
+                logger.error("Failed to roll back authoring transaction artifact %s: %s", orig_path, rb_exc)
+        raise
+
+
 def synthesize_child_work_orders(
     workspace: Path | str,
     plan: dict[str, Any] | str,
@@ -1172,14 +1199,20 @@ def synthesize_child_work_orders(
             f"Proposed plan expands to {len(proposed_wos)} work orders, exceeding fan-out limit {max_plan_wos}"
         )
 
-    from validators.kernel.work_order_ops import scan_canonical_work_orders
+    from validators.kernel.work_order_ops import (
+        _normalized_deliverables_for_data,
+        normalize_deliverable_path,
+        scan_canonical_work_orders,
+    )
 
     canon_reg = scan_canonical_work_orders(ws)
     plan_sig_payload = [
         (
             str(w.get("milestone_id") or "").strip(),
             str(w.get("title") or "").strip(),
-            str((w.get("deliverable") or {}).get("path") if isinstance(w.get("deliverable"), dict) else (w.get("deliverable") or "")).replace("\\", "/").strip().lstrip("./"),
+            normalize_deliverable_path(
+                (w.get("deliverable") or {}).get("path") if isinstance(w.get("deliverable"), dict) else (w.get("deliverable") or "")
+            ),
         )
         for w in proposed_wos
     ]
@@ -1425,7 +1458,6 @@ def synthesize_child_work_orders(
         wo_yaml = yaml.safe_dump(wo_rec, sort_keys=False)
         contract_yaml = yaml.safe_dump(contract_rec, sort_keys=False)
 
-        norm_dp = str(deliv.get("path") or "").replace("\\", "/").strip().lstrip("./")
         wo_type_upper = str(wo_rec.get("type") or wo.get("type") or "").upper()
         is_val_wo = (
             wo_type_upper in ("VALIDATION", "QA")
@@ -1438,7 +1470,7 @@ def synthesize_child_work_orders(
                 raise PlanValidationError(
                     f"Plan contains {validation_wo_count} validation work orders, exceeding limit {max_validation_wos}"
                 )
-        if norm_dp:
+        for norm_dp in _normalized_deliverables_for_data(wo_rec):
             if norm_dp in seen_batch_deliverables and seen_batch_deliverables[norm_dp] != wo_id:
                 raise PlanValidationError(
                     f"Duplicate deliverable '{norm_dp}' claimed by both {seen_batch_deliverables[norm_dp]} and {wo_id}"
@@ -1469,12 +1501,7 @@ def synthesize_child_work_orders(
         staged_writes.append((contracts_dir / f"{wo_id}.yaml", contract_yaml))
         created_records.append(wo_rec)
 
-    # Commit all validated work orders & contracts atomically after the entire batch succeeds.
-    for target_path, raw_yaml in staged_writes:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(raw_yaml, encoding="utf-8")
-
-    # 3. Update .sync/work-orders/INDEX.yaml
+    # 3. Prepare .sync/work-orders/INDEX.yaml and authoring-batches.json before committing anything
     index_path = ws / ".sync" / "work-orders" / "INDEX.yaml"
     index_data: dict[str, Any] = {"schema_version": 1, "next_id": len(created_records) + 1, "orders": []}
     if index_path.exists():
@@ -1517,23 +1544,22 @@ def synthesize_child_work_orders(
             if m:
                 max_id_num = max(max_id_num, int(m.group(1)))
     index_data["next_id"] = max_id_num + 1
-    post_reg = scan_canonical_work_orders(ws)
-    index_data["total_active"] = post_reg.bucket_counts["ACTIVE"]
-    index_data["total_completed"] = post_reg.bucket_counts["COMPLETED"]
-    index_data["total_blocked"] = post_reg.bucket_counts["BLOCKED"]
+    active_after = set(canon_reg.active_ids) | {str(r["id"]) for r in created_records}
+    index_data["total_active"] = len(active_after)
+    index_data["total_completed"] = canon_reg.bucket_counts["COMPLETED"]
+    index_data["total_blocked"] = canon_reg.bucket_counts["BLOCKED"]
 
-    index_path.parent.mkdir(parents=True, exist_ok=True)
-    index_path.write_text(yaml.safe_dump(index_data, sort_keys=False), encoding="utf-8")
+    index_yaml = yaml.safe_dump(index_data, sort_keys=False)
+    batches_data[plan_key] = {
+        "wo_ids": [str(r["id"]) for r in created_records],
+        "committed_at": _now(),
+    }
+    batches_json = json.dumps(batches_data, indent=2)
 
-    try:
-        batches_file.parent.mkdir(parents=True, exist_ok=True)
-        batches_data[plan_key] = {
-            "wo_ids": [str(r["id"]) for r in created_records],
-            "committed_at": _now(),
-        }
-        batches_file.write_text(json.dumps(batches_data, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    # Commit work orders, contracts, INDEX.yaml, and authoring-batches.json as one recoverable transaction.
+    _commit_authoring_transaction(
+        [*staged_writes, (index_path, index_yaml), (batches_file, batches_json)]
+    )
 
     # 4. Update .sync/runtime/TREE.yaml
     tree_path = ws / ".sync" / "runtime" / "TREE.yaml"

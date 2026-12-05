@@ -725,6 +725,9 @@ def validate_projection_invariants(
     if reg.duplicates:
         dup_desc = {k: sorted(v) for k, v in sorted(reg.duplicates.items())}
         violations.append(f"cross_bucket_duplicates:{dup_desc}")
+    if getattr(reg, "mismatches", None):
+        mm_desc = {k: list(v) for k, v in sorted(reg.mismatches.items())}
+        violations.append(f"filename_id_mismatches:{mm_desc}")
 
     agents_sec = tree_dict.get("agents") or {}
     if isinstance(agents_sec, dict):

@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -1452,19 +1453,34 @@ def block_work_order_timeout(
     return ref.path
 
 
+def normalize_deliverable_path(raw: Any) -> str:
+    """Normalize a deliverable path safely (resolving ./.. and applying host case rules)."""
+    text = str(raw or "").replace("\\", "/").strip()
+    if not text:
+        return ""
+    if text.startswith("/"):
+        text = text.lstrip("/")
+    norm = posixpath.normpath(text)
+    if norm in ("", "."):
+        return ""
+    return os.path.normcase(norm).replace("\\", "/")
+
+
 def _normalized_deliverables_for_data(data: dict[str, Any]) -> tuple[str, ...]:
     paths: list[str] = []
     deliv = data.get("deliverable")
     if isinstance(deliv, dict) and deliv.get("path"):
-        p = str(deliv["path"]).replace("\\", "/").strip().lstrip("./")
+        p = normalize_deliverable_path(deliv["path"])
         if p:
             paths.append(p)
     elif isinstance(deliv, str) and deliv.strip():
-        paths.append(deliv.replace("\\", "/").strip().lstrip("./"))
+        p = normalize_deliverable_path(deliv)
+        if p:
+            paths.append(p)
     for extra in data.get("deliverables") or ():
         raw_p = extra.get("path") if isinstance(extra, dict) else extra
         if raw_p:
-            p = str(raw_p).replace("\\", "/").strip().lstrip("./")
+            p = normalize_deliverable_path(raw_p)
             if p and p not in paths:
                 paths.append(p)
     return tuple(paths)
@@ -1479,6 +1495,7 @@ class CanonicalWorkOrderRegistry:
     bucket_counts: dict[str, int]
     deliverable_owners: dict[str, tuple[str, ...]]
     contracts: frozenset[str]
+    mismatches: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def all_ids(self) -> frozenset[str]:
@@ -1511,7 +1528,12 @@ class CanonicalWorkOrderRegistry:
         return self.status_of(wo_id) in ("COMPLETED", "CANCELLED")
 
     def is_dispatchable(self, wo_id: str) -> bool:
-        return self.status_of(wo_id) == "ACTIVE" and wo_id in self.contracts and wo_id not in self.duplicates
+        return (
+            self.status_of(wo_id) == "ACTIVE"
+            and wo_id in self.contracts
+            and wo_id not in self.duplicates
+            and wo_id not in self.mismatches
+        )
 
 
 def scan_canonical_work_orders(root: Path | str) -> CanonicalWorkOrderRegistry:
@@ -1521,39 +1543,50 @@ def scan_canonical_work_orders(root: Path | str) -> CanonicalWorkOrderRegistry:
     seen_paths: dict[str, list[tuple[str, Path, WorkOrderRef | None]]] = {}
     bucket_counts = {b: 0 for b in ALL_WORK_ORDER_BUCKETS}
     deliverable_map: dict[str, list[str]] = {}
+    mismatch_map: dict[str, list[str]] = {}
 
     for bucket in ALL_WORK_ORDER_BUCKETS:
         b_dir = wo_root / bucket
         if not b_dir.is_dir():
             continue
         for wo_file in sorted(b_dir.glob("*.yaml")):
-            wo_id = wo_file.stem
+            stem_id = wo_file.stem
+            wo_id = stem_id
             bucket_counts[bucket] += 1
             ref: WorkOrderRef | None = None
+            mismatched = False
             try:
                 raw = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    wo_id = str(raw.get("id") or wo_file.stem)
-                    revision = raw.get("revision", 1)
-                    if not isinstance(revision, int) or revision < 1:
-                        revision = 1
-                    deps = tuple(str(d) for d in (raw.get("dependencies") or []) if d)
-                    ref = WorkOrderRef(
-                        wo_id=wo_id,
-                        bucket=bucket,
-                        revision=revision,
-                        dependencies=deps,
-                        data=dict(raw),
-                        path=wo_file,
-                    )
-                    if bucket in ("ACTIVE", "BLOCKED", "COMPLETED"):
-                        for dp in _normalized_deliverables_for_data(raw):
-                            deliverable_map.setdefault(dp, [])
-                            if wo_id not in deliverable_map[dp]:
-                                deliverable_map[dp].append(wo_id)
+                    raw_id_val = str(raw.get("id") or "").strip()
+                    if raw_id_val and raw_id_val != stem_id:
+                        mismatched = True
+                        mismatch_map.setdefault(stem_id, []).append(
+                            f"{bucket}:{wo_file} declares id={raw_id_val!r} != filename={stem_id!r}"
+                        )
+                    else:
+                        wo_id = raw_id_val or stem_id
+                        revision = raw.get("revision", 1)
+                        if not isinstance(revision, int) or revision < 1:
+                            revision = 1
+                        deps = tuple(str(d) for d in (raw.get("dependencies") or []) if d)
+                        ref = WorkOrderRef(
+                            wo_id=wo_id,
+                            bucket=bucket,
+                            revision=revision,
+                            dependencies=deps,
+                            data=dict(raw),
+                            path=wo_file,
+                        )
+                        if bucket in ("ACTIVE", "BLOCKED", "COMPLETED"):
+                            for dp in _normalized_deliverables_for_data(raw):
+                                deliverable_map.setdefault(dp, [])
+                                if wo_id not in deliverable_map[dp]:
+                                    deliverable_map[dp].append(wo_id)
             except Exception as exc:
                 logger.warning("Failed to parse work order %s in %s: %s", wo_file, bucket, exc)
-            seen_paths.setdefault(wo_id, []).append((bucket, wo_file, ref))
+            if not mismatched:
+                seen_paths.setdefault(wo_id, []).append((bucket, wo_file, ref))
 
     records: dict[str, WorkOrderRef] = {}
     duplicates: dict[str, tuple[str, ...]] = {}
@@ -1573,6 +1606,7 @@ def scan_canonical_work_orders(root: Path | str) -> CanonicalWorkOrderRegistry:
         bucket_counts=bucket_counts,
         deliverable_owners={k: tuple(v) for k, v in deliverable_map.items()},
         contracts=contracts,
+        mismatches={k: tuple(v) for k, v in mismatch_map.items()},
     )
 
 
@@ -1586,6 +1620,9 @@ def reconcile_run_state_work_orders(ws: Path | str, state: Any) -> dict[str, Any
 
     for dup_id, paths in sorted(reg.duplicates.items()):
         conflicts.append(f"Duplicate work order {dup_id} across buckets: {', '.join(paths)}")
+    for stem_id, msgs in sorted(reg.mismatches.items()):
+        for msg in msgs:
+            conflicts.append(f"Work order filename/ID mismatch ({stem_id}): {msg}")
 
     # Map which canonical ACTIVE/BLOCKED work orders depend on each ID
     active_dependents: dict[str, list[str]] = {}
@@ -1618,6 +1655,7 @@ def reconcile_run_state_work_orders(ws: Path | str, state: Any) -> dict[str, Any
     has_wo_store = bool(
         reg.records
         or reg.duplicates
+        or reg.mismatches
         or reg.contracts
         or (root / ".sync" / "runtime" / "authoring-batches.json").is_file()
     )
@@ -1719,6 +1757,7 @@ __all__ = [
     "load_work_order",
     "mark_dependents_stale",
     "new_operation_id",
+    "normalize_deliverable_path",
     "prune_journal",
     "read_audit",
     "record_pending",
