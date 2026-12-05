@@ -7,6 +7,9 @@ both tool-using cloud models and conversational local models (Ollama, vLLM).
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1163,6 +1166,43 @@ def synthesize_child_work_orders(
     if not proposed_wos:
         raise ValueError("Cannot synthesize child work orders: no milestones or tasks could be parsed from plan")
 
+    max_plan_wos = int(os.environ.get("STACKMIND_MAX_PLAN_WOS", 20))
+    if len(proposed_wos) > max_plan_wos:
+        raise PlanValidationError(
+            f"Proposed plan expands to {len(proposed_wos)} work orders, exceeding fan-out limit {max_plan_wos}"
+        )
+
+    from validators.kernel.work_order_ops import scan_canonical_work_orders
+
+    canon_reg = scan_canonical_work_orders(ws)
+    plan_sig_payload = [
+        (
+            str(w.get("milestone_id") or "").strip(),
+            str(w.get("title") or "").strip(),
+            str((w.get("deliverable") or {}).get("path") if isinstance(w.get("deliverable"), dict) else (w.get("deliverable") or "")).replace("\\", "/").strip().lstrip("./"),
+        )
+        for w in proposed_wos
+    ]
+    plan_key = hashlib.sha256(
+        json.dumps({"plan": plan_raw_text.strip(), "wos": plan_sig_payload}, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:24]
+    batches_file = ws / ".sync" / "runtime" / "authoring-batches.json"
+    batches_data: dict[str, Any] = {}
+    if batches_file.is_file():
+        try:
+            loaded_batches = json.loads(batches_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_batches, dict):
+                batches_data = loaded_batches
+        except Exception:
+            batches_data = {}
+    if plan_key in batches_data:
+        prev_ids = [str(x) for x in (batches_data[plan_key].get("wo_ids") or [])]
+        if prev_ids and all(
+            canon_reg.has_canonical_record(wid) and canon_reg.status_of(wid) != "CANCELLED"
+            for wid in prev_ids
+        ):
+            return [dict(canon_reg.records[wid].data) for wid in prev_ids]
+
     # Anti-collision check: detect genuine collisions against completed/blocked work orders
     # or active work orders belonging to unrelated milestones/tasks.
     # If an active work order matches the milestone (authored by architect in batch write), adopt it without renumbering!
@@ -1216,8 +1256,12 @@ def synthesize_child_work_orders(
         )
 
     created_records: list[dict[str, Any]] = []
+    staged_writes: list[tuple[Path, str]] = []
+    seen_batch_deliverables: dict[str, str] = {}
+    validation_wo_count = 0
+    max_validation_wos = int(os.environ.get("STACKMIND_MAX_VALIDATION_WOS", 4))
 
-    # 2. Validate and write each Work Order and Contract
+    # 2. Validate and stage each Work Order and Contract before touching disk (transactional commit)
     for wo in proposed_wos:
         wo_id = str(wo.get("id"))
         if not re.match(r"^WO-[0-9]{3}$", wo_id):
@@ -1381,6 +1425,34 @@ def synthesize_child_work_orders(
         wo_yaml = yaml.safe_dump(wo_rec, sort_keys=False)
         contract_yaml = yaml.safe_dump(contract_rec, sort_keys=False)
 
+        norm_dp = str(deliv.get("path") or "").replace("\\", "/").strip().lstrip("./")
+        wo_type_upper = str(wo_rec.get("type") or wo.get("type") or "").upper()
+        is_val_wo = (
+            wo_type_upper in ("VALIDATION", "QA")
+            or str(wo.get("type") or "").upper() in ("VALIDATION", "QA")
+            or str(deliv.get("type") or "").lower() == "test"
+        )
+        if is_val_wo:
+            validation_wo_count += 1
+            if validation_wo_count > max_validation_wos:
+                raise PlanValidationError(
+                    f"Plan contains {validation_wo_count} validation work orders, exceeding limit {max_validation_wos}"
+                )
+        if norm_dp:
+            if norm_dp in seen_batch_deliverables and seen_batch_deliverables[norm_dp] != wo_id:
+                raise PlanValidationError(
+                    f"Duplicate deliverable '{norm_dp}' claimed by both {seen_batch_deliverables[norm_dp]} and {wo_id}"
+                )
+            seen_batch_deliverables[norm_dp] = wo_id
+            existing_owners = [
+                oid for oid in canon_reg.deliverable_owners.get(norm_dp, ())
+                if oid != wo_id and oid != str(wo.get("supersedes") or wo.get("replaces") or "")
+            ]
+            if existing_owners and not wo.get("supersedes") and not wo.get("replaces"):
+                raise PlanValidationError(
+                    f"Deliverable '{norm_dp}' for {wo_id} is already owned by existing work order(s): {', '.join(existing_owners)}"
+                )
+
         rel_wo_path = f".sync/work-orders/ACTIVE/{wo_id}.yaml"
         rel_contract_path = f".sync/contracts/{wo_id}.yaml"
 
@@ -1393,10 +1465,14 @@ def synthesize_child_work_orders(
         if not contract_dec.passed:
             raise ValueError(f"Synthesized contract for '{wo_id}' failed authoring gate: {contract_dec.summary}")
 
-        # Write to disk
-        (active_dir / f"{wo_id}.yaml").write_text(wo_yaml, encoding="utf-8")
-        (contracts_dir / f"{wo_id}.yaml").write_text(contract_yaml, encoding="utf-8")
+        staged_writes.append((active_dir / f"{wo_id}.yaml", wo_yaml))
+        staged_writes.append((contracts_dir / f"{wo_id}.yaml", contract_yaml))
         created_records.append(wo_rec)
+
+    # Commit all validated work orders & contracts atomically after the entire batch succeeds.
+    for target_path, raw_yaml in staged_writes:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(raw_yaml, encoding="utf-8")
 
     # 3. Update .sync/work-orders/INDEX.yaml
     index_path = ws / ".sync" / "work-orders" / "INDEX.yaml"
@@ -1441,9 +1517,23 @@ def synthesize_child_work_orders(
             if m:
                 max_id_num = max(max_id_num, int(m.group(1)))
     index_data["next_id"] = max_id_num + 1
+    post_reg = scan_canonical_work_orders(ws)
+    index_data["total_active"] = post_reg.bucket_counts["ACTIVE"]
+    index_data["total_completed"] = post_reg.bucket_counts["COMPLETED"]
+    index_data["total_blocked"] = post_reg.bucket_counts["BLOCKED"]
 
     index_path.parent.mkdir(parents=True, exist_ok=True)
     index_path.write_text(yaml.safe_dump(index_data, sort_keys=False), encoding="utf-8")
+
+    try:
+        batches_file.parent.mkdir(parents=True, exist_ok=True)
+        batches_data[plan_key] = {
+            "wo_ids": [str(r["id"]) for r in created_records],
+            "committed_at": _now(),
+        }
+        batches_file.write_text(json.dumps(batches_data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
     # 4. Update .sync/runtime/TREE.yaml
     tree_path = ws / ".sync" / "runtime" / "TREE.yaml"

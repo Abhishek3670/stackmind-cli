@@ -562,6 +562,16 @@ class _PhasesMixin:
         if not state.worker_wo_ids:
             self._discover_worker_wos(state)
 
+        from validators.kernel.work_order_ops import reconcile_run_state_work_orders
+
+        recon = reconcile_run_state_work_orders(ws, state)
+        if recon["conflicts"]:
+            state.error = "; ".join(recon["conflicts"])
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+        reg = recon["registry"]
+
         if state.published_wo_ids:
             for wid in state.worker_wo_ids:
                 if wid not in state.published_wo_ids:
@@ -581,8 +591,15 @@ class _PhasesMixin:
         # INVALID is routed to authorized repair, WAITING is recorded and held.
         eligible_wos = []
         invalid_dependencies: list[tuple[str, Any]] = []
+        contracts_enforced = bool(reg.contracts) or (ws / ".sync" / "contracts").is_dir()
         for wo_id in state.worker_wo_ids:
             if wo_id in superseded:
+                continue
+            if reg.is_terminal(wo_id) or wo_id in reg.duplicates:
+                continue
+            if reg.has_canonical_record(wo_id) and reg.status_of(wo_id) != "ACTIVE":
+                continue
+            if contracts_enforced and not reg.is_dispatchable(wo_id):
                 continue
             if published and wo_id not in published:
                 continue  # pending authoring revision — not publishable yet

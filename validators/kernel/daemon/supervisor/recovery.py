@@ -617,7 +617,44 @@ class _RecoveryMixin:
         infers a decision on the Architect's behalf.
         """
         ws = Path(state.workspace)
+        from validators.kernel.work_order_ops import reconcile_run_state_work_orders
+
+        recon = reconcile_run_state_work_orders(ws, state)
+        if recon["conflicts"]:
+            state.error = "; ".join(recon["conflicts"])
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+        reg = recon["registry"]
+
         wo_id = state.recovery_wo_id
+        # Target removed as orphan or closed as terminal during deterministic reconciliation:
+        # advance without touching terminal records or invoking an LLM recovery turn.
+        if not wo_id and (recon["removed_orphans"] or recon["terminal_synced"]):
+            state.error = None
+            dest = resolve_next_execution_phase(state)
+            self._transition(state, dest, authorized_override=True)
+            return AdvanceResult.TRANSITIONED
+
+        has_wo_store = bool(
+            reg.records
+            or reg.duplicates
+            or reg.contracts
+            or (ws / ".sync" / "runtime" / "authoring-batches.json").is_file()
+        )
+        if wo_id and not str(wo_id).startswith(("PLAN_DEV_", "WO-000")):
+            if reg.is_terminal(str(wo_id)) or (has_wo_store and not reg.has_canonical_record(str(wo_id))):
+                if reg.status_of(str(wo_id)) == "COMPLETED" and str(wo_id) not in state.completed_wo_ids:
+                    state.completed_wo_ids.append(str(wo_id))
+                elif reg.status_of(str(wo_id)) == "CANCELLED" and str(wo_id) not in state.superseded_wo_ids:
+                    state.superseded_wo_ids.append(str(wo_id))
+                self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
+                state.recovery_wo_id = None
+                state.recovery_decision_operation_id = None
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED
+
         attempts = state.recovery_attempts.get(str(wo_id), 0)
         if attempts >= state.max_retries:
             state.error = (
@@ -629,6 +666,32 @@ class _RecoveryMixin:
             return AdvanceResult.WAITING_FOR_HUMAN
 
         self._current_recovery_failure_code = (state.worker_blockers.get(str(wo_id)) or {}).get("failure_code")
+
+        # Deterministic policy pre-route before dispatching an Architect LLM turn:
+        # halt immediately on repeated identical evidence or non-retryable human/budget gates.
+        if wo_id and not state.recovery_decision_operation_id:
+            from .attempts import classify_failure
+
+            ev = state.worker_blockers.get(str(wo_id)) or {}
+            f_code = ev.get("failure_code")
+            f_class = classify_failure(f_code)
+            ev_key = self._recovery_evidence_digest(state, ws, str(wo_id), f_code, ev)
+            already_tried = any(
+                isinstance(entry, dict)
+                and entry.get("applied") is True
+                and entry.get("evidence_key") == ev_key
+                for entry in state.recovery_decisions
+            )
+            if already_tried or f_class in (FailureClass.HUMAN_APPROVAL_WAIT, FailureClass.BUDGET_EXHAUSTED) or (
+                str(f_code or "").upper() == "NO_PROGRESS_LOOP" and attempts >= 1
+            ):
+                state.error = (
+                    f"Deterministic policy halt for {wo_id} ({f_code or f_class.value}): "
+                    "non-retryable or repeated failure evidence requires human review"
+                )
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN
 
         if state.recovery_decision_operation_id:
             op = self._get_operation(state.recovery_decision_operation_id)
@@ -1661,6 +1724,94 @@ class _RecoveryMixin:
         }
 
         completed_wo_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
+        from validators.kernel.work_order_ops import reconcile_run_state_work_orders, scan_canonical_work_orders
+
+        reg = scan_canonical_work_orders(ws)
+        if reg.duplicates:
+            dup_msg = "; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(reg.duplicates.items()))
+            state.recovery_decisions.append({
+                **record,
+                "applied": False,
+                "rejected_reason": f"duplicate work order records across buckets: {dup_msg}",
+            })
+            state.error = f"Duplicate work order IDs across buckets: {dup_msg}"
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN, None
+
+        has_wo_store = bool(
+            reg.records
+            or reg.duplicates
+            or reg.contracts
+            or (ws / ".sync" / "runtime" / "authoring-batches.json").is_file()
+        )
+        if not str(wo_id).startswith(("PLAN_DEV_", "WO-000")):
+            if reg.is_terminal(str(wo_id)):
+                state.recovery_decisions.append({
+                    **record,
+                    "applied": False,
+                    "rejected_reason": f"target {wo_id} is terminal ({reg.status_of(str(wo_id))})",
+                })
+                reconcile_run_state_work_orders(ws, state)
+                state.repair_context = {}
+                state.recovery_wo_id = None
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED, None
+            if has_wo_store and not reg.has_canonical_record(str(wo_id)):
+                recon = reconcile_run_state_work_orders(ws, state)
+                state.recovery_decisions.append({
+                    **record,
+                    "applied": False,
+                    "rejected_reason": f"phantom target {wo_id} has no canonical work order record",
+                })
+                state.repair_context = {}
+                if recon["conflicts"]:
+                    state.error = "; ".join(recon["conflicts"])
+                    state.exit_code = 3
+                    self._transition(state, Phase.WAITING_FOR_HUMAN)
+                    return AdvanceResult.WAITING_FOR_HUMAN, None
+                state.recovery_wo_id = None
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED, None
+
+        # Enforce fan-out bounds, run-wide expansion cap, and recursive-validation guard
+        max_fanout = int(os.environ.get("STACKMIND_MAX_RECOVERY_FANOUT", 3))
+        max_expansions = int(os.environ.get("STACKMIND_MAX_RUN_EXPANSIONS", max(3, state.max_retries)))
+        expansion_actions = ("add_work_order", "decompose_work_orders", "split_work_order", "create_dependency_work_order")
+        if action in expansion_actions:
+            prior_expansions = sum(
+                1 for d in state.recovery_decisions
+                if isinstance(d, dict) and d.get("applied") is True and d.get("action") in expansion_actions
+            )
+            if prior_expansions >= max_expansions:
+                state.recovery_decisions.append({
+                    **record, "applied": False,
+                    "rejected_reason": f"run-wide recovery expansion limit reached ({prior_expansions}/{max_expansions})",
+                })
+                state.error = f"Recovery expansion budget exhausted ({prior_expansions}/{max_expansions}) on {wo_id}"
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN, None
+
+            proposed_children = list(decision.get("replacement_work_orders") or decision.get("new_work_orders") or [])
+            if len(proposed_children) > max_fanout:
+                state.recovery_decisions.append({
+                    **record, "applied": False,
+                    "rejected_reason": f"expansion fan-out {len(proposed_children)} exceeds limit {max_fanout}",
+                })
+                return None, f"{action} requested {len(proposed_children)} work orders, exceeding fan-out limit {max_fanout}"
+
+            parent_ref = reg.records.get(str(wo_id))
+            parent_type = str(parent_ref.data.get("type") or "").upper() if parent_ref else ""
+            if parent_type in ("VALIDATION", "QA") and not decision.get("allow_validation_split"):
+                state.recovery_decisions.append({
+                    **record, "applied": False,
+                    "rejected_reason": "validation work order cannot recursively spawn additional validation/child work orders",
+                })
+                return None, f"{action} rejected: validation work order {wo_id} cannot recursively spawn child work orders"
+
         repeatable_actions = (
             "architect_fix",
             "resolve_blocker",
@@ -2032,6 +2183,25 @@ class _RecoveryMixin:
         self, state: RunState, ws: Path, record: dict[str, Any],
     ) -> tuple[AdvanceResult | None, str | None]:
         """Route a recovery application into the bounded ARCHITECT_REPAIR turn."""
+        target_wo = str(state.repair_context.get("work_order") or "")
+        action_name = str(state.repair_context.get("action") or record.get("action") or "")
+        if target_wo and not target_wo.startswith(("PLAN_DEV_", "WO-000")):
+            from validators.kernel.work_order_ops import scan_canonical_work_orders
+
+            reg = scan_canonical_work_orders(ws)
+            status = reg.status_of(target_wo)
+            has_canonical = bool(reg.records or reg.duplicates or reg.contracts)
+            if reg.is_terminal(target_wo) or (
+                action_name not in ("split_work_order", "create_dependency_work_order")
+                and has_canonical
+                and status not in ("ACTIVE", "BLOCKED")
+            ):
+                state.error = (
+                    f"Refusing ARCHITECT_REPAIR for non-active target {target_wo} (bucket status={status!r})"
+                )
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN, None
         state.authoring_repair_attempts = 0
         # Deterministic bookkeeping: place/extend the transitional
         # repair-authorization contract so the repair turn passes pre-execution

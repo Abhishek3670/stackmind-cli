@@ -1040,6 +1040,7 @@ class LifecycleSupervisor(
         try:
             ops = manager.list_operations(state.session_id)
         except Exception as exc:
+            setattr(state, "_live_operations_lookup_error", str(exc) or type(exc).__name__)
             logger.warning(
                 "Failed to list live operations for session %s (run %s): %s; preserving last snapshot",
                 state.session_id,
@@ -1048,6 +1049,7 @@ class LifecycleSupervisor(
             )
             return getattr(state, "_live_operations_snapshot", None)
         if not isinstance(ops, list):
+            setattr(state, "_live_operations_lookup_error", f"invalid_response:{type(ops).__name__}")
             logger.warning(
                 "Invalid live operation listing (%s) for session %s (run %s); preserving last snapshot",
                 type(ops).__name__,
@@ -1068,7 +1070,21 @@ class LifecycleSupervisor(
                 continue
             live.append(op)
         setattr(state, "_live_operations_snapshot", [dict(op) for op in live])
+        setattr(state, "_live_operations_snapshot_at", time.monotonic())
+        setattr(state, "_live_operations_lookup_error", None)
         return live
+
+    @staticmethod
+    def _live_operation_freshness(state: Any) -> tuple[float | None, str | None]:
+        """Return (snapshot_age_seconds, lookup_error) for bounded TREE freshness checks."""
+        snapshot_at = getattr(state, "_live_operations_snapshot_at", None)
+        snapshot_age = (
+            max(0.0, time.monotonic() - float(snapshot_at))
+            if isinstance(snapshot_at, (int, float))
+            else None
+        )
+        lookup_error = getattr(state, "_live_operations_lookup_error", None)
+        return snapshot_age, (str(lookup_error) if lookup_error else None)
 
     def sync_tree_state(self, state: RunState) -> bool:
         """Project RunState plus live manager operations onto workspace TREE.yaml."""
@@ -1076,10 +1092,14 @@ class LifecycleSupervisor(
             return True
         from .release import sync_tree_from_run_state
 
+        live_ops = self._live_manager_operations(state)
+        snapshot_age, lookup_error = self._live_operation_freshness(state)
         return sync_tree_from_run_state(
             state.workspace,
             state,
-            live_operations=self._live_manager_operations(state),
+            live_operations=live_ops,
+            snapshot_age_seconds=snapshot_age,
+            lookup_error=lookup_error,
         )
 
     def _transition(
@@ -1332,10 +1352,13 @@ class LifecycleSupervisor(
                 else:
                     from .release import sync_tree_from_run_state
 
+                    snapshot_age, lookup_error = LifecycleSupervisor._live_operation_freshness(state)
                     sync_tree_from_run_state(
                         ws,
                         state,
                         live_operations=getattr(state, "_live_operations_snapshot", None),
+                        snapshot_age_seconds=snapshot_age,
+                        lookup_error=lookup_error,
                     )
                 return path
 
