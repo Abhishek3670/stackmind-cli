@@ -633,7 +633,11 @@ def test_filename_id_mismatch_flagged_as_registry_conflict_and_halted(tmp_path: 
 
 
 def test_idempotency_key_invalidates_when_work_order_metadata_changes(tmp_path: Path) -> None:
-    """Changed dependencies, agent, acceptance criteria, or extra deliverables miss idempotency cache."""
+    """Changing any single execution/verification field invalidates the key without changing supersedes."""
+    import json
+    from validators.kernel.daemon.authoring import _normalize_wo_batch_signature
+    from validators.kernel.work_order_ops import normalize_deliverable_path
+
     ws = tmp_path / "ws_meta_change"
     plan_md = "# Plan\n\n## Current Architecture\nPython.\n\n## Milestones & Roadmap\n- [ ] Milestone 1: Feature\n"
     base_wo: dict[str, Any] = {
@@ -647,34 +651,46 @@ def test_idempotency_key_invalidates_when_work_order_metadata_changes(tmp_path: 
     first = synthesize_child_work_orders(ws, {"content": plan_md, "metadata": {"work_orders": [dict(base_wo)]}})
     assert first[0]["assigned_agents"] == ["codex"]
 
-    # Identical payload (even with a different generated id) hits cache and returns same WO.
+    batches_path = ws / ".sync" / "runtime" / "authoring-batches.json"
+    batches = json.loads(batches_path.read_text(encoding="utf-8"))
+    assert len(batches) == 1
+
+    # Identical payload (even with a different generated id) hits cache without adding a new batch key.
     retry_same = synthesize_child_work_orders(
         ws,
         {"content": plan_md, "metadata": {"work_orders": [{**base_wo, "id": "WO-099"}]}},
     )
     assert [w["id"] for w in retry_same] == [w["id"] for w in first]
+    assert len(json.loads(batches_path.read_text(encoding="utf-8"))) == 1
 
-    # Changed execution/verification fields with identical plan text + title + primary deliverable miss cache.
-    variants = (
+    # Direct signature check: stable on id-only change, distinct on every isolated metadata field.
+    base_sig = _normalize_wo_batch_signature([base_wo], normalize_deliverable_path)
+    assert _normalize_wo_batch_signature([{**base_wo, "id": "WO-099"}], normalize_deliverable_path) == base_sig
+
+    isolated_overrides = (
         {"dependencies": ["WO-000"]},
         {"assigned_agents": ["gemini"]},
         {"acceptance_criteria": ["passes unit AND integration tests"]},
         {"deliverables": [{"type": "test", "path": "tests/test_feat.py"}]},
+        {"priority": "P0"},
+        {"description": "Updated verification criteria description"},
     )
-    seen_ids = {first[0]["id"]}
-    for idx, overrides in enumerate(variants, start=10):
-        updated_wo = {
-            **base_wo,
-            "id": f"WO-0{idx}",
-            "supersedes": first[0]["id"],
-            **overrides,
-        }
-        res = synthesize_child_work_orders(ws, {"content": plan_md, "metadata": {"work_orders": [updated_wo]}})
-        assert res[0]["id"] not in seen_ids
-        seen_ids.add(res[0]["id"])
-        if "dependencies" in overrides:
-            assert res[0]["dependencies"] == overrides["dependencies"]
-        if "assigned_agents" in overrides:
-            assert res[0]["assigned_agents"] == overrides["assigned_agents"]
-        if "deliverables" in overrides:
-            assert res[0]["deliverables"] == overrides["deliverables"]
+    for override in isolated_overrides:
+        assert _normalize_wo_batch_signature([{**base_wo, **override}], normalize_deliverable_path) != base_sig
+
+    # End-to-end cache invalidation for each single-field change (no extra fields like supersedes added).
+    expected_keys = 1
+    for override in isolated_overrides[:4]:
+        res = synthesize_child_work_orders(
+            ws,
+            {"content": plan_md, "metadata": {"work_orders": [{**base_wo, **override}]}},
+        )
+        batches_after = json.loads(batches_path.read_text(encoding="utf-8"))
+        expected_keys += 1
+        assert len(batches_after) == expected_keys
+        if "dependencies" in override:
+            assert res[0]["dependencies"] == override["dependencies"]
+        if "assigned_agents" in override:
+            assert res[0]["assigned_agents"] == override["assigned_agents"]
+        if "deliverables" in override:
+            assert res[0]["deliverables"] == override["deliverables"]
