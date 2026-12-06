@@ -1094,6 +1094,58 @@ def get_next_work_order_int(workspace: Path | str) -> int:
     return max_id + 1
 
 
+def _normalize_wo_batch_signature(
+    proposed_wos: list[dict[str, Any]],
+    normalize_path_fn: Any,
+    *,
+    include_priority: bool = True,
+) -> list[dict[str, Any]]:
+    """Build a canonical fingerprint over execution/verification fields, excluding unstable IDs."""
+    slot_map = {
+        str(w.get("id")).strip(): f"__slot_{idx}"
+        for idx, w in enumerate(proposed_wos)
+        if isinstance(w, dict) and w.get("id")
+    }
+    skip_keys = {"id", "created", "updated", "status"}
+    if not include_priority:
+        # Markdown auto-decomposition assigns P0 only when start_idx == 1, which flips on retry.
+        skip_keys.add("priority")
+    signature: list[dict[str, Any]] = []
+    for w in proposed_wos:
+        if not isinstance(w, dict):
+            signature.append({"raw": str(w)})
+            continue
+        item: dict[str, Any] = {}
+        for k, v in sorted(w.items()):
+            if k in skip_keys:
+                continue
+            if k == "dependencies":
+                item[k] = [slot_map.get(str(d).strip(), str(d).strip()) for d in (v or []) if str(d).strip()]
+            elif k == "deliverable":
+                if isinstance(v, dict):
+                    item[k] = {
+                        **v,
+                        **({"path": normalize_path_fn(v["path"])} if v.get("path") else {}),
+                    }
+                else:
+                    item[k] = normalize_path_fn(v) if v else v
+            elif k == "deliverables":
+                norm_list = []
+                for extra in (v or []):
+                    if isinstance(extra, dict):
+                        norm_list.append({
+                            **extra,
+                            **({"path": normalize_path_fn(extra["path"])} if extra.get("path") else {}),
+                        })
+                    else:
+                        norm_list.append(normalize_path_fn(extra) if extra else extra)
+                item[k] = norm_list
+            else:
+                item[k] = v
+        signature.append(item)
+    return signature
+
+
 def _commit_authoring_transaction(commit_plan: list[tuple[Path, str]]) -> None:
     """Write work orders, contracts, INDEX.yaml, and authoring-batches.json with full rollback on failure."""
     backups: list[tuple[Path, bytes | None]] = []
@@ -1168,13 +1220,16 @@ def synthesize_child_work_orders(
     if tech_stack and tech_stack.is_ambiguous:
         raise PlanValidationError(f"Cannot synthesize child work orders from ambiguous technology stack: {tech_stack.ambiguity_reason}")
 
+    explicit_proposed = False
     if isinstance(plan, dict):
         # Check if pre-parsed work orders exist in plan metadata
         metadata = plan.get("metadata", {})
         if metadata.get("work_orders"):
             proposed_wos = list(metadata["work_orders"])
+            explicit_proposed = True
         elif plan.get("created_work_orders"):
             proposed_wos = list(plan["created_work_orders"])
+            explicit_proposed = True
         elif plan.get("content"):
             parsed = parse_plan(plan["content"], project_path=ws)
             proposed_wos = decompose_plan_milestones(parsed.milestones, start_idx, stack=tech_stack, project_path=ws)
@@ -1206,18 +1261,13 @@ def synthesize_child_work_orders(
     )
 
     canon_reg = scan_canonical_work_orders(ws)
-    plan_sig_payload = [
-        (
-            str(w.get("milestone_id") or "").strip(),
-            str(w.get("title") or "").strip(),
-            normalize_deliverable_path(
-                (w.get("deliverable") or {}).get("path") if isinstance(w.get("deliverable"), dict) else (w.get("deliverable") or "")
-            ),
-        )
-        for w in proposed_wos
-    ]
+    plan_sig_payload = _normalize_wo_batch_signature(
+        proposed_wos,
+        normalize_deliverable_path,
+        include_priority=explicit_proposed,
+    )
     plan_key = hashlib.sha256(
-        json.dumps({"plan": plan_raw_text.strip(), "wos": plan_sig_payload}, sort_keys=True).encode("utf-8")
+        json.dumps({"plan": plan_raw_text.strip(), "wos": plan_sig_payload}, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()[:24]
     batches_file = ws / ".sync" / "runtime" / "authoring-batches.json"
     batches_data: dict[str, Any] = {}
