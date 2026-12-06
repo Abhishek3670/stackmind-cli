@@ -1159,6 +1159,52 @@ def _wo_record_digest(rec: dict[str, Any], normalize_path_fn: Any) -> str:
     return hashlib.sha256(json.dumps(norm, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
 
 
+def _legacy_records_match_proposed(
+    live_records: list[dict[str, Any]],
+    proposed_sig: list[dict[str, Any]],
+    normalize_path_fn: Any,
+    *,
+    include_priority: bool = True,
+) -> bool:
+    """Verify legacy (pre-record_hashes) batch records still match the proposed batch shape."""
+    if len(live_records) != len(proposed_sig):
+        return False
+    live_sig = _normalize_wo_batch_signature(
+        live_records,
+        normalize_path_fn,
+        include_priority=include_priority,
+    )
+
+    def _deliv_paths(item: dict[str, Any]) -> tuple[str, list[str]]:
+        primary = item.get("deliverable")
+        p_path = primary.get("path") if isinstance(primary, dict) else primary
+        extras = [
+            normalize_path_fn(x.get("path") if isinstance(x, dict) else x)
+            for x in (item.get("deliverables") or [])
+        ]
+        return normalize_path_fn(p_path), [e for e in extras if e]
+
+    for live_item, prop_item in zip(live_sig, proposed_sig):
+        if str(live_item.get("title") or "").strip().lower() != str(prop_item.get("title") or "").strip().lower():
+            return False
+        if (live_item.get("dependencies") or []) != (prop_item.get("dependencies") or []):
+            return False
+        live_primary, live_extras = _deliv_paths(live_item)
+        prop_primary, prop_extras = _deliv_paths(prop_item)
+        if live_primary != prop_primary or live_extras != prop_extras:
+            return False
+        if "milestone_id" in prop_item and live_item.get("milestone_id") != prop_item.get("milestone_id"):
+            return False
+        if include_priority and "priority" in prop_item and live_item.get("priority") != prop_item.get("priority"):
+            return False
+        if "assigned_agents" in prop_item:
+            live_agents = [str(a).strip().lower() for a in (live_item.get("assigned_agents") or [])]
+            prop_agents = [str(a).strip().lower() for a in (prop_item.get("assigned_agents") or [])]
+            if live_agents != prop_agents:
+                return False
+    return True
+
+
 def _commit_authoring_transaction(commit_plan: list[tuple[Path, str]]) -> None:
     """Write work orders, contracts, INDEX.yaml, and authoring-batches.json with full rollback on failure."""
     backups: list[tuple[Path, bytes | None]] = []
@@ -1300,11 +1346,26 @@ def synthesize_child_work_orders(
             for wid in prev_ids
         ):
             live_records = [dict(canon_reg.records[wid].data) for wid in prev_ids]
-            hashes_match = bool(expected_hashes) and all(
-                _wo_record_digest(rec, normalize_deliverable_path) == expected_hashes.get(wid)
-                for wid, rec in zip(prev_ids, live_records)
-            )
-            if hashes_match:
+            if expected_hashes:
+                hashes_match = all(
+                    _wo_record_digest(rec, normalize_deliverable_path) == expected_hashes.get(wid)
+                    for wid, rec in zip(prev_ids, live_records)
+                )
+                if hashes_match:
+                    return live_records
+            elif _legacy_records_match_proposed(
+                live_records,
+                plan_sig_payload,
+                normalize_deliverable_path,
+                include_priority=explicit_proposed,
+            ):
+                # Deterministically migrate legacy ledger entry in-place with committed record hashes.
+                entry["record_hashes"] = {
+                    wid: _wo_record_digest(rec, normalize_deliverable_path)
+                    for wid, rec in zip(prev_ids, live_records)
+                }
+                entry["migrated_at"] = _now()
+                _commit_authoring_transaction([(batches_file, json.dumps(batches_data, indent=2))])
                 return live_records
             raise PlanValidationError(
                 f"Stale authoring batch conflict for plan key {plan_key}: "

@@ -701,3 +701,36 @@ def test_idempotency_key_invalidates_when_work_order_metadata_changes(tmp_path: 
             ws,
             {"content": plan_md, "metadata": {"work_orders": [{**base_wo, "id": "WO-099"}]}},
         )
+
+
+def test_legacy_authoring_ledger_migrates_cleanly_and_detects_changed_records(tmp_path: Path) -> None:
+    """Old-format authoring-batches.json (without record_hashes) migrates when unchanged and halts if modified."""
+    import json
+
+    ws = tmp_path / "ws_legacy_ledger"
+    plan_md = "# Plan\n\n## Current Architecture\nPython.\n\n## Milestones & Roadmap\n- [ ] Milestone 1: Core Module (src/core_mod.py)\n"
+    first = synthesize_child_work_orders(ws, plan_md)
+    assert len(first) == 1
+
+    batches_path = ws / ".sync" / "runtime" / "authoring-batches.json"
+    batches = json.loads(batches_path.read_text(encoding="utf-8"))
+    key = next(iter(batches.keys()))
+    # Strip record_hashes to simulate a pre-upgrade ledger created by an older Harness release.
+    batches[key] = {"wo_ids": batches[key]["wo_ids"], "committed_at": batches[key]["committed_at"]}
+    batches_path.write_text(json.dumps(batches, indent=2), encoding="utf-8")
+
+    replayed = synthesize_child_work_orders(ws, plan_md)
+    assert [w["id"] for w in replayed] == [w["id"] for w in first]
+    migrated = json.loads(batches_path.read_text(encoding="utf-8"))
+    assert set(migrated[key]["record_hashes"].keys()) == {w["id"] for w in first}
+
+    # Now mutate WO-001 on disk under an old-format ledger -> must raise stale conflict.
+    wo_file = ws / ".sync" / "work-orders" / "ACTIVE" / f"{first[0]['id']}.yaml"
+    wo_data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
+    wo_data["assigned_agents"] = ["gemini"]
+    wo_file.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+    migrated[key] = {"wo_ids": migrated[key]["wo_ids"], "committed_at": migrated[key]["committed_at"]}
+    batches_path.write_text(json.dumps(migrated, indent=2), encoding="utf-8")
+
+    with pytest.raises(PlanValidationError, match="Stale authoring batch conflict"):
+        synthesize_child_work_orders(ws, plan_md)
