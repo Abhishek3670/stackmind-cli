@@ -1099,13 +1099,18 @@ def _normalize_wo_batch_signature(
     normalize_path_fn: Any,
     *,
     include_priority: bool = True,
+    map_slot_ids: bool = True,
 ) -> list[dict[str, Any]]:
     """Build a canonical fingerprint over execution/verification fields, excluding unstable IDs."""
-    slot_map = {
-        str(w.get("id")).strip(): f"__slot_{idx}"
-        for idx, w in enumerate(proposed_wos)
-        if isinstance(w, dict) and w.get("id")
-    }
+    slot_map = (
+        {
+            str(w.get("id")).strip(): f"__slot_{idx}"
+            for idx, w in enumerate(proposed_wos)
+            if isinstance(w, dict) and w.get("id")
+        }
+        if map_slot_ids
+        else {}
+    )
     skip_keys = {"id", "created", "updated", "status"}
     if not include_priority:
         # Markdown auto-decomposition assigns P0 only when start_idx == 1, which flips on retry.
@@ -1144,6 +1149,14 @@ def _normalize_wo_batch_signature(
                 item[k] = v
         signature.append(item)
     return signature
+
+
+def _wo_record_digest(rec: dict[str, Any], normalize_path_fn: Any) -> str:
+    """Compute canonical content digest of a single committed work-order record."""
+    norm = _normalize_wo_batch_signature(
+        [rec], normalize_path_fn, include_priority=True, map_slot_ids=False,
+    )[0]
+    return hashlib.sha256(json.dumps(norm, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
 
 
 def _commit_authoring_transaction(commit_plan: list[tuple[Path, str]]) -> None:
@@ -1279,12 +1292,24 @@ def synthesize_child_work_orders(
         except Exception:
             batches_data = {}
     if plan_key in batches_data:
-        prev_ids = [str(x) for x in (batches_data[plan_key].get("wo_ids") or [])]
+        entry = batches_data[plan_key]
+        prev_ids = [str(x) for x in (entry.get("wo_ids") or [])]
+        expected_hashes = entry.get("record_hashes") or {}
         if prev_ids and all(
             canon_reg.has_canonical_record(wid) and canon_reg.status_of(wid) != "CANCELLED"
             for wid in prev_ids
         ):
-            return [dict(canon_reg.records[wid].data) for wid in prev_ids]
+            live_records = [dict(canon_reg.records[wid].data) for wid in prev_ids]
+            hashes_match = bool(expected_hashes) and all(
+                _wo_record_digest(rec, normalize_deliverable_path) == expected_hashes.get(wid)
+                for wid, rec in zip(prev_ids, live_records)
+            )
+            if hashes_match:
+                return live_records
+            raise PlanValidationError(
+                f"Stale authoring batch conflict for plan key {plan_key}: "
+                f"work order(s) {', '.join(prev_ids)} no longer match committed batch definition"
+            )
 
     # Anti-collision check: detect genuine collisions against completed/blocked work orders
     # or active work orders belonging to unrelated milestones/tasks.
@@ -1602,6 +1627,10 @@ def synthesize_child_work_orders(
     index_yaml = yaml.safe_dump(index_data, sort_keys=False)
     batches_data[plan_key] = {
         "wo_ids": [str(r["id"]) for r in created_records],
+        "record_hashes": {
+            str(r["id"]): _wo_record_digest(r, normalize_deliverable_path)
+            for r in created_records
+        },
         "committed_at": _now(),
     }
     batches_json = json.dumps(batches_data, indent=2)

@@ -694,3 +694,10 @@ def test_idempotency_key_invalidates_when_work_order_metadata_changes(tmp_path: 
             assert res[0]["assigned_agents"] == override["assigned_agents"]
         if "deliverables" in override:
             assert res[0]["deliverables"] == override["deliverables"]
+
+    # Replaying the original Batch A key after WO-001 was updated on disk must NOT return the newer WO-001 definition.
+    with pytest.raises(PlanValidationError, match="Stale authoring batch conflict"):
+        synthesize_child_work_orders(
+            ws,
+            {"content": plan_md, "metadata": {"work_orders": [{**base_wo, "id": "WO-099"}]}},
+        )
