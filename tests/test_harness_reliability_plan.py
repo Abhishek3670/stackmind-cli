@@ -724,13 +724,22 @@ def test_legacy_authoring_ledger_migrates_cleanly_and_detects_changed_records(tm
     migrated = json.loads(batches_path.read_text(encoding="utf-8"))
     assert set(migrated[key]["record_hashes"].keys()) == {w["id"] for w in first}
 
-    # Now mutate WO-001 on disk under an old-format ledger -> must raise stale conflict.
+    # Mutating ANY execution/verification field (agent, acceptance_criteria, description, skills, estimate)
+    # under an old-format ledger must raise stale conflict rather than migrating the tampered record.
     wo_file = ws / ".sync" / "work-orders" / "ACTIVE" / f"{first[0]['id']}.yaml"
-    wo_data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
-    wo_data["assigned_agents"] = ["gemini"]
-    wo_file.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
-    migrated[key] = {"wo_ids": migrated[key]["wo_ids"], "committed_at": migrated[key]["committed_at"]}
-    batches_path.write_text(json.dumps(migrated, indent=2), encoding="utf-8")
+    original_raw = wo_file.read_text(encoding="utf-8")
+    for field_override in (
+        {"assigned_agents": ["gemini"]},
+        {"acceptance_criteria": ["weakened acceptance check"]},
+        {"description": "tampered task description"},
+        {"skills": ["custom-unapproved-skill"]},
+        {"implementation_estimate": {"expected_files": ["src/core_mod.py"], "max_files_touched": 99, "rationale": "inflated"}},
+    ):
+        wo_data = yaml.safe_load(original_raw)
+        wo_data.update(field_override)
+        wo_file.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+        migrated[key] = {"wo_ids": migrated[key]["wo_ids"], "committed_at": migrated[key]["committed_at"]}
+        batches_path.write_text(json.dumps(migrated, indent=2), encoding="utf-8")
 
-    with pytest.raises(PlanValidationError, match="Stale authoring batch conflict"):
-        synthesize_child_work_orders(ws, plan_md)
+        with pytest.raises(PlanValidationError, match="Stale authoring batch conflict"):
+            synthesize_child_work_orders(ws, plan_md)
