@@ -1409,6 +1409,13 @@ class _ReviewMixin:
             deliv_path = str(deliv.get("path") or "").replace("\\", "/").strip()
             deliv_desc_low = str(deliv.get("description") or "").lower()
 
+            synthesized_by = str(data.get("synthesized_by") or "").strip().lower()
+            is_stranded_architect_qa = (
+                wo_type == "VALIDATION"
+                and synthesized_by == "architect_delegation"
+                and state.phase in (Phase.FINAL_REVIEW, Phase.GITOPS, Phase.PRODUCT_READY, Phase.WAITING_FOR_HUMAN)
+                and wo_id != getattr(state, "executing_wo_id", None)
+            )
             is_stranded_integration = (
                 wo_type == "VALIDATION"
                 and not deliv_path
@@ -1419,7 +1426,7 @@ class _ReviewMixin:
                     or str(getattr(state, "integration_wo_id", "")) in (getattr(state, "completed_wo_ids", []) or [])
                 )
             )
-            if is_stranded_integration:
+            if is_stranded_integration or is_stranded_architect_qa:
                 cancel_work_order(
                     ws,
                     wo_id,
@@ -1853,7 +1860,7 @@ class _ReviewMixin:
             "Derive requirements from PLAN.md and the work-order contracts only. If any mandatory "
             "criterion is unmet, set status FAIL with reproducible findings and "
             "required corrections.\n\n"
-            f"Persist the verdict as JSON to `${rel_verdict}` using write_file, "
+            f"Persist the verdict as JSON to `{rel_verdict}` using write_file, "
             "in exactly this shape:\n"
             "{\n"
             f'  "schema": "{review_gate.FINAL_REVIEW_SCHEMA}",\n'
@@ -1876,8 +1883,10 @@ class _ReviewMixin:
             '  "required_actions": ["..."],\n'
             f'  "attempt": {state.final_review_rounds + 1}\n'
             "}\n\n"
-            "Do not modify application code or work-order state during this audit. Finish by "
-            "declaring status 'completed' after writing the verdict."
+            "Do NOT call `delegate_task`, do NOT create new work orders, and do NOT modify "
+            "application code or work-order state during this audit; all implementation and QA "
+            "work orders are already completed. Finish by calling `write_file` on "
+            f"`{rel_verdict}` and declaring status 'completed'."
         )
         try:
             # Reviewers run under their agent contract, not a work-order
