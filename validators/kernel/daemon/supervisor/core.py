@@ -481,17 +481,30 @@ class LifecycleSupervisor(
             return AdvanceResult.TRANSITIONED
 
         elif timeout_phase == Phase.FINAL_REVIEW:
-            state.final_review_rounds += 1
-            if state.final_review_rounds > state.max_final_review_rounds:
-                state.error = f"FINAL_REVIEW_BUDGET_EXHAUSTED: Final review turn timed out after {timeout_val:.1f}s"
-                state.exit_code = 3
+            timeout_fr_decision = evaluate_retry_budget(
+                state,
+                RetryContext(
+                    budget=BudgetKey.FINAL_REVIEW,
+                    scope="RUN",
+                    failure_class=FailureClass.TRANSIENT,
+                    failure_code="FINAL_REVIEW_TIMEOUT",
+                ),
+            )
+            if state.final_review_rounds >= state.max_final_review_rounds or timeout_fr_decision.outcome is RetryOutcome.BUDGET_EXHAUSTED:
+                prior = str(state.error or "").strip()
+                suffix = f" ({prior})" if prior and "FINAL_REVIEW_BUDGET_EXHAUSTED" not in prior else ""
+                state.error = (
+                    f"FINAL_REVIEW_BUDGET_EXHAUSTED: Final review turn timed out after {timeout_val:.1f}s "
+                    f"({state.final_review_rounds}/{state.max_final_review_rounds} rounds used){suffix}"
+                )
+                state.exit_code = EXIT_RETRIES_EXHAUSTED
                 self._transition(state, Phase.WAITING_FOR_HUMAN)
-            else:
-                state.error = f"FINAL_REVIEW_TIMEOUT: Final review turn timed out after {timeout_val:.1f}s (round {state.final_review_rounds}/{state.max_final_review_rounds})"
+                return AdvanceResult.WAITING_FOR_HUMAN
+            state.final_review_rounds += 1
+            state.error = f"FINAL_REVIEW_TIMEOUT: Final review turn timed out after {timeout_val:.1f}s (round {state.final_review_rounds}/{state.max_final_review_rounds})"
             return AdvanceResult.TRANSITIONED
 
         elif timeout_phase == Phase.GITOPS:
-            state.gitops_retries += 1
             timeout_gitops_decision = evaluate_retry_budget(
                 state,
                 RetryContext(
@@ -506,8 +519,8 @@ class LifecycleSupervisor(
                 state.exit_code = EXIT_RETRIES_EXHAUSTED
                 self._transition(state, Phase.WAITING_FOR_HUMAN)
                 return AdvanceResult.WAITING_FOR_HUMAN
-            else:
-                state.error = f"GITOPS_TIMEOUT: Release timed out after {timeout_val:.1f}s (retry {state.gitops_retries}/{state.max_gitops_retries})"
+            state.gitops_retries += 1
+            state.error = f"GITOPS_TIMEOUT: Release timed out after {timeout_val:.1f}s (retry {state.gitops_retries}/{state.max_gitops_retries})"
             return AdvanceResult.TRANSITIONED
 
         elif timeout_phase == Phase.PLANNING:

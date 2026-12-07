@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 import yaml
 
+from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
 from tests.test_lifecycle_supervisor import MockSessionManager
+from validators.harness import review_gate
+from validators.harness.delivery_integrity import (
+    evaluate_release_readiness,
+    revalidate_stale_deliverables,
+    sha256_file,
+)
 from validators.harness.plan import PlanValidationError
 from validators.kernel.daemon.authoring import synthesize_child_work_orders
 from validators.kernel.daemon.manager import SessionManager
@@ -743,3 +753,430 @@ def test_legacy_authoring_ledger_migrates_cleanly_and_detects_changed_records(tm
 
         with pytest.raises(PlanValidationError, match="Stale authoring batch conflict"):
             synthesize_child_work_orders(ws, plan_md)
+
+
+def test_final_review_round_counters_never_exceed_max_and_halt_auto_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """final_review_rounds never overshoots max_final_review_rounds and exhausted runs never auto-resume loop."""
+    ws = tmp_path / "ws_fr_budget"
+    ws.mkdir(parents=True)
+    ensure_workspace_protocol_scaffolding(ws)
+    ensure_canonical_tree(ws)
+    (ws / "PLAN.md").write_text("# Plan\n\n## Milestones\n- [x] M1\n", encoding="utf-8")
+
+    mgr = MockSessionManager(ws)
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("run-fr-budget", "Deliver app", ws, "sess-fr")
+    state.plan_id = "PLAN-1"
+    state.integration_evidence = {"passed": True, "issues_count": 0}
+    state.integration_blockers = []
+    state.max_final_review_rounds = 2
+    state.final_review_rounds = 2
+    state.phase = Phase.FINAL_REVIEW
+    state.error = "release gate missing test evidence"
+
+    # 1. Missing verdict at max budget halts without incrementing final_review_rounds to 3.
+    op = mgr.start_turn("sess-fr", "final review", role="architecture", work_order_id="WO-FR-1")
+    mgr.complete_operation(op["operation_id"], "COMPLETED", {"status": "completed"})
+    state.final_review_operation_id = op["operation_id"]
+
+    res = sup.advance(state)
+    assert res == AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase == Phase.WAITING_FOR_HUMAN
+    assert state.final_review_rounds == 2
+    assert "FINAL_REVIEW_BUDGET_EXHAUSTED" in (state.error or "")
+    assert "without writing verdict" in (state.error or "")
+    assert "release gate missing test evidence" in (state.error or "")
+
+    # 2. Turn timeout counts bounded retries up to max, then halts cleanly without overshooting.
+    state2 = sup.start_run("run-fr-timeout", "Deliver app", ws, "sess-fr-to")
+    state2.max_final_review_rounds = 2
+    state2.final_review_rounds = 0
+    state2.phase = Phase.FINAL_REVIEW
+    timeout_op1 = mgr.start_turn("sess-fr-to", "review 1", role="architecture")
+    state2.final_review_operation_id = timeout_op1["operation_id"]
+    assert sup._handle_turn_timeout(state2) == AdvanceResult.TRANSITIONED
+    assert state2.final_review_rounds == 1
+
+    timeout_op2 = mgr.start_turn("sess-fr-to", "review 2", role="architecture")
+    state2.final_review_operation_id = timeout_op2["operation_id"]
+    assert sup._handle_turn_timeout(state2) == AdvanceResult.TRANSITIONED
+    assert state2.final_review_rounds == 2
+
+    timeout_op3 = mgr.start_turn("sess-fr-to", "review 3", role="architecture")
+    state2.final_review_operation_id = timeout_op3["operation_id"]
+    assert sup._handle_turn_timeout(state2) == AdvanceResult.WAITING_FOR_HUMAN
+    assert state2.phase == Phase.WAITING_FOR_HUMAN
+    assert state2.final_review_rounds == 2
+    assert "FINAL_REVIEW_BUDGET_EXHAUSTED" in (state2.error or "")
+
+    # 3. Dispatch exception at max budget preserves blocker and never overshoots max_final_review_rounds.
+    state3 = sup.start_run("run-fr-err", "Deliver app", ws, "sess-fr-err")
+    state3.max_final_review_rounds = 2
+    state3.final_review_rounds = 2
+    state3.phase = Phase.FINAL_REVIEW
+    state3.error = "prior blocker context"
+
+    def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("backend unavailable")
+
+    monkeypatch.setattr(mgr, "start_turn", _boom)
+    report = review_gate.FinalAcceptanceReport(passed=True, plan_hash_value="abc123")
+    assert sup._dispatch_final_review(state3, ws, [], report) == AdvanceResult.WAITING_FOR_HUMAN
+    assert state3.phase == Phase.WAITING_FOR_HUMAN
+    assert state3.final_review_rounds == 2
+    assert "FINAL_REVIEW_BUDGET_EXHAUSTED" in (state3.error or "")
+    assert "prior blocker context" in (state3.error or "")
+
+    # 4. _drive_run treats FINAL_REVIEW_BUDGET_EXHAUSTED as a hard limitation (no auto-resume loop).
+    storage = DaemonStorage(ws / ".sync" / "runtime" / "daemon" / "daemon-state.json")
+    real_mgr = SessionManager(storage)
+    sess = real_mgr.create_session("claude", "mock-provider", {"allow": ["*"], "deny": []}, str(ws))
+    halted = RunState(
+        run_id="run-halted",
+        session_id=sess["session_id"],
+        workspace=str(ws),
+        product_goal="Goal",
+        phase=Phase.WAITING_FOR_HUMAN,
+        final_review_rounds=2,
+        max_final_review_rounds=2,
+        error="FINAL_REVIEW_BUDGET_EXHAUSTED: no final-review rounds remain | prior findings",
+    )
+    real_mgr._active_runs[halted.run_id] = halted
+    drive_calls = 0
+
+    def _halted_advance(_st: RunState) -> AdvanceResult:
+        nonlocal drive_calls
+        drive_calls += 1
+        return AdvanceResult.WAITING_FOR_HUMAN
+
+    monkeypatch.setattr(real_mgr.supervisor, "advance", _halted_advance)
+    real_mgr._drive_run(halted.run_id, Event(), max_wait_seconds=0.5)
+    assert drive_calls == 1
+    assert halted.phase == Phase.WAITING_FOR_HUMAN
+    assert getattr(halted, "_auto_resumes_used", 0) == 0
+
+
+def test_pass_final_verdict_after_release_block_is_not_misclassified_as_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-block PASS verdict archives cleanly as stale-after-release-block; fresh PASS advances to PRODUCT_READY."""
+    ws = tmp_path / "ws_pass_block"
+    ws.mkdir(parents=True)
+    ensure_workspace_protocol_scaffolding(ws)
+    ensure_canonical_tree(ws)
+    (ws / "PLAN.md").write_text("# Plan\n\n## Milestones\n- [x] M1\n", encoding="utf-8")
+    (ws / "src").mkdir(parents=True, exist_ok=True)
+    (ws / "src" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    wo1_path = _write_wo(ws, "COMPLETED", "WO-001", deliverable_path="src/app.py")
+    wo1_data = yaml.safe_load(wo1_path.read_text(encoding="utf-8"))
+    review_gate.persist_qa_verdict(
+        ws,
+        {
+            "schema": review_gate.QA_VERDICT_SCHEMA,
+            "work_order_id": "WO-001",
+            "revision": 1,
+            "reviewer": "gemma",
+            "reviewer_role": "qa",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "verdict": "PASS",
+            "subject_hash": review_gate.subject_hash(ws, "WO-001", wo1_data),
+            "criteria": [{"id": "AC-1", "description": "ok", "outcome": "PASS", "evidence": "pytest"}],
+            "evidence": [{"kind": "test", "command": "pytest", "result": "1 passed", "passed": True}],
+            "findings": [],
+            "required_actions": [],
+            "rework_attempt": 0,
+            "rework_budget": 2,
+        },
+    )
+
+    monkeypatch.setattr(review_gate, "run_stack_appropriate_verifier", lambda *_a, **_k: (True, "ok", []))
+
+    mgr = MockSessionManager(ws)
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("run-pass-block", "Build app", ws, "sess-pb")
+    state.plan_id = "PLAN-1"
+    state.worker_wo_ids = ["WO-001"]
+    state.completed_wo_ids = ["WO-001"]
+    state.integration_evidence = {"passed": True, "issues_count": 0}
+    state.integration_blockers = []
+    state.phase = Phase.FINAL_REVIEW
+    state.final_review_rounds = 0
+    state.max_final_review_rounds = 2
+
+    # History shows release_integrity_blocked at T=5s; pre-block PASS verdict on disk was written at T=1s.
+    state.final_review_history.append(
+        {
+            "event": "release_integrity_blocked",
+            "timestamp": "2026-01-01T00:00:05+00:00",
+            "reasons": ["stale dependency report"],
+        }
+    )
+    state.final_review_operation_id = None
+
+    def _write_final_pass(ts: str, summary: str) -> None:
+        review_gate.persist_final_verdict(
+            ws,
+            {
+                "schema": review_gate.FINAL_REVIEW_SCHEMA,
+                "run_id": state.run_id,
+                "plan_id": "PLAN-1",
+                "plan_hash": review_gate.plan_hash(ws),
+                "status": "PASS",
+                "reviewer": "claude",
+                "reviewer_role": "architecture",
+                "timestamp": ts,
+                "reviewed_work_orders": [
+                    {"id": "WO-001", "subject_hash": review_gate.subject_hash(ws, "WO-001", wo1_data)}
+                ],
+                "acceptance_criteria": [{"id": "AC-1", "description": "Add", "outcome": "PASS", "evidence": "pytest"}],
+                "evidence": [{"kind": "test", "command": "pytest", "result": "1 passed", "passed": True}],
+                "findings": [],
+                "required_actions": [],
+                "attempt": 1,
+                "summary": summary,
+            },
+        )
+
+    _write_final_pass("2026-01-01T00:00:01+00:00", "Looks good")
+
+    res1 = sup.advance(state)
+    assert res1 == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.phase == Phase.FINAL_REVIEW
+    assert state.final_review_rounds == 0
+    archives = list((ws / ".sync" / "reviews" / "final").glob(f"{state.run_id}-*.json"))
+    assert any("stale-after-release-block" in p.name for p in archives)
+    assert not any("rejected" in p.name for p in archives)
+
+    # Now fresh PASS verdict written at T=10s (after the T=5s release block) advances to PRODUCT_READY.
+    op2_id = state.final_review_operation_id
+    assert op2_id is not None
+    mgr.complete_operation(op2_id, "COMPLETED", {"status": "completed"})
+    _write_final_pass("2026-01-01T00:00:10+00:00", "Verified post-block")
+
+    res2 = sup.advance(state)
+    assert res2 == AdvanceResult.TRANSITIONED
+    assert state.phase == Phase.PRODUCT_READY
+    assert state.final_review_rounds == 0
+
+
+def test_release_gate_deps_validation_overlaps_readme_revalidation_and_stranded_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Release gate resolves canonical deps, allows sequential VALIDATION passes, revalidates README.md, and cleans stranded WOs."""
+    ws = tmp_path / "ws_release_reconcile"
+    ws.mkdir(parents=True)
+    ensure_workspace_protocol_scaffolding(ws)
+    ensure_canonical_tree(ws)
+    monkeypatch.setattr(review_gate, "run_stack_appropriate_verifier", lambda *_a, **_k: (True, "ok", []))
+
+    (ws / "PLAN.md").write_text(
+        "# Plan\n\n## Milestones\n- [x] M1: Core & Docs\n\n## Acceptance Criteria\n- App runs cleanly\n",
+        encoding="utf-8",
+    )
+    (ws / "VERSION.md").write_text("0.1.0\n", encoding="utf-8")
+    (ws / "CHANGELOG.md").write_text("# Changelog\n\n- Initial release\n", encoding="utf-8")
+    (ws / "src").mkdir(parents=True, exist_ok=True)
+    (ws / "src" / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    (ws / "tests").mkdir(parents=True, exist_ok=True)
+    (ws / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    readme_v1 = "# Pocket Tasks\n\nInitial docs for the CLI app.\n"
+    readme_v2 = "# Pocket Tasks\n\nUpdated installation and usage examples.\n"
+    (ws / "README.md").write_text(readme_v1, encoding="utf-8")
+
+    # WO-002 completed & pruned earlier, certified via QA PASS + applied recovery decision.
+    qa_dir = ws / ".sync" / "reviews" / "qa"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    wo2_data = {
+        "id": "WO-002",
+        "type": "FEATURE",
+        "deliverable": {"type": "code", "path": "src/app.py"},
+        "acceptance_criteria": [],
+        "tasks": [],
+        "dependencies": [],
+    }
+    (qa_dir / "WO-002.json").write_text(
+        json.dumps(
+            {
+                "schema": review_gate.QA_VERDICT_SCHEMA,
+                "work_order_id": "WO-002",
+                "revision": 1,
+                "reviewer": "gemma",
+                "reviewer_role": "qa",
+                "verdict": "PASS",
+                "subject_hash": review_gate.subject_hash(ws, "WO-002", wo2_data),
+                "criteria": [{"id": "AC-1", "description": "App runs cleanly", "outcome": "PASS", "evidence": "pytest"}],
+                "evidence": [{"kind": "test", "command": "pytest -q", "result": "1 passed", "passed": True}],
+                "findings": [],
+                "required_actions": [],
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # WO-003 depends on pruned WO-002.
+    wo3_path = _write_wo(ws, "COMPLETED", "WO-003", deliverable_path="src/app.py", dependencies=["WO-002"])
+    _write_contract(ws, "WO-003", extra_allow=["src/app.py"])
+    wo3_data = yaml.safe_load(wo3_path.read_text(encoding="utf-8"))
+    wo3_data["acceptance_criteria"] = ["App runs cleanly"]
+    wo3_data["completion"] = {"deliverable_hashes": {"src/app.py": sha256_file(ws / "src" / "app.py")}}
+    wo3_path.write_text(yaml.safe_dump(wo3_data, sort_keys=False), encoding="utf-8")
+    (qa_dir / "WO-003.json").write_text(
+        json.dumps(
+            {
+                "schema": review_gate.QA_VERDICT_SCHEMA,
+                "work_order_id": "WO-003",
+                "revision": 1,
+                "reviewer": "gemma",
+                "reviewer_role": "qa",
+                "verdict": "PASS",
+                "subject_hash": review_gate.subject_hash(ws, "WO-003", wo3_data),
+                "criteria": [{"id": "AC-1", "description": "App runs cleanly", "outcome": "PASS", "evidence": "pytest"}],
+                "evidence": [{"kind": "test", "command": "pytest -q", "result": "1 passed", "passed": True}],
+                "findings": [],
+                "required_actions": [],
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # WO-004 documents README.md; README.md is edited afterwards to readme_v2.
+    wo4_path = _write_wo(ws, "COMPLETED", "WO-004", deliverable_path="README.md", wo_type="DOCUMENTATION")
+    _write_contract(ws, "WO-004", extra_allow=["README.md"])
+    wo4_data = yaml.safe_load(wo4_path.read_text(encoding="utf-8"))
+    wo4_data["acceptance_criteria"] = ["README documents CLI usage"]
+    wo4_data["completion"] = {"deliverable_hashes": {"README.md": sha256_file(ws / "README.md")}}
+    wo4_path.write_text(yaml.safe_dump(wo4_data, sort_keys=False), encoding="utf-8")
+    (qa_dir / "WO-004.json").write_text(
+        json.dumps(
+            {
+                "schema": review_gate.QA_VERDICT_SCHEMA,
+                "work_order_id": "WO-004",
+                "revision": 1,
+                "reviewer": "gemma",
+                "reviewer_role": "qa",
+                "verdict": "PASS",
+                "subject_hash": review_gate.subject_hash(ws, "WO-004", wo4_data),
+                "criteria": [{"id": "AC-2", "description": "README accurate", "outcome": "PASS", "evidence": "checked"}],
+                "evidence": [{"kind": "test", "command": "pytest -q", "result": "1 passed", "passed": True}],
+                "findings": [],
+                "required_actions": [],
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Sequential VALIDATION passes sharing tests/test_app.py must not trigger overlapping ownership failure.
+    for val_id in ("WO-020", "WO-021"):
+        val_path = _write_wo(
+            ws,
+            "COMPLETED",
+            val_id,
+            deliverable_path="tests/test_app.py",
+            wo_type="VALIDATION",
+            dependencies=["WO-003"],
+            agent="gemma",
+        )
+        _write_contract(ws, val_id, agent="gemma", extra_allow=["tests/test_app.py"])
+        val_data = yaml.safe_load(val_path.read_text(encoding="utf-8"))
+        if val_id == "WO-021":
+            val_data["title"] = "Integration & QA Verification"
+        val_data["acceptance_criteria"] = ["Tests verify CLI"]
+        val_data["completion"] = {
+            "deliverable_hashes": {"tests/test_app.py": sha256_file(ws / "tests" / "test_app.py")}
+        }
+        val_path.write_text(yaml.safe_dump(val_data, sort_keys=False), encoding="utf-8")
+        (qa_dir / f"{val_id}.json").write_text(
+            json.dumps(
+                {
+                    "schema": review_gate.QA_VERDICT_SCHEMA,
+                    "work_order_id": val_id,
+                    "revision": 1,
+                    "reviewer": "gemma",
+                    "reviewer_role": "qa",
+                    "verdict": "PASS",
+                    "subject_hash": review_gate.subject_hash(ws, val_id, val_data),
+                    "criteria": [{"id": "AC-3", "description": "Tests pass", "outcome": "PASS", "evidence": "pytest"}],
+                    "evidence": [{"kind": "test", "command": "pytest -q", "result": "1 passed", "passed": True}],
+                    "findings": [],
+                    "required_actions": [],
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Stranded ACTIVE Integration Review + self-cycle WO-054 + RESEARCH PLAN.md WO.
+    w53 = _write_wo(ws, "ACTIVE", "WO-053", deliverable_path="", wo_type="VALIDATION", dependencies=["WO-053"])
+    w53_data = yaml.safe_load(w53.read_text(encoding="utf-8"))
+    w53_data["title"] = "Integration Review: verify tests"
+    w53.write_text(yaml.safe_dump(w53_data, sort_keys=False), encoding="utf-8")
+    _write_wo(ws, "ACTIVE", "WO-057", deliverable_path=".sync/playbook/PLAN.md", wo_type="RESEARCH")
+    (ws / ".sync" / "playbook").mkdir(parents=True, exist_ok=True)
+    (ws / ".sync" / "playbook" / "PLAN.md").write_text("# Playbook\n", encoding="utf-8")
+
+    # Edit README.md post-QA to make WO-004's completion/QA evidence stale.
+    (ws / "README.md").write_text(readme_v2, encoding="utf-8")
+
+    mgr = MockSessionManager(ws)
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("run-release", "Deliver app", ws, "sess-rel")
+    state.plan_id = "PLAN-1"
+    state.phase = Phase.GITOPS
+    state.worker_wo_ids = ["WO-003", "WO-004", "WO-020", "WO-021"]
+    state.completed_wo_ids = ["WO-003", "WO-004", "WO-020", "WO-021"]
+    state.integration_evidence = {"passed": True, "issues_count": 0}
+    state.recovery_decisions = [{"work_order_id": "WO-002", "action": "architect_fix", "applied": True}]
+
+    # Negative guard: placeholder README.md must NOT be revalidated.
+    (ws / "README.md").write_text("TODO: fill in later", encoding="utf-8")
+    assert revalidate_stale_deliverables(ws, state)["revalidated"] == []
+
+    # Restore valid README.md and run release reconciliation + doc revalidation.
+    (ws / "README.md").write_text(readme_v2, encoding="utf-8")
+    assert evaluate_release_readiness(ws, state).passed is False
+
+    cleaned = sup._reconcile_stranded_review_orders(ws, state)
+    assert any("WO-053" in item for item in cleaned)
+    assert any("WO-057" in item for item in cleaned)
+    assert "WO-002" in state.completed_wo_ids
+    assert not (ws / ".sync" / "work-orders" / "ACTIVE" / "WO-053.yaml").exists()
+    assert (ws / ".sync" / "work-orders" / "CANCELLED" / "WO-053.yaml").exists()
+    assert (ws / ".sync" / "work-orders" / "COMPLETED" / "WO-057.yaml").exists()
+
+    reval = revalidate_stale_deliverables(ws, state)
+    assert "WO-004:README.md" in reval["revalidated"]
+    wo4_after = yaml.safe_load((ws / ".sync" / "work-orders" / "COMPLETED" / "WO-004.yaml").read_text(encoding="utf-8"))
+    assert wo4_after["completion"]["deliverable_hashes"]["README.md"] == sha256_file(ws / "README.md")
+
+    # Persist final Architect verdict covering current subject hashes; release gate must now pass!
+    required = review_gate.required_wo_ids_for_run(state, ws)
+    review_gate.persist_final_verdict(
+        ws,
+        {
+            "schema": review_gate.FINAL_REVIEW_SCHEMA,
+            "run_id": state.run_id,
+            "plan_id": "PLAN-1",
+            "plan_hash": review_gate.plan_hash(ws),
+            "status": "PASS",
+            "reviewer": "claude",
+            "reviewer_role": "architecture",
+            "timestamp": "2026-01-01T00:00:10+00:00",
+            "reviewed_work_orders": [
+                {"id": w_id, "subject_hash": review_gate.subject_hash(ws, w_id)}
+                for w_id in required
+            ],
+            "acceptance_criteria": [{"id": "AC-1", "description": "App runs cleanly", "outcome": "PASS", "evidence": "pytest"}],
+            "evidence": [{"kind": "test", "command": "pytest -q", "result": "1 passed", "passed": True}],
+            "findings": [],
+            "required_actions": [],
+            "attempt": 1,
+            "summary": "Verified",
+        },
+    )
+    decision = evaluate_release_readiness(ws, state)
+    assert decision.passed is True, decision.issues

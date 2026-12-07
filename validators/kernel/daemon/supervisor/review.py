@@ -1344,10 +1344,180 @@ class _ReviewMixin:
             return False, report, why
         return True, report, "final acceptance evidence is valid"
 
+    @staticmethod
+    def _final_review_exhausted_error(state: RunState, prefix: str) -> str:
+        """Build an actionable escalation message preserving latest findings or release blockers."""
+        detail_parts: list[str] = []
+        prior = str(getattr(state, "error", "") or "").strip()
+        if prior and "FINAL_REVIEW_BUDGET_EXHAUSTED" not in prior:
+            detail_parts.append(prior)
+        for entry in reversed(getattr(state, "final_review_history", []) or []):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("event") in ("release_integrity_blocked", "release_integrity_stale"):
+                reasons = [str(r) for r in (entry.get("reasons") or []) if r]
+                if reasons:
+                    detail_parts.append("release blockers: " + "; ".join(reasons[:3]))
+                    break
+            elif entry.get("event") == "rejected":
+                findings = [str(f) for f in (entry.get("findings") or []) if f]
+                actions = [str(a) for a in (entry.get("required_actions") or []) if a]
+                summary = "; ".join((findings + actions)[:3]) or str(entry.get("reason") or "")
+                if summary:
+                    detail_parts.append(summary)
+                    break
+        used = min(int(getattr(state, "final_review_rounds", 0)), int(getattr(state, "max_final_review_rounds", 2)))
+        max_r = int(getattr(state, "max_final_review_rounds", 2))
+        suffix = f": {'; '.join(dict.fromkeys(detail_parts))}" if detail_parts else ""
+        return f"FINAL_REVIEW_BUDGET_EXHAUSTED: {prefix} ({used}/{max_r} rounds used){suffix}"
+
+    def _reconcile_stranded_review_orders(self, ws: Path, state: RunState) -> list[str]:
+        """Cancel duplicate/stranded ACTIVE review WOs and archive completed planning WOs."""
+        from validators.kernel.work_order_ops import cancel_work_order, heal_work_order_graph, scan_canonical_work_orders
+
+        cleaned: list[str] = []
+        active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+        if not active_dir.is_dir():
+            return cleaned
+
+        reg = scan_canonical_work_orders(ws)
+        live_wo_ids: set[str] = set()
+        if state.integration_operation_id:
+            int_wo = getattr(state, "integration_wo_id", None)
+            if int_wo:
+                live_wo_ids.add(str(int_wo))
+        if state.planning_operation_id and state.planning_wo_id:
+            live_wo_ids.add(str(state.planning_wo_id))
+
+        plan_exists = (ws / "PLAN.md").is_file() or (ws / ".sync" / "playbook" / "PLAN.md").is_file()
+        cancelled_dir = ws / ".sync" / "work-orders" / "CANCELLED"
+        completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+
+        for wo_file in sorted(active_dir.glob("*.yaml")):
+            wo_id = wo_file.stem
+            if wo_id in live_wo_ids:
+                continue
+            try:
+                data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            wo_type = str(data.get("type") or "").upper()
+            title_low = str(data.get("title") or "").lower()
+            deliv = data.get("deliverable") if isinstance(data.get("deliverable"), dict) else {}
+            deliv_path = str(deliv.get("path") or "").replace("\\", "/").strip()
+            deliv_desc_low = str(deliv.get("description") or "").lower()
+
+            is_stranded_integration = (
+                wo_type == "VALIDATION"
+                and not deliv_path
+                and ("integration review" in title_low or "integration review" in deliv_desc_low)
+                and (
+                    wo_id != getattr(state, "integration_wo_id", None)
+                    or reg.status_of(str(getattr(state, "integration_wo_id", ""))) == "COMPLETED"
+                    or str(getattr(state, "integration_wo_id", "")) in (getattr(state, "completed_wo_ids", []) or [])
+                )
+            )
+            if is_stranded_integration:
+                cancel_work_order(
+                    ws,
+                    wo_id,
+                    reason="Stranded duplicate integration review work order superseded by completed integration review",
+                    actor="supervisor",
+                )
+                # Ensure it leaves ACTIVE/ into CANCELLED/ so it is no longer an active blocker.
+                cancelled_dir.mkdir(parents=True, exist_ok=True)
+                dest = cancelled_dir / wo_file.name
+                try:
+                    updated = yaml.safe_load(wo_file.read_text(encoding="utf-8")) or data
+                    updated["status"] = "CANCELLED"
+                    dest.write_text(yaml.safe_dump(updated, sort_keys=False), encoding="utf-8")
+                    wo_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                if wo_id not in state.superseded_wo_ids:
+                    state.superseded_wo_ids.append(wo_id)
+                if wo_id in state.worker_wo_ids:
+                    state.worker_wo_ids.remove(wo_id)
+                if wo_id in state.published_wo_ids:
+                    state.published_wo_ids.remove(wo_id)
+                cleaned.append(wo_id)
+                continue
+
+            is_stranded_research = (
+                wo_type == "RESEARCH"
+                and plan_exists
+                and deliv_path.lower() in ("plan.md", ".sync/playbook/plan.md")
+                and wo_id != getattr(state, "executing_wo_id", None)
+            )
+            if is_stranded_research:
+                completed_dir.mkdir(parents=True, exist_ok=True)
+                dest = completed_dir / wo_file.name
+                try:
+                    plan_file = ws / deliv_path
+                    digest = self._sha256_file(plan_file)
+                    data["status"] = "COMPLETED"
+                    data["updated"] = _now()
+                    if digest:
+                        comp = data.setdefault("completion", {})
+                        if isinstance(comp, dict):
+                            comp["work_order_id"] = wo_id
+                            comp.setdefault("deliverable_hashes", {})[deliv_path] = digest
+                            comp.setdefault("completed_at", _now())
+                    dest.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+                    wo_file.unlink(missing_ok=True)
+                    if wo_id not in state.completed_wo_ids:
+                        state.completed_wo_ids.append(wo_id)
+                    if wo_id in state.worker_wo_ids:
+                        state.worker_wo_ids.remove(wo_id)
+                    cleaned.append(wo_id)
+                except Exception:
+                    pass
+
+        # Sync any dependency IDs certified completed by both passing QA verdict and applied completion decision
+        # (protects runs where an older harness orphaned a completed WO file cleanly).
+        applied_completed = {
+            str(d.get("work_order") or d.get("work_order_id") or "")
+            for d in (getattr(state, "recovery_decisions", []) or [])
+            if isinstance(d, dict) and d.get("applied") is True and d.get("action") in ("architect_fix", "resolve_blocker")
+        }
+        from validators.harness import review_gate
+
+        for b_dir in (active_dir, completed_dir):
+            if not b_dir.is_dir():
+                continue
+            for wf in sorted(b_dir.glob("*.yaml")):
+                try:
+                    wdata = yaml.safe_load(wf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(wdata, dict):
+                    continue
+                for dep in (wdata.get("dependencies") or []):
+                    dep_id = str(dep).strip()
+                    if not dep_id or reg.has_canonical_record(dep_id) or dep_id in state.completed_wo_ids:
+                        continue
+                    qa_v = review_gate.load_qa_verdict(ws, dep_id)
+                    if (
+                        isinstance(qa_v, dict)
+                        and str(qa_v.get("verdict") or "").upper() == review_gate.QA_PASS
+                        and dep_id in applied_completed
+                    ):
+                        state.completed_wo_ids.append(dep_id)
+
+        try:
+            heal_work_order_graph(ws)
+        except Exception:
+            pass
+        return cleaned
+
     def _advance_final_review(self, state: RunState) -> AdvanceResult:
         """FINAL_REVIEW: Architect audits the implementation against PLAN.md."""
         ws = Path(state.workspace)
         from validators.harness import review_gate
+
+        self._reconcile_stranded_review_orders(ws, state)
 
         report = review_gate.evaluate_final_acceptance(state, ws)
         if not report.passed:
@@ -1408,19 +1578,28 @@ class _ReviewMixin:
 
         required = review_gate.required_wo_ids_for_run(state, ws)
         verdict = review_gate.load_final_verdict(ws, state.run_id)
-        # Check if release integrity was blocked after this verdict was created
-        recent_release_blocked = any(
-            h.get("event") in ("release_integrity_blocked", "release_integrity_stale")
-            for h in getattr(state, "final_review_history", [])[-3:]
+        latest_block_ts = ""
+        for h in reversed(getattr(state, "final_review_history", []) or []):
+            if isinstance(h, dict) and h.get("event") in ("release_integrity_blocked", "release_integrity_stale"):
+                latest_block_ts = str(h.get("timestamp") or "")
+                break
+        verdict_ts = str((verdict or {}).get("timestamp") or "") if isinstance(verdict, dict) else ""
+        stale_vs_release_block = bool(
+            latest_block_ts and (not verdict_ts or verdict_ts <= latest_block_ts)
         )
         ok, why = review_gate.validate_final_verdict(
             verdict, ws, run_id=state.run_id, plan_id=state.plan_id, required_wo_ids=required,
         )
-        if ok and not recent_release_blocked:
+        if ok and not stale_vs_release_block:
             state.error = None
             state.final_review_operation_id = None
             self._transition(state, Phase.PRODUCT_READY)
             return AdvanceResult.TRANSITIONED
+        if ok and stale_vs_release_block and not state.final_review_operation_id:
+            # A pre-block PASS verdict stayed on disk; archive it cleanly so a fresh audit runs instead of rejecting PASS.
+            review_gate.archive_final_verdict(ws, state.run_id, suffix="stale-after-release-block")
+            verdict = None
+            ok = False
 
         if state.final_review_operation_id:
             op = self._get_operation(state.final_review_operation_id)
@@ -1436,14 +1615,26 @@ class _ReviewMixin:
                 self._transition(state, Phase.PRODUCT_READY)
                 return AdvanceResult.TRANSITIONED
             if verdict is None:
-                state.final_review_rounds += 1
-                state.error = f"FINAL_REVIEW_MISSING_VERDICT: Architect completed final review without writing verdict ({why})"
-                if state.final_review_rounds > state.max_final_review_rounds:
+                budget_dec = evaluate_retry_budget(
+                    state,
+                    RetryContext(
+                        budget=BudgetKey.FINAL_REVIEW,
+                        scope="RUN",
+                        failure_class=FailureClass.TRANSIENT,
+                        failure_code="FINAL_REVIEW_MISSING_VERDICT",
+                    ),
+                )
+                if state.final_review_rounds >= state.max_final_review_rounds or budget_dec.outcome is RetryOutcome.BUDGET_EXHAUSTED:
+                    state.error = self._final_review_exhausted_error(
+                        state, f"Architect completed final review without writing verdict ({why})",
+                    )
                     state.exit_code = 3
                     self._transition(state, Phase.WAITING_FOR_HUMAN)
                     return AdvanceResult.WAITING_FOR_HUMAN
+                state.final_review_rounds += 1
+                state.error = f"FINAL_REVIEW_MISSING_VERDICT: Architect completed final review without writing verdict ({why})"
 
-        if verdict is not None:
+        if verdict is not None and not ok:
             # A rejected (or stale) final review routes bounded corrective work
             # through the existing rework mechanisms; it is never ignored.
             outcome = self._route_final_review_failure(state, ws, verdict, why)
@@ -1605,7 +1796,7 @@ class _ReviewMixin:
         from validators.harness import review_gate
 
         if state.final_review_rounds > state.max_final_review_rounds:
-            state.error = "FINAL_REVIEW_BUDGET_EXHAUSTED: no final-review rounds remain"
+            state.error = self._final_review_exhausted_error(state, "no final-review rounds remain")
             state.exit_code = 3
             self._transition(state, Phase.WAITING_FOR_HUMAN)
             return AdvanceResult.WAITING_FOR_HUMAN
@@ -1686,12 +1877,15 @@ class _ReviewMixin:
         except OperationContentionError:
             return AdvanceResult.WAITING_FOR_OPERATION
         except Exception as exc:
-            state.error = f"Final review dispatch failed: {exc}"
-            state.final_review_rounds += 1
-            if state.final_review_rounds > state.max_final_review_rounds:
+            if state.final_review_rounds >= state.max_final_review_rounds:
+                state.error = self._final_review_exhausted_error(
+                    state, f"final review dispatch failed ({exc})",
+                )
                 state.exit_code = 3
                 self._transition(state, Phase.WAITING_FOR_HUMAN)
                 return AdvanceResult.WAITING_FOR_HUMAN
+            state.final_review_rounds += 1
+            state.error = f"Final review dispatch failed: {exc}"
             return AdvanceResult.TRANSITIONED
 
     @staticmethod

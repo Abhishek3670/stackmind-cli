@@ -288,16 +288,27 @@ class _GitopsMixin:
         self._ensure_release_documentation(ws, state)
 
         # ── Authoritative delivery-integrity release gate (SDP-FIX-009) ──
+        from validators.harness import review_gate
         from validators.harness.delivery_integrity import (
             decision_is_current,
             evaluate_release_readiness,
             persist_release_decision,
+            revalidate_stale_deliverables,
             structured_blockers,
         )
 
         release_decision = evaluate_release_readiness(
             ws, state, require_documentation=True, integration_op=integration_op
         )
+        if not release_decision.passed:
+            cleaned_reviews = []
+            if hasattr(self, "_reconcile_stranded_review_orders"):
+                cleaned_reviews = self._reconcile_stranded_review_orders(ws, state)
+            reval = revalidate_stale_deliverables(ws, state)
+            if cleaned_reviews or reval.get("revalidated"):
+                release_decision = evaluate_release_readiness(
+                    ws, state, require_documentation=True, integration_op=integration_op
+                )
         persist_release_decision(
             ws,
             release_decision,
@@ -341,12 +352,7 @@ class _GitopsMixin:
             # Bounded retry: if gitops retries exhausted, halt at WAITING_FOR_HUMAN
             if state.gitops_retries < state.max_gitops_retries:
                 state.gitops_retries += 1
-                final_verdict_file = ws / ".sync" / "reviews" / "architect" / f"{state.run_id}.json"
-                if final_verdict_file.is_file():
-                    try:
-                        final_verdict_file.unlink()
-                    except Exception:
-                        pass
+                review_gate.archive_final_verdict(ws, state.run_id, suffix="release-blocked")
                 self._transition(state, Phase.FINAL_REVIEW)
                 return AdvanceResult.TRANSITIONED
             else:
@@ -388,12 +394,7 @@ class _GitopsMixin:
             )
             if state.gitops_retries < state.max_gitops_retries:
                 state.gitops_retries += 1
-                final_verdict_file = ws / ".sync" / "reviews" / "architect" / f"{state.run_id}.json"
-                if final_verdict_file.is_file():
-                    try:
-                        final_verdict_file.unlink()
-                    except Exception:
-                        pass
+                review_gate.archive_final_verdict(ws, state.run_id, suffix="release-stale")
                 self._transition(state, Phase.FINAL_REVIEW)
                 return AdvanceResult.TRANSITIONED
             else:

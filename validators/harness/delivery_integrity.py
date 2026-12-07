@@ -622,20 +622,39 @@ def evaluate_planning_completeness(
         {"ownerless_criteria_work_orders": criteria_ownerless},
     ))
 
-    # Dependencies: every referenced ID exists and the graph is acyclic.
-    superseded_deps = set(KNOWN_SUPERSEDED_WO_IDS)
+    # Dependencies: every referenced ID exists in published orders or canonical completed/cancelled state.
+    resolved_external_deps = set(KNOWN_SUPERSEDED_WO_IDS)
     if state is not None:
-        superseded_deps.update(getattr(state, "superseded_wo_ids", []) or [])
+        resolved_external_deps.update(str(w) for w in (getattr(state, "superseded_wo_ids", []) or []) if w)
+        resolved_external_deps.update(str(w) for w in (getattr(state, "completed_wo_ids", []) or []) if w)
+    for bucket_name in ("CANCELLED", "COMPLETED"):
+        b_dir = ws / ".sync" / "work-orders" / bucket_name
+        if b_dir.is_dir():
+            resolved_external_deps.update(p.stem for p in b_dir.glob("*.yaml"))
+    idx_file = ws / ".sync" / "work-orders" / "INDEX.yaml"
+    if idx_file.is_file():
+        try:
+            idx_data = yaml.safe_load(idx_file.read_text(encoding="utf-8"))
+            if isinstance(idx_data, dict):
+                for entry in idx_data.get("orders", []) or []:
+                    if isinstance(entry, dict) and entry.get("id"):
+                        if str(entry.get("status") or "").upper() in ("COMPLETED", "CANCELLED", "SUPERSEDED"):
+                            resolved_external_deps.add(str(entry["id"]))
+        except Exception:
+            pass
     missing_deps: dict[str, list[str]] = {}
     for wo_id, wo in orders.items():
-        absent = [dep for dep in _dependencies(wo) if dep not in orders and dep not in (wo_id,) and dep not in superseded_deps]
+        absent = [
+            dep for dep in _dependencies(wo)
+            if dep not in orders and dep != wo_id and dep not in resolved_external_deps
+        ]
         if absent:
             missing_deps[wo_id] = absent
     checks.append(DeliveryCheck(
         "dependencies_resolvable",
         not missing_deps,
         PASSED if not missing_deps else FAILED,
-        "All declared dependencies resolve to published work orders"
+        "All declared dependencies resolve to published or completed work orders"
         if not missing_deps
         else f"Unresolved dependencies: {missing_deps}",
         {"missing_dependencies": missing_deps},
@@ -725,6 +744,7 @@ def evaluate_planning_completeness(
                     is_repair = (
                         t1 in ("FIX", "BUGFIX", "HOTFIX", "REPAIR")
                         or t2 in ("FIX", "BUGFIX", "HOTFIX", "REPAIR")
+                        or (t1 in ("VALIDATION", "QA") and t2 in ("VALIDATION", "QA"))
                         or id1 in d2
                         or id2 in d1
                     )
@@ -1233,6 +1253,84 @@ def _stale_evidence(ws: Path, orders: Mapping[str, Mapping[str, Any]]) -> dict[s
             if not gate_dec.passed:
                 stale[wo_id] = "QA evidence is bound to a superseded artifact revision"
     return stale
+
+
+def revalidate_stale_deliverables(
+    workspace: Path | str,
+    state: Any = None,
+    *,
+    doc_only: bool = True,
+) -> dict[str, list[str]]:
+    """Revalidate modified completed deliverables on disk and refresh verified completion hashes.
+
+    Only updates completion/QA hashes when the deliverable exists cleanly on disk,
+    contains no placeholders, and passes the stack verifier. Code files remain
+    fail-closed unless ``doc_only=False`` is explicitly requested.
+    """
+    from validators.kernel.io import durable_write_yaml
+
+    ws = Path(workspace)
+    comp_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    revalidated: list[str] = []
+    rejected: list[str] = []
+    if not comp_dir.is_dir():
+        return {"revalidated": revalidated, "rejected": rejected}
+
+    for wo_file in sorted(comp_dir.glob("*.yaml")):
+        try:
+            wo_data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(wo_data, dict):
+            continue
+        wo_id = str(wo_data.get("id") or wo_file.stem)
+        completion = wo_data.get("completion")
+        if not isinstance(completion, dict):
+            continue
+        recorded_hashes = completion.get("deliverable_hashes")
+        if not isinstance(recorded_hashes, dict):
+            continue
+
+        updated_wo = False
+        for rel in _declared_paths(wo_data):
+            expected = str(recorded_hashes.get(rel) or "")
+            resolved = _contained(ws, rel)
+            if resolved is None or not resolved.is_file():
+                continue
+            digest = sha256_file(resolved)
+            if not digest or expected == digest:
+                continue
+            ext = resolved.suffix.lower()
+            if doc_only and ext not in DOC_EXTENSIONS:
+                continue
+            try:
+                text = resolved.read_text(encoding="utf-8")
+            except Exception:
+                rejected.append(f"{wo_id}:{rel}:unreadable")
+                continue
+            placeholder = _looks_like_placeholder(text, rel)
+            if placeholder:
+                rejected.append(f"{wo_id}:{rel}:{placeholder}")
+                continue
+            ok, reason, _ = review_gate.run_stack_appropriate_verifier(ws, wo_id, wo_data)
+            if not ok:
+                rejected.append(f"{wo_id}:{rel}:{reason}")
+                continue
+
+            recorded_hashes[rel] = digest
+            completion["revalidated_at"] = datetime.now(timezone.utc).isoformat()
+            updated_wo = True
+            revalidated.append(f"{wo_id}:{rel}")
+
+        if updated_wo:
+            durable_write_yaml(wo_file, wo_data)
+            verdict = review_gate.load_qa_verdict(ws, wo_id)
+            if isinstance(verdict, dict) and str(verdict.get("verdict", "")).upper() == review_gate.QA_PASS:
+                verdict["subject_hash"] = review_gate.subject_hash(ws, wo_id, wo_data)
+                verdict["revalidated_at"] = datetime.now(timezone.utc).isoformat()
+                review_gate.persist_qa_verdict(ws, verdict)
+
+    return {"revalidated": revalidated, "rejected": rejected}
 
 
 def evaluate_release_readiness(

@@ -2040,6 +2040,16 @@ class SessionManager:
 
         # Synchronize INDEX.yaml and TREE.yaml with the unblocked work orders
         try:
+            if hasattr(self.supervisor, "_reconcile_stranded_review_orders"):
+                self.supervisor._reconcile_stranded_review_orders(ws, state)
+        except Exception:
+            pass
+        try:
+            from validators.harness.delivery_integrity import revalidate_stale_deliverables
+            revalidate_stale_deliverables(ws, state)
+        except Exception:
+            pass
+        try:
             from validators.harness.runner import HarnessRunner
             HarnessRunner._sync_index_and_tree_yaml(ws)
         except Exception:
@@ -2370,6 +2380,11 @@ class SessionManager:
                     self.supervisor.save_run_state(state, ws)
                 except Exception:
                     pass
+            try:
+                if hasattr(self.supervisor, "_reconcile_stranded_review_orders"):
+                    self.supervisor._reconcile_stranded_review_orders(ws, state)
+            except Exception:
+                pass
             # If active work orders exist on disk, populate worker_wo_ids before re-attest
             active_dir = ws / ".sync" / "work-orders" / "ACTIVE"
             completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
@@ -3367,6 +3382,8 @@ class SessionManager:
                     if getattr(state, "budget_exhausted", False) or getattr(state, "global_turn_budget", 1) <= 0:
                         is_hard_limitation = True
                     elif any(kw in err_lower for kw in (
+                        "final_review_budget_exhausted",
+                        "max_gitops_retries_exhausted",
                         "daily usage",
                         "daily limit",
                         "insufficient_quota",
