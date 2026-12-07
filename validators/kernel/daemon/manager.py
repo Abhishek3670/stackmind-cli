@@ -1913,10 +1913,11 @@ class SessionManager:
             state.authoring_repair_attempts = 0
             state.final_prerequisite_rounds = 0
             state.final_review_rounds = 0
+            state.gitops_retries = 0
             if hasattr(state, "final_review_history"):
                 state.final_review_history.clear()
             if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
-                for k in ("FINAL_REVIEW", "final_review"):
+                for k in ("FINAL_REVIEW", "final_review", "GITOPS", "gitops"):
                     state.budget_usage.pop(k, None)
         if session.get("state") != "COMPLETED":
             session["state"] = "RUNNING"
