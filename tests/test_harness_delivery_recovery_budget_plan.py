@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from validators.kernel.daemon.manager import SessionManager
 from validators.kernel.daemon.storage import DaemonStorage
 from validators.kernel.daemon.supervisor import (
     AdvanceResult,
+    BudgetExhaustedError,
     LifecycleSupervisor,
     Phase,
     SupervisorOutcome,
@@ -452,10 +455,164 @@ def test_p1b_empty_diff_and_repeated_evidence_and_reserve_halts(tmp_path: Path) 
     assert "REPAIR_REPEATED_EVIDENCE" in str(state.error)
 
 
-# ── P2: Full Multi-Order Acceptance Simulation & Reconciliation ─────────────
+def test_p0c_concurrent_operation_starts_never_overspend_protected_reserve(tmp_path: Path) -> None:
+    """Simultaneous start_turn calls serialize budget reservation atomically and protect QA reserve."""
+    ws = _make_workspace(tmp_path)
+
+    class _ConcurrentFakeManager:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._seq = 0
+            self.accepted: list[str] = []
+
+        def get_session(self, session_id: str) -> dict[str, Any]:
+            return {"session_id": session_id, "workspace": str(ws), "journal": []}
+
+        def start_turn(
+            self,
+            session_id: str,
+            prompt: str,
+            *,
+            role: str = "backend",
+            agent_id: str = "codex",
+            work_order_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            # Artificial delay simulates overlapping daemon work outside supervisor budget lock.
+            time.sleep(0.01)
+            with self._lock:
+                self._seq += 1
+                op_id = f"op-conc-{self._seq}"
+                self.accepted.append(op_id)
+                return {"operation_id": op_id, "status": "RUNNING", "work_order_id": work_order_id}
+
+    mgr = _ConcurrentFakeManager()
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-conc", "Goal", ws, "s-conc")
+    state.budget_cap = 20
+    state.global_turn_budget = 6
+    state.protected_verification_reserve = 4  # Only 2 non-verification turns allowed
+    state.phase = Phase.EXECUTING
+
+    n_threads = 6
+    barrier = threading.Barrier(n_threads)
+    results: list[str] = []
+    errors: list[BaseException] = []
+    out_lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        barrier.wait(timeout=5)
+        try:
+            op = mgr.start_turn(
+                "s-conc",
+                f"Concurrent worker {idx}",
+                role="backend",
+                agent_id="codex",
+                work_order_id=f"WO-{idx + 1:03d}",
+                idempotency_key=f"conc-key-{idx}",
+            )
+            with out_lock:
+                results.append(op["operation_id"])
+        except BudgetExhaustedError as exc:
+            with out_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len(results) == 2
+    assert len(errors) == n_threads - 2
+    assert state.global_turn_budget == 4
+    assert state.protected_verification_reserve == 4
+    active_reservations = {
+        k: v for k, v in state.reserved_operations.items() if not v.get("released")
+    }
+    assert set(active_reservations.keys()) == set(mgr.accepted) == set(results)
 
 
-def test_p2_disposable_workspace_weak_model_repair_to_release_complete(tmp_path: Path) -> None:
+def test_p0c_concurrent_daemon_rejection_releases_provisional_reservation(tmp_path: Path) -> None:
+    """When daemon rejects concurrent start_turn calls, provisional reservations roll back with 0 leakage."""
+    ws = _make_workspace(tmp_path)
+
+    class _SelectiveRejectManager:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._seq = 0
+            self.accepted: list[str] = []
+
+        def get_session(self, session_id: str) -> dict[str, Any]:
+            return {"session_id": session_id, "workspace": str(ws), "journal": []}
+
+        def start_turn(
+            self,
+            session_id: str,
+            prompt: str,
+            *,
+            role: str = "backend",
+            agent_id: str = "codex",
+            work_order_id: str | None = None,
+            idempotency_key: str | None = None,
+        ) -> dict[str, Any]:
+            with self._lock:
+                self._seq += 1
+                if self._seq > 1:
+                    raise RuntimeError("slot contended")
+                op_id = f"op-win-{self._seq}"
+                self.accepted.append(op_id)
+                return {"operation_id": op_id, "status": "RUNNING"}
+
+    mgr = _SelectiveRejectManager()
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-reject", "Goal", ws, "s-rej")
+    state.budget_cap = 20
+    state.global_turn_budget = 10
+    state.protected_verification_reserve = 4
+    state.phase = Phase.EXECUTING
+
+    n_threads = 4
+    barrier = threading.Barrier(n_threads)
+    rejected = 0
+    rej_lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        nonlocal rejected
+        barrier.wait(timeout=5)
+        try:
+            mgr.start_turn(
+                "s-rej",
+                f"Turn {idx}",
+                role="backend",
+                agent_id="codex",
+                work_order_id=f"WO-{idx + 1:03d}",
+                idempotency_key=f"rej-key-{idx}",
+            )
+        except RuntimeError:
+            with rej_lock:
+                rejected += 1
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert rejected == n_threads - 1
+    assert state.global_turn_budget == 9
+    active_reservations = {
+        k: v for k, v in state.reserved_operations.items() if not v.get("released")
+    }
+    assert set(active_reservations.keys()) == set(mgr.accepted)
+    assert not any(k.startswith("pending:") for k in state.reserved_operations)
+
+
+# ── P2: Full Multi-Order Acceptance Scripted Simulation & Reconciliation ────
+
+
+def test_p2_disposable_workspace_simulated_repair_to_release_complete(tmp_path: Path) -> None:
+    """Deterministic scripted simulation (manual file edits and injected verdicts; live provider test separate)."""
     ws = tmp_path / "repo"
     ws.mkdir()
     _init_git_repo(ws)

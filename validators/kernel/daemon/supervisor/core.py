@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,10 @@ from .attempts import (
     FailureClass,
     RetryContext,
     RetryOutcome,
+    _budget_lock_for,
+    bind_operation_reservation,
     evaluate_retry_budget,
+    release_operation_turn,
     reserve_operation_turn,
     start_attempt,
 )
@@ -663,7 +667,7 @@ class LifecycleSupervisor(
                 ):
                     stage = "planning"
 
-                reserve = max(0, int(getattr(state, "protected_verification_reserve", 0) or 0))
+                pending_token: str | None = None
                 if "idempotency_key" not in kwargs or not kwargs.get("idempotency_key"):
                     prompt_arg = kwargs.get("prompt") if "prompt" in kwargs else (args[1] if len(args) > 1 else "")
                     wo_key = str(kwargs.get("work_order_id") or "-")
@@ -686,71 +690,96 @@ class LifecycleSupervisor(
                     if accepts_kw:
                         kwargs["idempotency_key"] = gen_idem
                 active_idem_key = kwargs.get("idempotency_key")
-                is_known_replay = False
-                if isinstance(active_idem_key, str) and active_idem_key.strip() and hasattr(self.manager, "get_session"):
-                    try:
-                        sess_rec = self.manager.get_session(state.session_id) or {}
-                        for jrec in reversed(sess_rec.get("journal", []) or []):
-                            jmeta = jrec.get("metadata") if isinstance(jrec, dict) and isinstance(jrec.get("metadata"), dict) else {}
-                            if jmeta.get("idempotency_key") == active_idem_key and str(jrec.get("status") or "").upper() not in ("CANCELLED", "CANCELED"):
-                                is_known_replay = True
-                                break
-                    except Exception:
-                        is_known_replay = False
-                if not is_known_replay and (
-                    state.global_turn_budget <= 0
-                    or (not is_verification and reserve > 0 and (state.global_turn_budget - reserve) <= 0)
-                ):
-                    state.budget_exhausted = state.global_turn_budget <= 0
-                    state.error = (
-                        "BUDGET_EXHAUSTED: Global turn budget (B) reached 0."
-                        if state.global_turn_budget <= 0
-                        else "BUDGET_EXHAUSTED: Protected verification reserve (QA/final-review/release) cannot be consumed by non-verification turns."
-                    )
-                    state.exit_code = EXIT_BUDGET_EXHAUSTED
-                    self._transition(state, Phase.WAITING_FOR_HUMAN)
-                    self._sync_budget_file(state)
-                    if hasattr(self, "manager") and hasattr(self.manager, "events"):
-                        self.manager.events.publish(
-                            "run.phase",
-                            state.session_id,
-                            run_id=state.run_id,
-                            phase=state.phase.value,
-                            goal=state.product_goal,
-                            error=state.error,
-                        )
-                    if state.workspace:
+                with _budget_lock_for(state):
+                    is_known_replay = False
+                    if isinstance(active_idem_key, str) and active_idem_key.strip() and hasattr(self.manager, "get_session"):
                         try:
-                            self.save_run_state(state, Path(state.workspace))
+                            sess_rec = self.manager.get_session(state.session_id) or {}
+                            for jrec in reversed(sess_rec.get("journal", []) or []):
+                                jmeta = jrec.get("metadata") if isinstance(jrec, dict) and isinstance(jrec.get("metadata"), dict) else {}
+                                if jmeta.get("idempotency_key") == active_idem_key and str(jrec.get("status") or "").upper() not in ("CANCELLED", "CANCELED"):
+                                    is_known_replay = True
+                                    break
                         except Exception:
-                            pass
-                    raise BudgetExhaustedError(state.error)
-
-            result = original_start_turn(*args, **kwargs)
-            if state is not None:
-                op_id = result.get("operation_id") if isinstance(result, dict) else None
-                replay = bool(isinstance(result, dict) and result.get("_idempotent_replay"))
-                reserve_operation_turn(
-                    state,
-                    op_id,
-                    role=role_low,
-                    stage=stage,
-                    idempotent_replay=replay,
-                )
-                if op_id and hasattr(self.manager, "update_operation_handoff"):
-                    reservation = (getattr(state, "reserved_operations", None) or {}).get(str(op_id))
-                    if reservation is not None:
+                            is_known_replay = False
+                    if not is_known_replay:
+                        candidate_token = f"pending:{uuid.uuid4().hex}"
                         try:
-                            self.manager.update_operation_handoff(
-                                str(op_id),
-                                budget_reservation=dict(reservation),
+                            reserve_operation_turn(
+                                state,
+                                candidate_token,
+                                role=role_low,
+                                stage=stage,
+                                idempotent_replay=False,
                             )
-                        except Exception:
-                            pass
-                self._sync_budget_file(state)
+                            pending_token = candidate_token
+                        except BudgetExhaustedError as exc:
+                            state.budget_exhausted = state.global_turn_budget <= 0
+                            state.error = str(exc)
+                            state.exit_code = EXIT_BUDGET_EXHAUSTED
+                            self._transition(state, Phase.WAITING_FOR_HUMAN)
+                            self._sync_budget_file(state)
+                            if hasattr(self, "manager") and hasattr(self.manager, "events"):
+                                self.manager.events.publish(
+                                    "run.phase",
+                                    state.session_id,
+                                    run_id=state.run_id,
+                                    phase=state.phase.value,
+                                    goal=state.product_goal,
+                                    error=state.error,
+                                )
+                            if state.workspace:
+                                try:
+                                    self.save_run_state(state, Path(state.workspace))
+                                except Exception:
+                                    pass
+                            raise
+
+                try:
+                    result = original_start_turn(*args, **kwargs)
+                except Exception:
+                    if pending_token:
+                        with _budget_lock_for(state):
+                            release_operation_turn(state, pending_token)
+                            if isinstance(getattr(state, "reserved_operations", None), dict):
+                                state.reserved_operations.pop(pending_token, None)
+                            self._sync_budget_file(state)
+                    raise
+
+                with _budget_lock_for(state):
+                    op_id = result.get("operation_id") if isinstance(result, dict) else None
+                    replay = bool(isinstance(result, dict) and result.get("_idempotent_replay"))
+                    if pending_token:
+                        if replay:
+                            release_operation_turn(state, pending_token)
+                            if isinstance(getattr(state, "reserved_operations", None), dict):
+                                state.reserved_operations.pop(pending_token, None)
+                        elif op_id:
+                            bind_operation_reservation(state, pending_token, str(op_id))
+                    elif op_id and not replay:
+                        reserve_operation_turn(
+                            state,
+                            op_id,
+                            role=role_low,
+                            stage=stage,
+                            idempotent_replay=False,
+                        )
+                    if op_id and hasattr(self.manager, "update_operation_handoff"):
+                        reservation = (getattr(state, "reserved_operations", None) or {}).get(str(op_id))
+                        if reservation is not None:
+                            try:
+                                self.manager.update_operation_handoff(
+                                    str(op_id),
+                                    budget_reservation=dict(reservation),
+                                )
+                            except Exception:
+                                pass
+                    self._sync_budget_file(state)
                 if getattr(state, "workspace", None):
                     self.sync_tree_state(state)
-            return result
+                return result
+
+            return original_start_turn(*args, **kwargs)
 
         self.manager.start_turn = hooked_start_turn
 

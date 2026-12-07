@@ -33,12 +33,30 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 logger = logging.getLogger("stackmind.supervisor")
+_BUDGET_LOCK_GUARD = threading.Lock()
+
+
+def _budget_lock_for(state: Any) -> threading.RLock:
+    """Return the per-RunState reentrant lock serializing budget mutations."""
+    lock = getattr(state, "_budget_op_lock", None)
+    if isinstance(lock, type(threading.RLock())):
+        return lock
+    with _BUDGET_LOCK_GUARD:
+        lock = getattr(state, "_budget_op_lock", None)
+        if not isinstance(lock, type(threading.RLock())):
+            lock = threading.RLock()
+            try:
+                setattr(state, "_budget_op_lock", lock)
+            except Exception:
+                pass
+        return lock
 
 
 # ── Failure taxonomy ────────────────────────────────────────────────────
@@ -1382,65 +1400,104 @@ def reserve_operation_turn(
 
     if idempotent_replay:
         return False
-    op_key = str(operation_id or "").strip()
-    reserved = getattr(state, "reserved_operations", None)
-    if not isinstance(reserved, dict):
-        reserved = {}
-        state.reserved_operations = reserved
-    if op_key and op_key in reserved and not reserved[op_key].get("released"):
-        return False
+    with _budget_lock_for(state):
+        op_key = str(operation_id or "").strip()
+        reserved = getattr(state, "reserved_operations", None)
+        if not isinstance(reserved, dict):
+            reserved = {}
+            state.reserved_operations = reserved
+        if op_key and op_key in reserved and not reserved[op_key].get("released"):
+            return False
 
-    role_low = str(role or "").lower()
-    is_verification = stage == "verification_reserve" or role_low in ("qa", "gitops")
-    reserve = max(0, int(getattr(state, "protected_verification_reserve", 0) or 0))
-    total_rem = int(getattr(state, "global_turn_budget", 0) or 0)
-    if total_rem <= 0:
-        raise BudgetExhaustedError("Global turn budget exhausted.")
-    if not is_verification and reserve > 0 and (total_rem - reserve) <= 0:
-        raise BudgetExhaustedError(
-            "Protected verification reserve (QA/final-review/release) cannot be consumed by non-verification turns."
-        )
+        role_low = str(role or "").lower()
+        is_verification = stage == "verification_reserve" or role_low in ("qa", "gitops")
+        reserve = max(0, int(getattr(state, "protected_verification_reserve", 0) or 0))
+        total_rem = int(getattr(state, "global_turn_budget", 0) or 0)
+        if total_rem <= 0:
+            raise BudgetExhaustedError("BUDGET_EXHAUSTED: Global turn budget (B) reached 0.")
+        if not is_verification and reserve > 0 and (total_rem - reserve) <= 0:
+            raise BudgetExhaustedError(
+                "BUDGET_EXHAUSTED: Protected verification reserve (QA/final-review/release) cannot be consumed by non-verification turns."
+            )
 
-    state.global_turn_budget = max(0, total_rem - 1)
-    if is_verification and reserve > 0 and state.global_turn_budget < reserve:
-        state.protected_verification_reserve = max(0, reserve - 1)
+        state.global_turn_budget = max(0, total_rem - 1)
+        reserve_dec = 0
+        if is_verification and reserve > 0 and state.global_turn_budget < reserve:
+            state.protected_verification_reserve = max(0, reserve - 1)
+            reserve_dec = 1
 
-    stage_rem = getattr(state, "stage_remaining", None)
-    if isinstance(stage_rem, dict):
-        target_stage = "verification_reserve" if is_verification else stage
-        if target_stage in stage_rem and stage_rem[target_stage] > 0:
-            stage_rem[target_stage] = max(0, int(stage_rem[target_stage]) - 1)
+        stage_rem = getattr(state, "stage_remaining", None)
+        if isinstance(stage_rem, dict):
+            target_stage = "verification_reserve" if is_verification else stage
+            if target_stage in stage_rem and stage_rem[target_stage] > 0:
+                stage_rem[target_stage] = max(0, int(stage_rem[target_stage]) - 1)
 
-    if op_key:
-        reserved[op_key] = {
-            "stage": "verification_reserve" if is_verification else stage,
-            "role": role_low,
-            "amount": 1,
-            "released": False,
-        }
-    return True
+        if op_key:
+            reserved[op_key] = {
+                "stage": "verification_reserve" if is_verification else stage,
+                "role": role_low,
+                "amount": 1,
+                "reserve_decremented": reserve_dec,
+                "released": False,
+            }
+        return True
 
 
 def release_operation_turn(state: Any, operation_id: str | None) -> bool:
     """Release an unused reservation when operation acceptance fails cleanly."""
     op_key = str(operation_id or "").strip()
-    reserved = getattr(state, "reserved_operations", None)
-    if not op_key or not isinstance(reserved, dict):
+    if not op_key:
         return False
-    rec = reserved.get(op_key)
-    if not isinstance(rec, dict) or rec.get("released"):
+    with _budget_lock_for(state):
+        reserved = getattr(state, "reserved_operations", None)
+        if not isinstance(reserved, dict):
+            return False
+        rec = reserved.get(op_key)
+        if not isinstance(rec, dict) or rec.get("released"):
+            return False
+        rec["released"] = True
+        amt = int(rec.get("amount", 1) or 1)
+        cap = int(getattr(state, "budget_cap", 0) or 0)
+        state.global_turn_budget = (
+            min(cap, state.global_turn_budget + amt) if cap > 0 else state.global_turn_budget + amt
+        )
+        res_dec = int(rec.get("reserve_decremented", 0) or 0)
+        if res_dec > 0:
+            state.protected_verification_reserve = int(
+                getattr(state, "protected_verification_reserve", 0) or 0
+            ) + res_dec
+        stage_rem = getattr(state, "stage_remaining", None)
+        stage_name = str(rec.get("stage") or "implementation")
+        if isinstance(stage_rem, dict) and stage_name in stage_rem:
+            stage_rem[stage_name] = int(stage_rem[stage_name]) + amt
+        return True
+
+
+def bind_operation_reservation(state: Any, pending_key: str, operation_id: str | None) -> bool:
+    """Atomically rekey a provisional reservation onto the accepted operation ID.
+
+    If ``operation_id`` is already reserved (e.g. concurrent idempotent replay),
+    releases the provisional slot cleanly instead of charging twice.
+    """
+    p_key = str(pending_key or "").strip()
+    real_key = str(operation_id or "").strip()
+    if not p_key:
         return False
-    rec["released"] = True
-    amt = int(rec.get("amount", 1) or 1)
-    cap = int(getattr(state, "budget_cap", 0) or 0)
-    state.global_turn_budget = (
-        min(cap, state.global_turn_budget + amt) if cap > 0 else state.global_turn_budget + amt
-    )
-    stage_rem = getattr(state, "stage_remaining", None)
-    stage_name = str(rec.get("stage") or "implementation")
-    if isinstance(stage_rem, dict) and stage_name in stage_rem:
-        stage_rem[stage_name] = int(stage_rem[stage_name]) + amt
-    return True
+    with _budget_lock_for(state):
+        reserved = getattr(state, "reserved_operations", None)
+        if not isinstance(reserved, dict):
+            return False
+        rec = reserved.get(p_key)
+        if not isinstance(rec, dict) or rec.get("released"):
+            return False
+        if not real_key or real_key == p_key:
+            return True
+        if real_key in reserved and not reserved[real_key].get("released"):
+            release_operation_turn(state, p_key)
+            reserved.pop(p_key, None)
+            return False
+        reserved[real_key] = reserved.pop(p_key)
+        return True
 
 
 def grant_progress_budget_tranche(
