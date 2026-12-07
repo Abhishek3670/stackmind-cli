@@ -609,6 +609,76 @@ class _RecoveryMixin:
         state.architect_repair_operation_id = new_op.get("operation_id")
         return AdvanceResult.WAITING_FOR_OPERATION
 
+    def _can_enter_recovery(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str | None,
+        *,
+        failure_code: str | None = None,
+        reason: str = "",
+        require_recorded_blocker: bool = False,
+    ) -> tuple[bool, str]:
+        """Verify all P0-A recovery preconditions before dispatching an Architect recovery turn."""
+        from .attempts import classify_failure
+        from validators.kernel.work_order_ops import scan_canonical_work_orders
+
+        if not wo_id or not str(wo_id).strip():
+            return False, "Missing recovery target work order"
+        wo_key = str(wo_id).strip()
+        if wo_key != "SYSTEM_UNIDENTIFIABLE" and not wo_key.startswith(("PLAN_DEV_", "WO-000")):
+            reg = scan_canonical_work_orders(ws)
+            if reg.duplicates or reg.mismatches:
+                conflict_parts = [f"duplicate {k}" for k in sorted(reg.duplicates)] + [
+                    f"mismatch {k}" for k in sorted(reg.mismatches)
+                ]
+                return False, f"WORK_ORDER_REGISTRY_CONFLICT: {'; '.join(conflict_parts[:3])}"
+            has_store = bool(reg.records or reg.duplicates or reg.contracts)
+            if reg.is_terminal(wo_key) or (has_store and not reg.has_canonical_record(wo_key)):
+                return False, f"Invalid or terminal recovery target {wo_key}"
+
+        attempts = state.recovery_attempts.get(wo_key, 0)
+        if attempts >= state.max_retries:
+            return (
+                False,
+                f"Architect recovery attempts for {wo_key} exhausted ({attempts}/{state.max_retries}); human intervention required",
+            )
+
+        ev = (getattr(state, "worker_blockers", None) or {}).get(wo_key) or {}
+        disp = (getattr(state, "dispatch_failures", None) or {}).get(wo_key) or {}
+        if require_recorded_blocker and not ev and not disp:
+            return False, f"No matching recorded blocker for {wo_key}"
+
+        f_code = failure_code or ev.get("failure_code") or disp.get("failure_code")
+        if require_recorded_blocker and not ev and not f_code and not reason:
+            return False, f"No matching blocker reason or failure code for {wo_key}"
+
+        f_class = classify_failure(f_code)
+        if f_class in (FailureClass.HUMAN_APPROVAL_WAIT, FailureClass.BUDGET_EXHAUSTED):
+            return (
+                False,
+                f"Deterministic policy halt for {wo_key} ({f_code or f_class.value}): non-retryable human/budget gate",
+            )
+        if str(f_code or "").upper() == "NO_PROGRESS_LOOP" and attempts >= 1:
+            return (
+                False,
+                f"Deterministic policy halt for {wo_key} (NO_PROGRESS_LOOP): repeated no-progress loop requires human review",
+            )
+        if ev:
+            ev_key = self._recovery_evidence_digest(state, ws, wo_key, f_code, ev)
+            already_tried = any(
+                isinstance(entry, dict)
+                and entry.get("applied") is True
+                and entry.get("evidence_key") == ev_key
+                for entry in state.recovery_decisions
+            )
+            if already_tried:
+                return (
+                    False,
+                    f"Deterministic policy halt for {wo_key} ({f_code or f_class.value}): repeated failure evidence requires human review",
+                )
+        return True, ""
+
     def _advance_recovery_decision(self, state: RunState) -> AdvanceResult:
         """ARCHITECT_RECOVERY_DECISION: validate and apply the Architect's decision.
 
@@ -668,27 +738,12 @@ class _RecoveryMixin:
         self._current_recovery_failure_code = (state.worker_blockers.get(str(wo_id)) or {}).get("failure_code")
 
         # Deterministic policy pre-route before dispatching an Architect LLM turn:
-        # halt immediately on repeated identical evidence or non-retryable human/budget gates.
+        # require canonical nonterminal target, matching blocker, retryable/recovery-required class,
+        # unseen evidence fingerprint, and remaining attempts.
         if wo_id and not state.recovery_decision_operation_id:
-            from .attempts import classify_failure
-
-            ev = state.worker_blockers.get(str(wo_id)) or {}
-            f_code = ev.get("failure_code")
-            f_class = classify_failure(f_code)
-            ev_key = self._recovery_evidence_digest(state, ws, str(wo_id), f_code, ev)
-            already_tried = any(
-                isinstance(entry, dict)
-                and entry.get("applied") is True
-                and entry.get("evidence_key") == ev_key
-                for entry in state.recovery_decisions
-            )
-            if already_tried or f_class in (FailureClass.HUMAN_APPROVAL_WAIT, FailureClass.BUDGET_EXHAUSTED) or (
-                str(f_code or "").upper() == "NO_PROGRESS_LOOP" and attempts >= 1
-            ):
-                state.error = (
-                    f"Deterministic policy halt for {wo_id} ({f_code or f_class.value}): "
-                    "non-retryable or repeated failure evidence requires human review"
-                )
+            can_recover, deny_reason = self._can_enter_recovery(state, ws, str(wo_id))
+            if not can_recover:
+                state.error = deny_reason
                 state.exit_code = 3
                 self._transition(state, Phase.WAITING_FOR_HUMAN)
                 return AdvanceResult.WAITING_FOR_HUMAN
@@ -823,15 +878,33 @@ class _RecoveryMixin:
                         state.recovery_wo_id = wo_id
 
         if not wo_id:
-            # No work order is blocked and no recovery target exists.
-            # Transition cleanly to INTEGRATION_REVIEW or DISPATCHING instead of falsely failing.
-            state.error = None
-            non_gitops = [wid for wid in getattr(state, "worker_wo_ids", []) if wid != getattr(state, "gitops_wo_id", None)]
-            if non_gitops and all(wid in getattr(state, "completed_wo_ids", []) for wid in non_gitops):
+            # Check if pending ineligible worker WOs remain without any runnable path; halt immediately instead of bouncing.
+            pending_wo_ids = [
+                wid for wid in getattr(state, "worker_wo_ids", [])
+                if wid not in getattr(state, "completed_wo_ids", [])
+                and wid not in getattr(state, "failed_wo_ids", [])
+                and wid not in getattr(state, "superseded_wo_ids", [])
+                and wid != getattr(state, "gitops_wo_id", None)
+            ]
+            if not pending_wo_ids:
+                state.error = None
                 self._transition(state, Phase.INTEGRATION_REVIEW)
-            else:
+                return AdvanceResult.TRANSITIONED
+            has_runnable = any(
+                self._dispatch_block_reason(state, wid) is None
+                for wid in pending_wo_ids
+            ) if hasattr(self, "_dispatch_block_reason") else True
+            if has_runnable:
+                state.error = None
                 self._transition(state, Phase.DISPATCHING)
-            return AdvanceResult.TRANSITIONED
+                return AdvanceResult.TRANSITIONED
+            state.error = (
+                "DISPATCH_NO_EXECUTABLE_WORK: no recovery target exists and no pending work order "
+                f"is eligible for execution ({pending_wo_ids})"
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
 
         if wo_id:
             decision, decision_error = self._load_recovery_decision(ws, str(wo_id), {})
@@ -883,6 +956,7 @@ class _RecoveryMixin:
         reason: str,
         issues: Any = None,
         archive_failed_artifacts: bool = False,
+        source: str = "authoring",
     ) -> AdvanceResult:
         """Transition to ARCHITECT_REPAIR and dispatch a bounded repair turn.
 
@@ -903,7 +977,7 @@ class _RecoveryMixin:
             state.readiness_issues = [
                 i.to_dict() if hasattr(i, "to_dict") else dict(i) for i in issues
             ]
-        state.repair_context = {"source": "authoring"}
+        state.repair_context = {"source": source}
         ws = Path(state.workspace)
         self._transition(state, Phase.ARCHITECT_REPAIR)
         state.authoring_revision += 1
@@ -1057,6 +1131,18 @@ class _RecoveryMixin:
         here, so the prompt never claims "affected: none" while demanding fixes.
         """
         issues = [i for i in state.readiness_issues[:8] if isinstance(i, dict)]
+        if state.repair_context.get("source") == "dispatch_ownership":
+            rejection_context = (
+                "The canonical work-order set failed a pre-dispatch ownership check. "
+                "Do not create another work order to solve this. Re-scope or cancel the redundant order, "
+                "or add an explicit dependency only when the writes must be sequential. Preserve any "
+                "completed work and keep all remaining deliverables non-overlapping.\n"
+            )
+        else:
+            rejection_context = (
+                f"The previous authoring attempt for plan '{state.plan_id or 'PLAN-001'}' was "
+                "rejected fail-closed and was NOT dispatched to any worker.\n"
+            )
         issue_lines = "\n".join(
             f"- [{i.get('code')}] {i.get('message')}"
             + (f"\n    required_action: {i.get('required_action')}" if i.get("required_action") else "")
@@ -1149,8 +1235,7 @@ class _RecoveryMixin:
         return (
             f"ARCHITECT AUTHORING REPAIR (revision {state.authoring_revision}, "
             f"attempt {state.authoring_repair_attempts}/{state.max_authoring_repairs}).\n\n"
-            f"The previous authoring attempt for plan '{state.plan_id or 'PLAN-001'}' was "
-            f"rejected fail-closed and was NOT dispatched to any worker.\n"
+            f"{rejection_context}"
             f"Failure: {state.error}\n\n"
             f"{collision_directive}"
             f"{ownership_directive}"
@@ -2218,6 +2303,7 @@ class _RecoveryMixin:
         )
         self._archive_stale_inbox_notices(ws)
         state.recovery_decisions.append({**record, "applied": True, "stage": "repair_dispatched"})
+        state.verified_recovery_progress = True
         state.error = (
             f"Recovery action '{state.repair_context.get('action')}' for "
             f"{state.repair_context.get('work_order')} requires artifact repair"

@@ -75,6 +75,8 @@ class HarnessTask:
     deliverable_type: str | None = None
     deliverable_paths: tuple[str, ...] = ()
     is_delivery_status: bool = False
+    is_final_review: bool = False
+    final_review_path: str | None = None
 
 @dataclass(frozen=True)
 class LLMRequest:

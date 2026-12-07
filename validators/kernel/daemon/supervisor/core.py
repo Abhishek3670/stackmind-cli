@@ -6,6 +6,8 @@ Behaviour lives in focused mixin modules; this module assembles them into the pu
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import logging
 import os
@@ -26,6 +28,7 @@ from .attempts import (
     RetryContext,
     RetryOutcome,
     evaluate_retry_budget,
+    reserve_operation_turn,
     start_attempt,
 )
 from .controls import _ControlsMixin
@@ -55,7 +58,9 @@ from .models import (
     OperationContentionError,
     Phase,
     RunState,
+    SupervisorOutcome,
     SupervisorStateManager,
+    classify_supervisor_outcome,
 )
 from .phases import _PhasesMixin
 from .recovery import _RecoveryMixin
@@ -611,8 +616,8 @@ class LifecycleSupervisor(
 
         elif timeout_phase == Phase.DISPATCHING:
             state.error = f"DISPATCH_TIMEOUT: Dispatching timed out after {timeout_val:.1f}s"
-            self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
-            return AdvanceResult.TRANSITIONED
+            self._transition(state, Phase.BLOCKED)
+            return AdvanceResult.BLOCKED
 
         else:
             state.error = f"STATE_TIMEOUT: Phase {timeout_phase.value} timed out after {timeout_val:.1f}s"
@@ -636,10 +641,72 @@ class LifecycleSupervisor(
 
         def hooked_start_turn(*args: Any, **kwargs: Any) -> Any:
             state = self._current_state
+            role_low = str(kwargs.get("role") or "").lower()
+            is_verification = False
+            stage = "implementation"
             if state is not None:
-                if state.global_turn_budget <= 0:
-                    state.budget_exhausted = True
-                    state.error = "BUDGET_EXHAUSTED: Global turn budget (B) reached 0."
+                if role_low in ("qa", "gitops") or state.phase in (
+                    Phase.QA_REVIEW,
+                    Phase.INTEGRATION_REVIEW,
+                    Phase.FINAL_REVIEW,
+                    Phase.GITOPS,
+                ):
+                    is_verification = True
+                    stage = "verification_reserve"
+                elif state.phase in (
+                    Phase.INIT,
+                    Phase.PLANNING,
+                    Phase.AUTHORING,
+                    Phase.AWAITING_APPROVAL,
+                    Phase.AUTHORING_READINESS_GATE,
+                    Phase.ARCHITECT_REPAIR,
+                ):
+                    stage = "planning"
+
+                reserve = max(0, int(getattr(state, "protected_verification_reserve", 0) or 0))
+                if "idempotency_key" not in kwargs or not kwargs.get("idempotency_key"):
+                    prompt_arg = kwargs.get("prompt") if "prompt" in kwargs else (args[1] if len(args) > 1 else "")
+                    wo_key = str(kwargs.get("work_order_id") or "-")
+                    attempt_hint = (
+                        int(state.attempt_counts.get(wo_key, 0) or 0)
+                        + int(state.retry_counts.get(wo_key, 0) or 0)
+                        + int(state.qa_review_attempts.get(wo_key, 0) or 0)
+                        + len(getattr(state, "transitions", []) or [])
+                    )
+                    p_digest = hashlib.sha256(str(prompt_arg or "").encode("utf-8")).hexdigest()[:10]
+                    gen_idem = f"{state.run_id}:{state.phase.value}:{wo_key}:{role_low}:{attempt_hint}:{p_digest}"
+                    try:
+                        sig = inspect.signature(original_start_turn)
+                        accepts_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD or p_name == "idempotency_key"
+                            for p_name, p in sig.parameters.items()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_kw = False
+                    if accepts_kw:
+                        kwargs["idempotency_key"] = gen_idem
+                active_idem_key = kwargs.get("idempotency_key")
+                is_known_replay = False
+                if isinstance(active_idem_key, str) and active_idem_key.strip() and hasattr(self.manager, "get_session"):
+                    try:
+                        sess_rec = self.manager.get_session(state.session_id) or {}
+                        for jrec in reversed(sess_rec.get("journal", []) or []):
+                            jmeta = jrec.get("metadata") if isinstance(jrec, dict) and isinstance(jrec.get("metadata"), dict) else {}
+                            if jmeta.get("idempotency_key") == active_idem_key and str(jrec.get("status") or "").upper() not in ("CANCELLED", "CANCELED"):
+                                is_known_replay = True
+                                break
+                    except Exception:
+                        is_known_replay = False
+                if not is_known_replay and (
+                    state.global_turn_budget <= 0
+                    or (not is_verification and reserve > 0 and (state.global_turn_budget - reserve) <= 0)
+                ):
+                    state.budget_exhausted = state.global_turn_budget <= 0
+                    state.error = (
+                        "BUDGET_EXHAUSTED: Global turn budget (B) reached 0."
+                        if state.global_turn_budget <= 0
+                        else "BUDGET_EXHAUSTED: Protected verification reserve (QA/final-review/release) cannot be consumed by non-verification turns."
+                    )
                     state.exit_code = EXIT_BUDGET_EXHAUSTED
                     self._transition(state, Phase.WAITING_FOR_HUMAN)
                     self._sync_budget_file(state)
@@ -657,11 +724,29 @@ class LifecycleSupervisor(
                             self.save_run_state(state, Path(state.workspace))
                         except Exception:
                             pass
-                    raise BudgetExhaustedError("Global turn budget exhausted.")
+                    raise BudgetExhaustedError(state.error)
 
             result = original_start_turn(*args, **kwargs)
             if state is not None:
-                state.global_turn_budget = max(0, state.global_turn_budget - 1)
+                op_id = result.get("operation_id") if isinstance(result, dict) else None
+                replay = bool(isinstance(result, dict) and result.get("_idempotent_replay"))
+                reserve_operation_turn(
+                    state,
+                    op_id,
+                    role=role_low,
+                    stage=stage,
+                    idempotent_replay=replay,
+                )
+                if op_id and hasattr(self.manager, "update_operation_handoff"):
+                    reservation = (getattr(state, "reserved_operations", None) or {}).get(str(op_id))
+                    if reservation is not None:
+                        try:
+                            self.manager.update_operation_handoff(
+                                str(op_id),
+                                budget_reservation=dict(reservation),
+                            )
+                        except Exception:
+                            pass
                 self._sync_budget_file(state)
                 if getattr(state, "workspace", None):
                     self.sync_tree_state(state)
@@ -684,6 +769,11 @@ class LifecycleSupervisor(
                 "_comment": "SHADOW READ-ONLY COPY -- NOT AN INPUT TO SUPERVISOR ADVANCE LOOP",
                 "remaining_turn_budget": state.global_turn_budget,
                 "initial_turn_budget": state.initial_turn_budget,
+                "budget_cap": getattr(state, "budget_cap", 0),
+                "protected_verification_reserve": getattr(state, "protected_verification_reserve", 0),
+                "stage_allocations": dict(getattr(state, "stage_allocations", {}) or {}),
+                "stage_remaining": dict(getattr(state, "stage_remaining", {}) or {}),
+                "budget_estimate": dict(getattr(state, "budget_estimate", {}) or {}),
                 "budget_exhausted": bool(state.budget_exhausted),
                 "updated_at": _now(),
             }
@@ -732,7 +822,16 @@ class LifecycleSupervisor(
             reconcile_operations(Path(workspace), apply_stale=_repair)
         except Exception:
             pass
-        initial_budget = 18 + 5 * 1  # 23 turns default for initial planning
+        env_budget = os.environ.get("STACKMIND_TURN_BUDGET")
+        try:
+            initial_budget = int(env_budget) if env_budget else (18 + 5 * 1)
+        except ValueError:
+            initial_budget = 18 + 5 * 1
+        cap_env = os.environ.get("STACKMIND_RUN_BUDGET_CAP")
+        try:
+            cap_val = int(cap_env) if cap_env else max(initial_budget, 500)
+        except ValueError:
+            cap_val = max(initial_budget, 500)
         state = RunState(
             run_id=run_id,
             product_goal=product_goal,
@@ -743,6 +842,19 @@ class LifecycleSupervisor(
             execution_profile=profile_val,
             global_turn_budget=initial_budget,
             initial_turn_budget=initial_budget,
+            budget_cap=max(initial_budget, cap_val),
+            stage_allocations={
+                "planning": min(initial_budget, 4),
+                "implementation": max(0, initial_budget - 8),
+                "verification_reserve": min(4, initial_budget),
+                "transport": 0,
+            },
+            stage_remaining={
+                "planning": min(initial_budget, 4),
+                "implementation": max(0, initial_budget - 8),
+                "verification_reserve": min(4, initial_budget),
+                "transport": 0,
+            },
             created_at=now,
             updated_at=now,
         )
@@ -871,6 +983,11 @@ class LifecycleSupervisor(
         self.reconcile_reopened_work_orders(state)
         old_phase = state.phase
         old_budget = state.global_turn_budget
+
+        def _finish(result_val: AdvanceResult) -> AdvanceResult:
+            state.last_outcome = classify_supervisor_outcome(state, result_val).value
+            return result_val
+
         try:
             res = handler(state)
             state.contention_count = 0
@@ -890,26 +1007,32 @@ class LifecycleSupervisor(
 
                 if turn_dispatched or active_op:
                     state.stall_ticks = 0
-                    if hasattr(state, "_zero_turn_phase_count"):
-                        state._zero_turn_phase_count = 0
+                    state.zero_turn_phase_count = 0
                 elif phase_changed:
                     # Track zero-turn phase transitions to detect cyclic oscillations
-                    count = getattr(state, "_zero_turn_phase_count", 0) + 1
-                    state._zero_turn_phase_count = count
+                    count = state.zero_turn_phase_count + 1
+                    state.zero_turn_phase_count = count
                     if count >= 12:
+                        recent_edges = [
+                            f"{t.get('from')}->{t.get('to')}"
+                            for t in (state.transitions or [])[-8:]
+                            if isinstance(t, dict)
+                        ]
+                        trace_str = ", ".join(recent_edges) if recent_edges else "none"
+                        last_disp = getattr(state, "last_dispatch_decision", None) or {}
                         state.error = (
                             f"PHASE_OSCILLATION_LOOP: Supervisor transitioned phases "
                             f"{count} times without dispatching any agent turns "
-                            f"or active operations. Halting at WAITING_FOR_HUMAN."
+                            f"or active operations (trace=[{trace_str}], "
+                            f"last_dispatch={last_disp}). Halting at WAITING_FOR_HUMAN."
                         )
                         state.exit_code = EXIT_RETRIES_EXHAUSTED
-                        state._zero_turn_phase_count = 0
+                        state.zero_turn_phase_count = 0
                         self._transition(state, Phase.WAITING_FOR_HUMAN)
-                        return AdvanceResult.WAITING_FOR_HUMAN
+                        return _finish(AdvanceResult.WAITING_FOR_HUMAN)
                 else:
                     state.stall_ticks += 1
-                    if hasattr(state, "_zero_turn_phase_count"):
-                        state._zero_turn_phase_count = 0
+                    state.zero_turn_phase_count = 0
                     if state.stall_ticks >= state.max_stall_ticks:
                         # Attempt autonomous Architect recovery escalation if retry budget remains
                         recovery_attempts = state.recovery_attempts.get("IDLE_STALL", 0)
@@ -925,7 +1048,7 @@ class LifecycleSupervisor(
                         ):
                             stall_res = self._escalate_idle_stall_to_recovery(state)
                             if stall_res is not None:
-                                return stall_res
+                                return _finish(stall_res)
 
                         state.error = (
                             f"IDLE_STALL (C_stall): Phase {state.phase.value} stalled for "
@@ -934,18 +1057,18 @@ class LifecycleSupervisor(
                         )
                         state.exit_code = EXIT_RETRIES_EXHAUSTED
                         self._transition(state, Phase.WAITING_FOR_HUMAN)
-                        return AdvanceResult.WAITING_FOR_HUMAN
+                        return _finish(AdvanceResult.WAITING_FOR_HUMAN)
             else:
                 state.stall_ticks = 0
 
-            return res
+            return _finish(res)
         except BudgetExhaustedError as exc:
             state.budget_exhausted = True
             state.stall_ticks = 0
             state.error = f"BUDGET_EXHAUSTED: {exc}"
             state.exit_code = EXIT_BUDGET_EXHAUSTED
             self._transition(state, Phase.WAITING_FOR_HUMAN)
-            return AdvanceResult.WAITING_FOR_HUMAN
+            return _finish(AdvanceResult.WAITING_FOR_HUMAN)
         except OperationContentionError as exc:
             state.stall_ticks = 0
             threads_alive = False
@@ -1087,6 +1210,50 @@ class LifecycleSupervisor(
         setattr(state, "_live_operations_lookup_error", None)
         return live
 
+    def _resolve_slot_owner_op_id(self, state: RunState) -> str | None:
+        """Return the operation_id currently owning the session execution slot, if any."""
+        manager = getattr(self, "manager", None)
+        if manager is not None and hasattr(manager, "get_slot_owner_operation"):
+            try:
+                owner = manager.get_slot_owner_operation(state.session_id)
+                if isinstance(owner, dict) and owner.get("operation_id"):
+                    return str(owner["operation_id"])
+            except Exception:
+                pass
+        live = self._live_manager_operations(state) or []
+        for op in live:
+            if isinstance(op, dict) and op.get("operation_id"):
+                return str(op["operation_id"])
+        return None
+
+    def _record_contention_deferral(
+        self,
+        state: RunState,
+        *,
+        subsystem: str,
+        action: str,
+        budget_key: BudgetKey | str,
+        scope: str,
+        work_order_id: str | None = None,
+        fallback_operation_id: str | None = None,
+        reason: str = "slot busy; waiting on active owner",
+    ) -> None:
+        """Record a contention deferral deduplicated by the active slot owner's operation_id."""
+        from .attempts import record_deferral
+
+        slot_owner_id = self._resolve_slot_owner_op_id(state) or fallback_operation_id
+        record_deferral(
+            state,
+            subsystem=subsystem,
+            action=action,
+            deferral=FailureClass.CONTENTION,
+            budget_key=budget_key,
+            scope=scope,
+            operation_id=slot_owner_id,
+            work_order_id=work_order_id,
+            reason=reason,
+        )
+
     @staticmethod
     def _live_operation_freshness(state: Any) -> tuple[float | None, str | None]:
         """Return (snapshot_age_seconds, lookup_error) for bounded TREE freshness checks."""
@@ -1227,6 +1394,8 @@ class LifecycleSupervisor(
             self._notify_waiting_for_human(state, halt_reason)
         elif new_phase != Phase.WAITING_FOR_HUMAN:
             state.waiting_for_human_entered_at = None
+        if new_phase not in (Phase.FAILED, Phase.BLOCKED, Phase.WAITING_FOR_HUMAN):
+            state.exit_code = 0
         if new_phase in (Phase.INIT, Phase.DISPATCHING, Phase.EXECUTING, Phase.PLANNING):
             state.error = None
         state.transitions.append({
@@ -1236,6 +1405,8 @@ class LifecycleSupervisor(
         })
         state.phase = new_phase
         if new_phase == Phase.FAILED:
+            if not state.exit_code:
+                state.exit_code = 1
             self._capture_terminal_crash_bundle(state)
         state.updated_at = now
 
@@ -1300,7 +1471,27 @@ class LifecycleSupervisor(
                 except Exception:
                     pass
 
-        # 3. Audible and Terminal Alerts
+        # 3. Passive human contact: ring terminal bell / beep only when human
+        # approval, scope/registry decision, ambiguous recovery, or budget
+        # extension is genuinely required (never on duplicate/passive polls).
+        sig = (state.phase.value, str(reason or "").strip()[:160])
+        needs_human_chime = any(
+            kw in str(reason or "").lower()
+            for kw in (
+                "budget",
+                "approval",
+                "awaiting_approval",
+                "ambiguous",
+                "conflict",
+                "fail_closed",
+                "re-attest",
+                "exhausted",
+                "human",
+            )
+        )
+        already_chime = getattr(state, "_last_human_alert_sig", None) == sig
+        state._last_human_alert_sig = sig
+        ring = "\a" if (needs_human_chime and not already_chime) else ""
         banner = (
             f"\n"
             f"╔══════════════════════════════════════════════════════════════════╗\n"
@@ -1312,13 +1503,13 @@ class LifecycleSupervisor(
             f"╚══════════════════════════════════════════════════════════════════╝\n"
         )
         try:
-            sys.stderr.write("\a" + banner)
+            sys.stderr.write(ring + banner)
             sys.stderr.flush()
         except Exception:
             pass
 
-        # 4. OS-level non-blocking beep on Windows
-        if sys.platform == "win32":
+        # 4. OS-level non-blocking beep on Windows only for real human decisions
+        if sys.platform == "win32" and needs_human_chime and not already_chime:
             def _safe_beep() -> None:
                 try:
                     import winsound

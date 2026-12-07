@@ -716,6 +716,22 @@ def render_runtime_panel(
     items.append(Text("CURRENT OPERATION", style="bold #a855f7"))
     for op_line in op_lines:
         items.append(op_line)
+    if state is not None and (getattr(state, "initial_turn_budget", 0) or getattr(state, "global_turn_budget", 0)):
+        rem_b = int(getattr(state, "global_turn_budget", 0) or 0)
+        init_b = int(getattr(state, "initial_turn_budget", 0) or 0)
+        res_b = int(getattr(state, "protected_verification_reserve", 0) or 0)
+        cap_b = int(getattr(state, "budget_cap", 0) or 0)
+        b_line = Text("  Budget: ", style="dim #94a3b8")
+        b_line.append(f"{rem_b}/{init_b}", style="bold #e2e8f0")
+        if res_b > 0:
+            b_line.append(f" (qa_reserve={res_b}", style="dim #38bdf8")
+            if cap_b > 0:
+                b_line.append(f", cap={cap_b})", style="dim #38bdf8")
+            else:
+                b_line.append(")", style="dim #38bdf8")
+        elif cap_b > 0:
+            b_line.append(f" (cap={cap_b})", style="dim #94a3b8")
+        items.append(b_line)
     items.append(Text(""))
 
     # 7. Independent scroll indicator (§10)

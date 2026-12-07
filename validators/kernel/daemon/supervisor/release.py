@@ -1068,6 +1068,53 @@ def sync_tree_from_run_state(
             snapshot_age_seconds=snapshot_age_seconds,
             ttl_seconds=ttl,
         )
+        primary_blocker: dict[str, Any] | None = None
+        wb_map = getattr(state, "worker_blockers", None) or {}
+        if not isinstance(wb_map, dict):
+            wb_map = {}
+        agent_owner_lookup = wo_agent_map if isinstance(agents_sec, dict) else {}
+        if blocked_ids:
+            b_wo = blocked_ids[0]
+            ev = wb_map.get(b_wo, {}) if isinstance(wb_map.get(b_wo), dict) else {}
+            live_for_wo = next(
+                (op for op in (live_operations or ()) if isinstance(op, dict) and str(op.get("work_order_id") or "") == b_wo),
+                None,
+            )
+            primary_blocker = {
+                "owner": agent_owner_lookup.get(b_wo, "codex"),
+                "wo_id": b_wo,
+                "operation_id": ev.get("operation_id") or (live_for_wo.get("operation_id") if live_for_wo else None),
+                "age": snapshot_age_seconds if snapshot_age_seconds is not None else 0.0,
+                "next_action": ev.get("resolution") or "Run Architect recovery or unblock work order",
+                "failure_code": ev.get("failure_code") or "WORK_ORDER_BLOCKED",
+            }
+        elif getattr(state, "error", None) or phase_upper in ("BLOCKED", "FAILED", "WAITING_FOR_HUMAN", "AWAITING_APPROVAL"):
+            primary_blocker = {
+                "owner": "architecture" if phase_upper in ("AWAITING_APPROVAL", "WAITING_FOR_HUMAN") else "supervisor",
+                "wo_id": getattr(state, "recovery_wo_id", None) or getattr(state, "planning_wo_id", None) or "-",
+                "operation_id": next((op.get("operation_id") for op in (live_operations or ()) if isinstance(op, dict) and op.get("operation_id")), None),
+                "age": snapshot_age_seconds if snapshot_age_seconds is not None else 0.0,
+                "next_action": ":resume" if phase_upper in ("BLOCKED", "WAITING_FOR_HUMAN") else (":approve" if phase_upper == "AWAITING_APPROVAL" else "Inspect state.error"),
+                "failure_code": phase_upper,
+            }
+        tree_data["canonical_blocker"] = primary_blocker
+        tree_data["progress"] = {
+            "phase": phase_val,
+            "completed_count": int(wo_sec.get("total_completed", len(completed_ids))),
+            "active_count": int(wo_sec.get("total_active", len(worker_ids))),
+            "blocked_count": int(wo_sec.get("total_blocked", len(blocked_ids))),
+            "pending_user_prompts": len(getattr(state, "pending_user_queue", []) or []),
+        }
+        tree_data["budget"] = {
+            "remaining": int(getattr(state, "global_turn_budget", 0) or 0),
+            "initial": int(getattr(state, "initial_turn_budget", 0) or 0),
+            "cap": int(getattr(state, "budget_cap", 0) or 0),
+            "protected_verification_reserve": int(getattr(state, "protected_verification_reserve", 0) or 0),
+            "stage_allocations": dict(getattr(state, "stage_allocations", {}) or {}),
+            "stage_remaining": dict(getattr(state, "stage_remaining", {}) or {}),
+            "estimate": dict(getattr(state, "budget_estimate", {}) or {}),
+            "exhausted": bool(getattr(state, "budget_exhausted", False)),
+        }
         tree_data["projection_version"] = PROJECTION_VERSION
         tree_data["projection_health"] = health
         for cause in [*health.get("violations", []), *health.get("warnings", [])]:

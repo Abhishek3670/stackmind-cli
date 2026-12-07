@@ -1494,6 +1494,12 @@ ARCHITECTURE_ADHOC_TOOL_NAMES = (
     "reopen_work_order",
     "revalidate_work_order",
 )
+ARCHITECTURE_FINAL_REVIEW_TOOL_NAMES = (
+    "read_file", "list_directory", "glob", "grep", "query_graph",
+    "find_symbol", "find_references", "impact_analysis", "dependency_analysis",
+    "git_log", "git_diff", "run_tests", "run_lint", "verify_deliverable",
+    "write_file",
+)
 
 
 WORKER_CODE_CORE_TOOL_NAMES = (
@@ -1558,7 +1564,9 @@ def get_curated_tools_for_phase(
     request_tools_def = next((t for t in STANDARD_KERNEL_TOOLS if t.name == "request_tools"), None)
 
     if is_architect:
-        if phase == "planning":
+        if phase == "final_review":
+            wanted = set(ARCHITECTURE_FINAL_REVIEW_TOOL_NAMES)
+        elif phase == "planning":
             wanted = set(PLANNING_CORE_TOOL_NAMES)
         elif phase == "authoring":
             wanted = set(AUTHORING_CORE_TOOL_NAMES)
@@ -1568,7 +1576,7 @@ def get_curated_tools_for_phase(
             wanted = set(ARCHITECTURE_INVESTIGATION_TOOL_NAMES)
 
         curated = [t for t in all_permitted if t.name in wanted]
-        if request_tools_def and request_tools_def not in curated:
+        if phase != "final_review" and request_tools_def and request_tools_def not in curated:
             curated.append(request_tools_def)
         return curated
 
@@ -1794,6 +1802,7 @@ class ProviderGateway:
         attempt: Attempt | None = None,
         contract: AgentContract | None = None,
         tools: Sequence[ToolDefinition] = STANDARD_KERNEL_TOOLS,
+        restricted_write_paths: Sequence[str] | None = None,
         max_tool_output_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
         on_tool_call: Callable[[str, dict[str, Any], str], None] | None = None,
         on_tool_result: Callable[[str, str, str, Any, Any], None] | None = None,
@@ -1810,6 +1819,10 @@ class ProviderGateway:
         self.on_thinking = on_thinking
         self.on_token = on_token
         self.on_usage = on_usage
+        self.restricted_write_paths = (
+            {Path(p).as_posix().lstrip('/').casefold() for p in restricted_write_paths}
+            if restricted_write_paths is not None else None
+        )
         active_tools = list(tools)
         if self.contract and hasattr(tool_gateway, "boundary") and hasattr(tool_gateway.boundary, "evaluator"):
             evaluator = tool_gateway.boundary.evaluator
@@ -1820,7 +1833,7 @@ class ProviderGateway:
             if not can_run_cmd:
                 active_tools = [t for t in active_tools if t.name != "run_command"]
         request_tools_def = next((t for t in STANDARD_KERNEL_TOOLS if t.name == "request_tools"), None)
-        if request_tools_def and request_tools_def.name not in {t.name for t in active_tools}:
+        if self.restricted_write_paths is None and request_tools_def and request_tools_def.name not in {t.name for t in active_tools}:
             active_tools.append(request_tools_def)
         self.active_tools_list: list[ToolDefinition] = active_tools
         self.tools = tuple(active_tools)
@@ -1974,6 +1987,15 @@ class ProviderGateway:
 
         name = tool_call.name
         args = tool_call.arguments or {}
+
+        if self.restricted_write_paths is not None and name in {
+            "write_file", "batch_write_files", "edit_file", "apply_patch", "make_directory"
+        }:
+            target = next((args.get(k) for k in ("path", "target", "filename", "file", "filepath", "file_path") if args.get(k)), "")
+            normalized = Path(str(target).replace('\\', '/')).as_posix().lstrip('/').casefold()
+            if name != "write_file" or normalized not in self.restricted_write_paths:
+                self.consecutive_failures += 1
+                return "Error: final review can only write its assigned verdict file."
 
         try:
             if name == "read_file":

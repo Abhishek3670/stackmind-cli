@@ -710,6 +710,86 @@ def _scope_allows(contract_data: dict[str, Any], rel_path: str) -> bool:
     return False
 
 
+def _wo_writable_scope_patterns(data: dict[str, Any], contract_data: dict[str, Any] | None) -> list[str]:
+    """Collect normalized deliverable, expected_files, and concrete writable scope.allow patterns."""
+    from validators.kernel.work_order_ops import normalize_deliverable_path
+
+    patterns: list[str] = []
+    assigned = data.get("assigned_agents")
+    first_owner = (
+        str(assigned[0]).lower().strip()
+        if isinstance(assigned, list) and assigned
+        else str(assigned or "").lower().strip()
+    )
+    is_qa = first_owner == "gemma" or str(data.get("type", "")).upper() == "VALIDATION"
+
+    def _add(raw: Any, *, from_scope_allow: bool = False) -> None:
+        norm = normalize_deliverable_path(raw)
+        if not norm:
+            return
+        if from_scope_allow:
+            # Ignore catch-all repo wildcards, top-level role sandboxes (e.g. src/**, public/**, tests/**),
+            # coordination channels (.sync/**), and PLAN.md read/reference entries.
+            if norm in ("*", "**", "./*", "./**", "plan.md") or norm.startswith(".sync/") or norm == ".sync":
+                return
+            if "*" in norm or "?" in norm:
+                prefix = _writable_pattern_base(norm)
+                if not prefix or "/" not in prefix:
+                    return
+            # QA orders own test suites under tests/, not source modules allowed for test execution.
+            if is_qa and not _is_test_artifact(norm):
+                return
+        if norm not in patterns:
+            patterns.append(norm)
+
+    deliv = _extract_deliverable(data)
+    if isinstance(deliv, dict) and deliv.get("path"):
+        _add(deliv["path"])
+    for extra in data.get("deliverables") or ():
+        if isinstance(extra, dict) and extra.get("path"):
+            _add(extra["path"])
+        elif isinstance(extra, str) and extra.strip():
+            _add(extra)
+    est = data.get("implementation_estimate")
+    if isinstance(est, dict):
+        for ef in est.get("expected_files") or ():
+            _add(ef)
+    if isinstance(contract_data, dict):
+        scope = contract_data.get("scope")
+        if isinstance(scope, dict) and str(scope.get("write") or "read-write").lower() != "read-only":
+            for rule in scope.get("allow") or ():
+                pat = (
+                    rule.get("module") or rule.get("path") or rule.get("target")
+                    if isinstance(rule, dict)
+                    else (rule if isinstance(rule, str) else None)
+                )
+                if pat:
+                    _add(pat, from_scope_allow=True)
+    return patterns
+
+
+def _writable_pattern_base(pattern: str) -> str:
+    """Reduce a normalized path or glob pattern to its static directory/file prefix."""
+    p = str(pattern or "").replace("\\", "/").strip("/")
+    for marker in ("/**", "/*", "*"):
+        if marker in p:
+            p = p.split(marker, 1)[0].rstrip("/")
+    return p
+
+
+def _writable_patterns_overlap(left: str, right: str) -> bool:
+    """Return True if two normalized deliverable or writable scope patterns can collide."""
+    from validators.kernel.work_order_ops import deliverable_paths_overlap
+
+    if deliverable_paths_overlap(left, right):
+        return True
+    if ("*" in left or "*" in right or "?" in left or "?" in right):
+        base_a = _writable_pattern_base(left)
+        base_b = _writable_pattern_base(right)
+        return bool(base_a and base_b and deliverable_paths_overlap(base_a, base_b))
+    return False
+
+
 def validate_authoring_readiness(
     workspace: Path | str,
     plan_id: str = "",
@@ -717,6 +797,7 @@ def validate_authoring_readiness(
     planning_wo_id: str = "WO-000",
     completed_wo_ids: Sequence[str] | None = None,
     superseded_wo_ids: Sequence[str] | None = None,
+    require_acceptance_criteria: bool = False,
 ) -> AuthoringReadinessResult:
     """Validate the authored artifact set for atomic publication.
 
@@ -983,15 +1064,45 @@ def validate_authoring_readiness(
 
         assigned = data.get("assigned_agents")
         primary_agent: str | None = None
-        if isinstance(assigned, list) and assigned:
-            primary_agent = str(assigned[0]).lower().strip()
+        distinct_owners: list[str] = []
+        if isinstance(assigned, list):
+            for raw_agent in assigned:
+                cand = str(raw_agent or "").lower().strip()
+                if cand and cand not in distinct_owners:
+                    distinct_owners.append(cand)
+            if distinct_owners:
+                primary_agent = distinct_owners[0]
         elif isinstance(assigned, str) and assigned.strip():
             primary_agent = assigned.lower().strip()
+            distinct_owners = [primary_agent]
+        if len(distinct_owners) > 1:
+            _issue(
+                issues,
+                "MULTIPLE_WORK_ORDER_OWNERS",
+                "coverage",
+                f"Work order '{wo_id}' lists multiple owners ({', '.join(distinct_owners)}); each work order must have a single accountable owner",
+                work_order_id=wo_id,
+                artifact_path=rel,
+            )
         if not primary_agent:
             _issue(issues, "WORKER_ROLE_UNASSIGNED", "coverage", f"Work order '{wo_id}' has no assigned worker role", work_order_id=wo_id, artifact_path=rel)
         elif primary_agent not in PERMITTED_WORKER_ROLES:
             _issue(issues, "WORKER_ROLE_NOT_PERMITTED", "coverage", f"Work order '{wo_id}' assigns '{primary_agent}' which is not a permitted " f"worker role ({', '.join(PERMITTED_WORKER_ROLES)})", work_order_id=wo_id, artifact_path=rel)
             primary_agent = None
+
+        raw_verifier = data.get("verifier") if "verifier" in data else data.get("reviewer")
+        if raw_verifier is not None:
+            permitted_verifiers = set(PERMITTED_WORKER_ROLES) | {"claude", "architect"}
+            verifier_ok = isinstance(raw_verifier, str) and raw_verifier.strip().lower() in permitted_verifiers
+            if not verifier_ok:
+                _issue(
+                    issues,
+                    "INVALID_VERIFIER",
+                    "coverage",
+                    f"Work order '{wo_id}' declares invalid verifier {raw_verifier!r}",
+                    work_order_id=wo_id,
+                    artifact_path=rel,
+                )
 
         if contract is not None:
             if str(contract.data.get("work_order") or "") != wo_id:
@@ -1086,10 +1197,27 @@ def validate_authoring_readiness(
             if not _scope_allows(contract.data, deliv_path):
                 _issue(issues, "DELIVERABLE_OUTSIDE_SCOPE", "scope", f"Contract '{contract.path}' scope does not authorize deliverable path " f"'{deliv_path}'", work_order_id=wo_id, artifact_path=contract.path)
 
-        # Acceptance criteria: warning-only nudge (adoption pattern mirrors
-        # test_plan) — machine-checkable criteria let QA verify against the
-        # architect's stated intent instead of guessing it.
-        if not data.get("acceptance_criteria"):
+        # Acceptance criteria: enforce non-empty criteria whenever explicitly
+        # declared or when strict acceptance checking is enabled.
+        raw_ac = data.get("acceptance_criteria")
+        non_empty_ac = (
+            [str(item).strip() for item in raw_ac if str(item or "").strip()]
+            if isinstance(raw_ac, list)
+            else ([raw_ac.strip()] if isinstance(raw_ac, str) and raw_ac.strip() else [])
+        )
+        if ("acceptance_criteria" in data or require_acceptance_criteria) and not non_empty_ac:
+            _issue(
+                issues,
+                "ACCEPTANCE_CRITERIA_MISSING",
+                "coverage",
+                f"Work order '{wo_id}' declares empty or invalid acceptance_criteria; machine-checkable criteria are required",
+                why="Every work order must declare concrete acceptance criteria so QA and repair stay bounded.",
+                actual_state=f"acceptance_criteria={raw_ac!r}",
+                expected_state="non-empty list of concrete acceptance_criteria statements",
+                work_order_id=wo_id,
+                artifact_path=rel,
+            )
+        elif not non_empty_ac:
             warnings.append(
                 f"Work order '{wo_id}' declares no acceptance_criteria; QA verifies "
                 "against machine-checkable statements — author them during the next "
@@ -1283,37 +1411,28 @@ def validate_authoring_readiness(
                 queue.extend(deps_map.get(curr, set()))
         return False
 
-    file_to_wos: dict[str, list[tuple[str, str]]] = {}
+    paths_by_wo: dict[str, list[tuple[str, str]]] = {}
     for wo_id, (rel, data) in sorted(wo_files.items()):
-        deliv = _extract_deliverable(data)
-        if isinstance(deliv, dict) and deliv.get("path"):
-            norm = str(deliv["path"]).replace("\\", "/").strip().lstrip("/")
-            file_to_wos.setdefault(norm, []).append((wo_id, rel))
-        for extra in data.get("deliverables") or []:
-            if isinstance(extra, dict) and extra.get("path"):
-                norm = str(extra["path"]).replace("\\", "/").strip().lstrip("/")
-                file_to_wos.setdefault(norm, []).append((wo_id, rel))
-            elif isinstance(extra, str) and extra.strip():
-                norm = extra.replace("\\", "/").strip().lstrip("/")
-                file_to_wos.setdefault(norm, []).append((wo_id, rel))
+        contract = contracts.get(wo_id)
+        for pat in _wo_writable_scope_patterns(data, contract.data if contract else None):
+            paths_by_wo.setdefault(wo_id, []).append((pat, rel))
 
-    for file_path, claiming in sorted(file_to_wos.items()):
-        if len(claiming) > 1:
-            for i in range(len(claiming)):
-                for j in range(i + 1, len(claiming)):
-                    wo_a, rel_a = claiming[i]
-                    wo_b, rel_b = claiming[j]
-                    if wo_a == wo_b:
-                        continue
-                    if not (_is_descendant(wo_b, wo_a) or _is_descendant(wo_a, wo_b)):
+    order_ids = sorted(paths_by_wo)
+    for i, wo_a in enumerate(order_ids):
+        for wo_b in order_ids[i + 1:]:
+            if _is_descendant(wo_b, wo_a) or _is_descendant(wo_a, wo_b):
+                continue
+            for path_a, rel_a in paths_by_wo[wo_a]:
+                for path_b, rel_b in paths_by_wo[wo_b]:
+                    if _writable_patterns_overlap(path_a, path_b):
                         _issue(
                             issues,
                             "OVERLAPPING_FILE_OWNERSHIP",
                             "coverage",
                             f"Overlapping file ownership: parallel work orders '{wo_a}' and '{wo_b}' "
-                            f"claim the same deliverable '{file_path}' without dependency ordering",
-                            why="Parallel work orders claiming the same file cause write contention and overwrites.",
-                            actual_state=f"work orders '{wo_a}' and '{wo_b}' both claim '{file_path}' in parallel",
+                            f"claim overlapping deliverables '{path_a}' and '{path_b}' without dependency ordering",
+                            why="Parallel work orders claiming overlapping paths cause write contention and overwrites.",
+                            actual_state=f"work orders '{wo_a}' own '{path_a}' and '{wo_b}' owns '{path_b}' in parallel",
                             expected_state="disjoint file ownership between parallel work orders or sequential dependency ordering",
                             required_action=f"Add a dependency between '{wo_a}' and '{wo_b}', or assign distinct deliverable paths",
                             canonical_rule="work_order.ownership",

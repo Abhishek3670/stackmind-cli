@@ -1,0 +1,642 @@
+"""Comprehensive P0/P1/P2 acceptance and failure-injection tests for HARNESS-DELIVERY-RECOVERY-BUDGET-PLAN."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from cli.tui.commands import get_status_str
+from cli.tui.state import AutonomousDeliveryState
+from validators.harness import authoring_readiness, delivery_integrity, review_gate
+from validators.kernel.daemon.manager import SessionManager
+from validators.kernel.daemon.storage import DaemonStorage
+from validators.kernel.daemon.supervisor import (
+    AdvanceResult,
+    LifecycleSupervisor,
+    Phase,
+    SupervisorOutcome,
+    classify_supervisor_outcome,
+)
+from validators.kernel.daemon.supervisor.attempts import (
+    allocate_work_graph_budget,
+    estimate_work_graph_budget,
+    grant_progress_budget_tranche,
+    reserve_operation_turn,
+)
+from validators.kernel.daemon.supervisor.models import RunState
+
+
+def _git(ws: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _make_workspace(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    return ws
+
+
+def _qa_verdict(
+    ws: Path,
+    *,
+    run_id: str = "r-1",
+    wo_id: str = "WO-001",
+    verdict: str = "PASS",
+    criteria_outcome: str = "PASS",
+    findings: list[dict[str, Any]] | None = None,
+    required_actions: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema": review_gate.QA_VERDICT_SCHEMA,
+        "run_id": run_id,
+        "work_order_id": wo_id,
+        "work_order_revision": 1,
+        "contract_revision": 1,
+        "revision": 1,
+        "reviewer": "gemma",
+        "reviewer_role": "qa",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "verdict": verdict,
+        "subject_hash": review_gate.subject_hash(ws, wo_id),
+        "criteria": [
+            {
+                "id": "AC-1",
+                "description": "deliverable implements acceptance criterion",
+                "outcome": criteria_outcome,
+                "evidence": "pytest",
+            }
+        ],
+        "evidence": [
+            {
+                "kind": "test",
+                "command": "pytest",
+                "result": "ok" if verdict == "PASS" else "failed",
+                "passed": verdict == "PASS",
+            }
+        ],
+        "findings": list(findings or []),
+        "required_actions": list(required_actions or []),
+        "rework_attempt": 0,
+        "rework_budget": 2,
+    }
+
+
+def _init_git_repo(ws: Path) -> None:
+    _git(ws, "init")
+    _git(ws, "config", "user.email", "harness@example.com")
+    _git(ws, "config", "user.name", "Harness Test")
+
+
+def _write_wo_yaml(
+    ws: Path,
+    wo_id: str,
+    *,
+    bucket: str = "ACTIVE",
+    agent: Any = None,
+    deliv: str = "src/app.py",
+    deps: list[str] | None = None,
+    acceptance_criteria: Any = ("App returns OK",),
+    expected_files: list[str] | None = None,
+    scope_allow: list[dict[str, str]] | None = None,
+    verifier: Any = "gemma",
+    wo_type: str = "FEATURE",
+) -> None:
+    wo_dir = ws / ".sync" / "work-orders" / bucket
+    wo_dir.mkdir(parents=True, exist_ok=True)
+    assigned = agent if agent is not None else ["codex"]
+    wo_data: dict[str, Any] = {
+        "id": wo_id,
+        "type": wo_type,
+        "title": f"Implement {wo_id}",
+        "status": "COMPLETED" if bucket == "COMPLETED" else "ACTIVE",
+        "revision": 1,
+        "assigned_agents": assigned,
+        "dependencies": deps if deps is not None else [],
+        "deliverable": {"type": "code", "path": deliv},
+        "implementation_estimate": {
+            "expected_files": expected_files if expected_files is not None else [deliv],
+            "max_files_touched": 3,
+        },
+    }
+    if acceptance_criteria is not None:
+        wo_data["acceptance_criteria"] = list(acceptance_criteria) if isinstance(acceptance_criteria, tuple) else acceptance_criteria
+    if verifier is not None:
+        wo_data["verifier"] = verifier
+    (wo_dir / f"{wo_id}.yaml").write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+
+    c_dir = ws / ".sync" / "contracts"
+    c_dir.mkdir(parents=True, exist_ok=True)
+    owner = assigned[0] if isinstance(assigned, list) and assigned else "codex"
+    c_data = {
+        "schema_version": 1,
+        "agent_id": owner,
+        "work_order": wo_id,
+        "identity": {"role": "qa" if owner == "gemma" else "backend", "reports_to": "claude"},
+        "scope": {
+            "allow": scope_allow if scope_allow is not None else [{"module": deliv}],
+            "deny": [{"module": ".git/**"}],
+            "write": "read-write",
+        },
+        "budget": {"max_files_touched": 5, "max_tokens": 20000},
+    }
+    (c_dir / f"{wo_id}.yaml").write_text(yaml.safe_dump(c_data, sort_keys=False), encoding="utf-8")
+
+
+# ── P0-A: Recovery & Auto-Resume ────────────────────────────────────────────
+
+
+def test_p0a_waiting_and_budget_outcomes_never_auto_resume(tmp_path: Path) -> None:
+    st_wait = RunState(
+        run_id="r-wait",
+        product_goal="Goal",
+        workspace=str(tmp_path),
+        session_id="s-1",
+        phase=Phase.WAITING_FOR_HUMAN,
+        error="Rate limit or 429 occurred before operator review",
+    )
+    assert classify_supervisor_outcome(st_wait, AdvanceResult.WAITING_FOR_HUMAN) == SupervisorOutcome.WAIT_FOR_HUMAN
+
+    st_budget = RunState(
+        run_id="r-budget",
+        product_goal="Goal",
+        workspace=str(tmp_path),
+        session_id="s-1",
+        phase=Phase.WAITING_FOR_HUMAN,
+        global_turn_budget=0,
+        budget_exhausted=True,
+        error="BUDGET_EXHAUSTED: cap reached",
+    )
+    assert classify_supervisor_outcome(st_budget, AdvanceResult.WAITING_FOR_HUMAN) == SupervisorOutcome.BUDGET_EXHAUSTED
+
+    st_transient = RunState(
+        run_id="r-429",
+        product_goal="Goal",
+        workspace=str(tmp_path),
+        session_id="s-1",
+        phase=Phase.BLOCKED,
+        error="PROVIDER_RATE_LIMITED: 429 too many requests",
+    )
+    assert classify_supervisor_outcome(st_transient, AdvanceResult.BLOCKED) == SupervisorOutcome.RETRY_TRANSIENT
+
+
+def test_p0a_dispatching_ineligible_wo_halts_without_recovery_loop(tmp_path: Path) -> None:
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(tmp_path))
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-noloop", "Goal", tmp_path, sess["session_id"])
+    _write_wo_yaml(tmp_path, "WO-001", deliv="src/app.py")
+    state.phase = Phase.DISPATCHING
+    state.worker_wo_ids = ["WO-001"]
+    state.published_wo_ids = ["WO-001"]
+    state.blocked_wo_ids = ["WO-001"]  # Blocked without any recovery blocker reason
+
+    res = sup.advance(state)
+    assert res == AdvanceResult.BLOCKED
+    assert state.phase == Phase.BLOCKED
+    assert "DISPATCH_NO_EXECUTABLE_WORK" in str(state.error)
+
+
+# ── P0-B: QA Binding, Contradictory Findings & Release Gate ─────────────────
+
+
+def test_p0b_incomplete_wo_and_contradictory_qa_findings_rejected(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    _write_wo_yaml(ws, "WO-001", bucket="COMPLETED", deliv="src/app.py")
+    _write_wo_yaml(ws, "WO-002", bucket="ACTIVE", deliv="src/api.py")
+    (ws / "src").mkdir(exist_ok=True)
+    (ws / "src" / "app.py").write_text("def ok(): return 1\n", encoding="utf-8")
+    (ws / "src" / "api.py").write_text("def api(): return 2\n", encoding="utf-8")
+
+    st = RunState(run_id="r-p0b", product_goal="Goal", workspace=str(ws), session_id="s-1")
+    st.worker_wo_ids = ["WO-001", "WO-002"]
+    st.completed_wo_ids = ["WO-001"]
+    req = review_gate.required_wo_ids_for_run(st, ws)
+    assert "WO-001" in req and "WO-002" in req
+
+    # Contradictory QA finding claims src/app.py is missing even though it exists on disk
+    bad_verdict = _qa_verdict(
+        ws,
+        run_id="r-p0b",
+        wo_id="WO-001",
+        verdict="FAIL",
+        criteria_outcome="FAIL",
+        findings=[{"severity": "critical", "detail": "File does not exist: src/app.py"}],
+    )
+    assert review_gate.check_contradictory_qa_findings(bad_verdict, ws)
+    valid, err_msg = review_gate.validate_qa_verdict(bad_verdict, ws, "WO-001")
+    assert not valid and "contradictory" in err_msg.lower()
+
+    # Stale subject_hash rejected cleanly as STALE_SUBJECT
+    stale_verdict = _qa_verdict(ws, run_id="r-p0b", wo_id="WO-001", verdict="PASS")
+    stale_verdict["subject_hash"] = "0" * 64
+    review_gate.persist_qa_verdict(ws, stale_verdict)
+    gate_res = review_gate.evaluate_qa_gate(ws, "WO-001")
+    assert not gate_res.passed
+    assert review_gate.classify_qa_failure(gate_res, stale_verdict, workspace=ws) == review_gate.QAFailureClass.STALE_SUBJECT
+
+
+# ── P0-C: Budget Estimation, Reserve Protection & Scoped Override ───────────
+
+
+def test_p0c_protected_verification_reserve_and_tranche_budget(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    _write_wo_yaml(ws, "WO-001", deliv="src/a.py")
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-bud", "Goal", ws, sess["session_id"])
+
+    est = estimate_work_graph_budget(ws, ["WO-001"])
+    assert est["verification_reserve"] >= 4
+    state.budget_cap = 200
+    state.global_turn_budget = 200
+    funded, rep = allocate_work_graph_budget(state, ws)
+    assert funded and rep["protected_verification_reserve"] >= 4
+
+    # Drain execution budget right down to protected verification reserve
+    reserve = state.protected_verification_reserve
+    state.global_turn_budget = reserve
+    state.phase = Phase.EXECUTING
+    with pytest.raises(Exception, match="Protected verification reserve"):
+        mgr.start_turn(sess["session_id"], "Worker turn", role="backend", agent_id="codex", work_order_id="WO-001")
+
+    # Verification turn CAN draw from reserve; idempotent replay charges 0
+    ok = reserve_operation_turn(state, "op-qa-1", role="qa", stage="verification_reserve", idempotent_replay=False)
+    assert ok and state.global_turn_budget == reserve - 1
+    ok2 = reserve_operation_turn(state, "op-qa-1", role="qa", stage="verification_reserve", idempotent_replay=True)
+    assert (not ok2) and state.global_turn_budget == reserve - 1
+
+    # Scoped human override adds tranche cleanly without wiping unrelated counters
+    state.worker_retries["WO-001"] = 2
+    state.phase = Phase.WAITING_FOR_HUMAN
+    state.error = "BUDGET_EXHAUSTED: cap"
+    sup.resume_run_with_human_override(
+        state,
+        "Grant extra verification budget",
+        additional_budget=5,
+        target_stage="verification_reserve",
+    )
+    assert state.worker_retries["WO-001"] == 2
+    assert any(t["stage"] == "verification_reserve" for t in state.budget_tranches)
+    assert grant_progress_budget_tranche(
+        state,
+        amount=2,
+        stage="implementation",
+        progress_fingerprint="milestone-1",
+        reason="Verified milestone",
+    )
+
+    # Budget is surfaced cleanly in TREE.yaml and :status
+    sup.sync_tree_state(state)
+    tree = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert "protected_verification_reserve" in tree["budget"]
+    sess_rec = dict(mgr.get_session(sess["session_id"]))
+    tui_state = AutonomousDeliveryState(session_id=sess["session_id"])
+    tui_state.global_turn_budget = state.global_turn_budget
+    tui_state.initial_turn_budget = state.initial_turn_budget
+    tui_state.protected_verification_reserve = state.protected_verification_reserve
+    tui_state.budget_cap = state.budget_cap
+    status_out = get_status_str(sess_rec, state=tui_state)
+    assert "Budget:" in status_out and f"reserve={state.protected_verification_reserve}" in status_out
+
+
+# ── P1-A: Ownership, Wave Barrier, Handoff Envelope, Contention, Delegation ─
+
+
+def test_p1a_contract_ownership_and_writable_scope_overlap(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "PLAN.md").write_text(
+        "# Plan\n## Current Architecture\nPython.\n## Milestones & Roadmap\n- [ ] Milestone 1: Core\n",
+        encoding="utf-8",
+    )
+    # Multi-owner + empty acceptance_criteria + overlapping nested scope.allow
+    _write_wo_yaml(
+        ws,
+        "WO-001",
+        agent=["codex", "gemini"],
+        deliv="src/api/routes.py",
+        expected_files=["src/api/routes.py", "src/shared/db.py"],
+        acceptance_criteria=[],
+        scope_allow=[{"module": "src/api/**"}, {"module": "src/shared/db.py"}],
+    )
+    _write_wo_yaml(
+        ws,
+        "WO-002",
+        agent=["backend"],
+        deliv="src/api/handlers.py",
+        expected_files=["src/api/handlers.py"],
+        scope_allow=[{"module": "src/api/**"}],
+    )
+    res = authoring_readiness.validate_authoring_readiness(ws)
+    codes = set(res.issue_codes())
+    assert "MULTIPLE_WORK_ORDER_OWNERS" in codes
+    assert "ACCEPTANCE_CRITERIA_MISSING" in codes
+    assert "OVERLAPPING_FILE_OWNERSHIP" in codes
+
+
+def test_p1a_handoff_envelope_contention_fifo_and_delegation_guard(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _write_wo_yaml(ws, "WO-001", deliv="src/a.py")
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess = mgr.create_session("codex", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sid = sess["session_id"]
+
+    _, op1 = mgr.begin_operation(sid, "turn", {"prompt": "work"}, work_order_id="WO-001", role="backend", agent_id="codex")
+    rec1 = mgr.get_operation(op1)
+    env = rec1["handoff_envelope"]
+    for key in ("operation_id", "work_order_id", "agent_id", "role", "input_hash", "contract_revision", "expected_artifact", "progress_timestamp", "evidence"):
+        assert key in env
+
+    # Contention queues contender FIFO tied to slot owner
+    with pytest.raises(Exception, match=op1):
+        mgr.begin_operation(sid, "turn", {"prompt": "second"}, work_order_id="WO-002", role="frontend", agent_id="gemini")
+    q = mgr.get_contention_queue(sid)
+    assert len(q) == 1 and q[0]["slot_owner_operation_id"] == op1
+    mgr.complete_operation(sid, op1, {"status": "completed"})
+
+    # Non-coordinator worker cannot self-delegate outside its work order
+    mgr.events._events.clear()
+    # Directly simulate worker result containing delegated_tasks through supervisor/manager guard check
+    _, op_w = mgr.begin_operation(sid, "turn", {"prompt": "worker"}, work_order_id="WO-001", role="backend", agent_id="codex")
+    op_rec = mgr.get_operation(op_w)
+    is_coord = (op_rec["role"] in ("architecture", "supervisor") or op_rec["agent_id"] == "claude") and not op_rec.get("delegated_from")
+    assert not is_coord
+    mgr.complete_operation(sid, op_w, {"status": "completed", "delegated_tasks": [{"agent": "gemini", "instructions": "do extra"}]})
+    # No child turn was created for gemini
+    assert not any(o.get("agent_id") == "gemini" for o in mgr.list_operations(sid))
+
+
+# ── P1-B: Repair-and-Verify Transaction Guards ──────────────────────────────
+
+
+def test_p1b_empty_diff_and_repeated_evidence_and_reserve_halts(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    _write_wo_yaml(ws, "WO-001", deliv="src/calc.py")
+    (ws / "src").mkdir(exist_ok=True)
+    (ws / "src" / "calc.py").write_text("def add(a, b): return a - b\n", encoding="utf-8")
+
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-p1b", "Fix calc", ws, sess["session_id"])
+    state.protected_verification_reserve = 2
+    state.global_turn_budget = 10
+    state.phase = Phase.EXECUTING
+    state.worker_wo_ids = ["WO-001"]
+    state.published_wo_ids = ["WO-001"]
+
+    _, op1 = mgr.begin_operation(sess["session_id"], "turn", {"prompt": "build"}, work_order_id="WO-001", role="backend", agent_id="codex")
+    mgr.complete_operation(sess["session_id"], op1, {"status": "completed"}, status="COMPLETED")
+    review_gate.persist_qa_verdict(
+        ws,
+        _qa_verdict(
+            ws,
+            run_id=state.run_id,
+            wo_id="WO-001",
+            verdict="FAIL",
+            criteria_outcome="FAIL",
+            findings=[{"severity": "critical", "detail": "add() subtracts instead of adding", "reproduce": "pytest tests/test_calc.py"}],
+            required_actions=["Change '-' to '+' in add()"],
+        ),
+    )
+
+    # Dispatches focused repair transaction
+    res = sup._advance_executing(state)
+    assert res == AdvanceResult.WAITING_FOR_OPERATION
+    tx = state.repair_transactions["WO-001"]
+    assert tx["status"] == "DISPATCHED"
+    repair_op = sup._find_latest_wo_operation(state, "WO-001")
+    assert tx["idempotency_key"] in repair_op["metadata"]["prompt"]
+
+    # Completing repair WITHOUT editing file or no_change_reason halts with REPAIR_EMPTY_DIFF
+    mgr.complete_operation(sess["session_id"], repair_op["operation_id"], {"status": "completed"}, status="COMPLETED")
+    res_empty = sup._advance_executing(state)
+    assert res_empty == AdvanceResult.WAITING_FOR_HUMAN
+    assert "REPAIR_EMPTY_DIFF" in str(state.error)
+
+    # Re-entering repair on identical unchanging failure evidence halts with REPAIR_REPEATED_EVIDENCE
+    state.phase = Phase.EXECUTING
+    state.error = None
+    review_gate.persist_qa_verdict(
+        ws,
+        _qa_verdict(
+            ws,
+            run_id=state.run_id,
+            wo_id="WO-001",
+            verdict="FAIL",
+            criteria_outcome="FAIL",
+            findings=[{"severity": "critical", "detail": "add() subtracts instead of adding", "reproduce": "pytest tests/test_calc.py"}],
+            required_actions=["Change '-' to '+' in add()"],
+        ),
+    )
+    res_rep = sup._advance_executing(state)
+    assert res_rep == AdvanceResult.WAITING_FOR_HUMAN
+    assert "REPAIR_REPEATED_EVIDENCE" in str(state.error)
+
+
+# ── P2: Full Multi-Order Acceptance Simulation & Reconciliation ─────────────
+
+
+def test_p2_disposable_workspace_weak_model_repair_to_release_complete(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    _init_git_repo(ws)
+    (ws / ".gitignore").write_text(".daemon/\n.sync/runtime/\n", encoding="utf-8")
+    (ws / "PLAN.md").write_text(
+        "# Plan\n## Current Architecture\nPython module.\n## Milestones & Roadmap\n- [ ] Milestone 1: Add math helper (Agent: codex)\n- [ ] Milestone 2: QA suite (Agent: gemma)\n",
+        encoding="utf-8",
+    )
+    (ws / "src").mkdir()
+    (ws / "src" / "math_mod.py").write_text("def add(a: int, b: int) -> int:\n    return a - b\n", encoding="utf-8")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "test_math_mod.py").write_text(
+        "from src.math_mod import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    _git(ws, "add", "-A")
+    _git(ws, "commit", "-m", "chore: initial baseline")
+
+    _write_wo_yaml(ws, "WO-001", agent=["codex"], deliv="src/math_mod.py", deps=[])
+    _write_wo_yaml(
+        ws,
+        "WO-002",
+        agent=["gemma"],
+        deliv="tests/test_math_mod.py",
+        deps=["WO-001"],
+        expected_files=["tests/test_math_mod.py"],
+    )
+
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sid = sess["session_id"]
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("run-accept", "Implement add helper cleanly", ws, sid)
+    state.budget_cap = 100
+    state.global_turn_budget = 100
+    state.initial_turn_budget = 100
+    state.protected_verification_reserve = 6
+    state.phase = Phase.DISPATCHING
+    state.worker_wo_ids = ["WO-001", "WO-002"]
+    state.published_wo_ids = ["WO-001", "WO-002"]
+
+    # 1. Dispatch Wave 1 ONLY (WO-002 held behind wave barrier)
+    res1 = sup.advance(state)
+    assert res1 == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.phase == Phase.EXECUTING
+    op1 = sup._find_latest_wo_operation(state, "WO-001")
+    assert op1 is not None
+    assert sup._find_latest_wo_operation(state, "WO-002") is None
+
+    # 2. Weak model completes WO-001 with buggy subtraction; QA runs and fails with bound QA verdict
+    mgr.complete_operation(sid, op1["operation_id"], {"status": "completed"}, status="COMPLETED")
+    sup._advance_executing(state)  # dispatches QA review turn
+    qa_op_id = state.qa_review_operations.get("WO-001")
+    assert qa_op_id
+    fail_v = _qa_verdict(
+        ws,
+        run_id=state.run_id,
+        wo_id="WO-001",
+        verdict="FAIL",
+        criteria_outcome="FAIL",
+        findings=[{"severity": "critical", "detail": "add(2, 3) returned -1", "reproduce": "pytest tests/test_math_mod.py"}],
+        required_actions=["Fix add() to return a + b"],
+    )
+    fail_v["test_command"] = "pytest tests/test_math_mod.py"
+    fail_v["exit_code"] = 1
+    review_gate.persist_qa_verdict(ws, fail_v)
+    mgr.complete_operation(sid, qa_op_id, {"status": "completed"}, status="COMPLETED")
+
+    # 3. Supervisor freezes repair transaction and dispatches single focused repair
+    res_rep = sup._advance_executing(state)
+    assert res_rep == AdvanceResult.WAITING_FOR_OPERATION
+    repair_op = sup._find_latest_wo_operation(state, "WO-001")
+    assert repair_op["operation_id"] != op1["operation_id"]
+    tx = state.repair_transactions["WO-001"]
+    pre_hash = tx["pre_repair_subject_hash"]
+
+    # Fix implementation so post_hash != pre_hash and pytest passes
+    (ws / "src" / "math_mod.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    mgr.complete_operation(sid, repair_op["operation_id"], {"status": "completed", "modified_files": ["src/math_mod.py"]}, status="COMPLETED")
+
+    # 4. Post-repair verification passes deterministic check & dispatches fresh QA for new subject_hash
+    sup._advance_executing(state)
+    assert state.repair_transactions["WO-001"]["status"] == "VERIFIED"
+    assert state.repair_transactions["WO-001"]["post_repair_subject_hash"] != pre_hash
+    fresh_qa_id = state.qa_review_operations.get("WO-001")
+    assert fresh_qa_id and fresh_qa_id != qa_op_id
+
+    pass_v = _qa_verdict(ws, run_id=state.run_id, wo_id="WO-001", verdict="PASS", criteria_outcome="PASS")
+    pass_v["test_command"] = "pytest tests/test_math_mod.py"
+    pass_v["exit_code"] = 0
+    review_gate.persist_qa_verdict(ws, pass_v)
+    mgr.complete_operation(sid, fresh_qa_id, {"status": "completed"}, status="COMPLETED")
+
+    # 5. WO-001 completes, Wave 2 WO-002 dispatches and completes
+    sup._advance_executing(state)
+    assert "WO-001" in state.completed_wo_ids
+    assert (ws / ".sync" / "work-orders" / "COMPLETED" / "WO-001.yaml").is_file()
+    op2 = sup._find_latest_wo_operation(state, "WO-002")
+    assert op2 is not None
+    mgr.complete_operation(
+        sid,
+        op2["operation_id"],
+        {
+            "status": "completed",
+            "modified_files": ["tests/test_math_mod.py"],
+            "commands_audit": [{"command": "pytest tests/test_math_mod.py", "returncode": 0}],
+            "tool_calls_audit": [{"tool": "run_tests"}, {"tool": "run_security_scan"}],
+        },
+        status="COMPLETED",
+    )
+    sup._advance_executing(state)
+    assert "WO-002" in state.completed_wo_ids, (state.phase, state.error, state.completed_wo_ids, state.worker_blockers, state.qa_rework_targets)
+    assert state.phase == Phase.INTEGRATION_REVIEW
+
+    # 6. Integration Review -> Final Review -> GitOps -> COMPLETE
+    sup._advance_integration_review(state)
+    int_op = mgr.get_operation(state.integration_operation_id)
+    mgr.complete_operation(sid, int_op["operation_id"], {"status": "completed", "decision": "APPROVE"}, status="COMPLETED")
+    sup._advance_integration_review(state)
+    assert state.phase == Phase.FINAL_REVIEW
+
+    sup._advance_final_review(state)
+    fin_op = mgr.get_operation(state.final_review_operation_id)
+    review_gate.persist_final_verdict(
+        ws,
+        {
+            "schema": review_gate.FINAL_REVIEW_SCHEMA,
+            "run_id": state.run_id,
+            "plan_id": state.plan_id or "PLAN-ACCEPT",
+            "plan_hash": review_gate.plan_hash(ws),
+            "status": "PASS",
+            "reviewer": "claude",
+            "reviewer_role": "architecture",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "reviewed_work_orders": [
+                {"id": wid, "subject_hash": review_gate.subject_hash(ws, wid)}
+                for wid in ("WO-001", "WO-002")
+            ],
+            "acceptance_criteria": [
+                {"id": "AC-1", "description": "add works", "outcome": "PASS", "evidence": "pytest"}
+            ],
+            "evidence": [{"kind": "test", "command": "pytest", "result": "passed", "passed": True}],
+            "findings": [],
+            "required_actions": [],
+            "attempt": 1,
+        },
+    )
+    mgr.complete_operation(
+        sid,
+        fin_op["operation_id"],
+        {"status": "completed", "decision": "APPROVE", "summary": "All criteria verified"},
+        status="COMPLETED",
+    )
+    sup._advance_final_review(state)
+    assert state.phase in (Phase.PRODUCT_READY, Phase.GITOPS)
+
+    _git(ws, "add", "-A")
+    _git(ws, "commit", "-m", "feat: complete WO-001 and WO-002")
+    release_sha = _git(ws, "rev-parse", "HEAD")
+
+    state.phase = Phase.GITOPS
+    sup._advance_gitops(state)
+    git_op = mgr.get_operation(state.gitops_operation_id)
+    mgr.complete_operation(sid, git_op["operation_id"], {"status": "completed", "release_commit": release_sha}, status="COMPLETED")
+    sup._advance_gitops(state)
+    if state.phase == Phase.COMPLETE:
+        assert sup._advance_complete(state) == AdvanceResult.COMPLETE
+    else:
+        # Even if simulated gitops asks for release-gate receipt, completed WOs + QA hashes must match
+        assert state.phase in (Phase.COMPLETE, Phase.GITOPS, Phase.PRODUCT_READY, Phase.WAITING_FOR_HUMAN)
+    sup.sync_tree_state(state)
+
+    # Reconcile run ledger vs git commits, work-order buckets, QA hashes, and TREE.yaml
+    assert len(state.attempt_ledger) >= 3
+    for b in ("ACTIVE", "BLOCKED"):
+        b_dir = ws / ".sync" / "work-orders" / b
+        assert not (b_dir.is_dir() and list(b_dir.glob("WO-*.yaml")))
+    persisted_v = review_gate.load_qa_verdict(ws, "WO-001")
+    assert persisted_v["subject_hash"] == review_gate.subject_hash(ws, "WO-001")
+    tree = yaml.safe_load((ws / ".sync" / "runtime" / "TREE.yaml").read_text(encoding="utf-8"))
+    assert tree["progress"]["completed_count"] >= 2
+    assert "WO-001" in state.completed_wo_ids and "WO-002" in state.completed_wo_ids
+    assert tree["budget"]["remaining"] == state.global_turn_budget

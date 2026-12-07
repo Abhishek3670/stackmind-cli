@@ -1255,6 +1255,9 @@ def test_every_turn_path_decrements_budget_full_stub_run(tmp_path: Path):
     assert state.global_turn_budget == initial_budget - turns_count
 
     # 5. Real supervisor path: Integration review turn
+    # Mark WO-001 completed cleanly before entering Integration Review (P0-B prerequisite).
+    sup._mark_wo_status_on_disk(tmp_path, "WO-001", "COMPLETED")
+    state.completed_wo_ids = ["WO-001"]
     state.phase = Phase.INTEGRATION_REVIEW
     state.integration_operation_id = None
     sup._advance_integration_review(state)

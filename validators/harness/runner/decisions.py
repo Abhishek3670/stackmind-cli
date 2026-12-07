@@ -161,14 +161,21 @@ class _DecisionsMixin:
         attempt_id = f'harness-{self.agent}-{int(time.time() * 1000)}'
         workspace = ScratchWorkspace.create(self.project_path, attempt_id)
         allow_rules = list(workspace_rules(task_contract.allow_rules))
-        if not any(r.startswith('graph') for r in allow_rules):
+        if getattr(task, 'is_final_review', False):
+            verdict_path = str(getattr(task, 'final_review_path', '') or '').replace('\\', '/').lstrip('/')
+            if not verdict_path or '..' in verdict_path.split('/'):
+                return None
+            # Final acceptance may inspect the repository, but the only write
+            # target in its kernel contract is this run's verdict artifact.
+            allow_rules = [f'workspace/{verdict_path}']
+        elif not any(r.startswith('graph') for r in allow_rules):
             allow_rules.append('graph/**')
         contract = KernelContract(
             agent_id=task_contract.agent_id,
             work_order=task_contract.work_order,
             allow=tuple(allow_rules),
-            deny=workspace_rules(task_contract.deny_rules),
-            write_mode=task_contract.write_mode,
+            deny=() if getattr(task, 'is_final_review', False) else workspace_rules(task_contract.deny_rules),
+            write_mode='read-write' if getattr(task, 'is_final_review', False) else task_contract.write_mode,
             budget=task_contract.budget,
         ).freeze()
         policy = get_role_policy(self.agent)

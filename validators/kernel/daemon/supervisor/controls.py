@@ -204,6 +204,7 @@ class _ControlsMixin:
         additional_budget: int | None = None,
         new_budget: int | None = None,
         target_phase: Phase | None = None,
+        target_stage: str | None = None,
     ) -> AdvanceResult:
         """Resume a halted run via explicit, logged, and bounded human override."""
         if not reason or not str(reason).strip():
@@ -226,18 +227,18 @@ class _ControlsMixin:
                     f"must be one of {sorted(self.VALID_RESETTABLE_COUNTERS)}"
                 )
 
-        # If budget was exhausted, require additional budget > 0
+        # Allow explicit budget grants even when remaining budget is non-zero (e.g. reserve top-up);
+        # require additional budget when budget was exhausted.
         budget_grant = 0
-        if state.budget_exhausted or state.global_turn_budget <= 0:
-            if additional_budget is not None and additional_budget > 0:
-                budget_grant = additional_budget
-            elif new_budget is not None and new_budget > 0:
-                budget_grant = new_budget
-            else:
-                raise ValueError(
-                    "Global turn budget is exhausted; human override resume requires "
-                    "additional_budget > 0 to continue."
-                )
+        if additional_budget is not None and additional_budget > 0:
+            budget_grant = int(additional_budget)
+        elif new_budget is not None and new_budget > 0:
+            budget_grant = int(new_budget)
+        elif state.budget_exhausted or state.global_turn_budget <= 0:
+            raise ValueError(
+                "Global turn budget is exhausted; human override resume requires "
+                "additional_budget > 0 to continue."
+            )
 
         state.human_resumes_used += 1
         prev_phase = state.phase.value
@@ -248,6 +249,9 @@ class _ControlsMixin:
             "reason": str(reason).strip(),
             "reset_counters": counters,
             "additional_budget": budget_grant,
+            "target_stage": target_stage or "general",
+            "funded_stages": [target_stage] if target_stage else ["execution", "verification"],
+            "prior_budget": state.global_turn_budget,
             "previous_phase": prev_phase,
         }
         state.human_override_logs.append(log_entry)
@@ -292,10 +296,17 @@ class _ControlsMixin:
             elif c == "qa_review_attempts":
                 state.qa_review_attempts.clear()
 
-        # If no specific reset_counters declared, auto-reset the counter of the tripping breaker
-        if not counters:
+        # If no specific reset_counters declared (and no scoped target_stage/budget extension only),
+        # reset the breaker for the interrupted phase without wiping unrelated per-WO usage.
+        if not counters and not target_stage:
             state.authoring_repair_attempts = 0
-            state.recovery_attempts.clear()
+            err_low = str(getattr(state, "error", None) or "").lower()
+            interrupted = str(getattr(state, "interrupted_phase", None) or "")
+            if (
+                interrupted == Phase.ARCHITECT_RECOVERY_DECISION.value
+                or "recovery" in err_low
+            ):
+                state.recovery_attempts.clear()
             state.integration_rework_rounds = 0
             setattr(state, "integration_retries", 0)
             state.final_prerequisite_rounds = 0
@@ -305,12 +316,25 @@ class _ControlsMixin:
                 state.infra_retries.clear()
             if hasattr(state, "final_review_history"):
                 state.final_review_history.clear()
-            if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
-                state.budget_usage.clear()
 
         if budget_grant > 0:
             if "global_turn_budget" not in counters:
                 state.global_turn_budget += budget_grant
+            if getattr(state, "budget_cap", 0) and state.global_turn_budget > state.budget_cap:
+                state.budget_cap = state.global_turn_budget
+            stage_key = str(target_stage or "implementation")
+            if isinstance(getattr(state, "stage_remaining", None), dict):
+                state.stage_remaining[stage_key] = int(state.stage_remaining.get(stage_key, 0)) + budget_grant
+            if stage_key == "verification_reserve":
+                state.protected_verification_reserve = int(getattr(state, "protected_verification_reserve", 0) or 0) + budget_grant
+            if isinstance(getattr(state, "budget_tranches", None), list):
+                state.budget_tranches.append({
+                    "kind": "human_extension",
+                    "amount": budget_grant,
+                    "stage": stage_key,
+                    "reason": str(reason).strip(),
+                    "timestamp": _now(),
+                })
             state.budget_exhausted = False
 
         self._sync_budget_file(state)

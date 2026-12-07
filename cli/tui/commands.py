@@ -572,6 +572,16 @@ def get_status_str(
         if progress_total > 0:
             parts.append(f"Progress: {progress_done}/{progress_total} WOs completed")
 
+        # Budget summary from authoritative RunState
+        rem_b = int(getattr(state, "global_turn_budget", 0) or 0)
+        init_b = int(getattr(state, "initial_turn_budget", 0) or 0)
+        cap_b = int(getattr(state, "budget_cap", 0) or 0)
+        res_b = int(getattr(state, "protected_verification_reserve", 0) or 0)
+        if init_b > 0 or rem_b > 0:
+            cap_str = f", cap={cap_b}" if cap_b > 0 else ""
+            res_str = f", reserve={res_b}" if res_b > 0 else ""
+            parts.append(f"Budget: {rem_b}/{init_b} turns remaining{cap_str}{res_str}")
+
         # Plan approval state
         if state.phase in (ProjectPhase.AWAITING_APPROVAL, ProjectPhase.PLAN_PROPOSED):
             parts.append("Plan: awaiting approval")

@@ -48,6 +48,8 @@ class _ExecutionMixin:
         work_order_id: str | None = None,
         is_authoring: bool = False,
         is_delivery_status: bool = False,
+        is_final_review: bool = False,
+        final_review_path: str | None = None,
         session_history: Sequence[dict[str, str]] | None = None,
     ) -> HarnessRunResult:
         """Run one task, cooperatively stopping at operation lifecycle boundaries."""
@@ -58,7 +60,22 @@ class _ExecutionMixin:
         try:
             tree_data = self._load_tree()
             self._ensure_protocol_citizenship(tree_data)
-            if prompt and not work_order_id and not is_authoring:
+            if is_final_review:
+                if not final_review_path:
+                    return HarnessRunResult(
+                        status='blocked', persisted=False, task_id=operation_id,
+                        reason='Final review requires an explicit verdict path',
+                    )
+                review_file = self.project_path / final_review_path
+                task = HarnessTask(
+                    kind='final_review', identifier=operation_id or 'final-review',
+                    path=review_file, title='Architect final acceptance review',
+                    body=prompt or 'Review the completed project and write the final verdict.',
+                    query=prompt or 'Review the completed project and write the final verdict.',
+                    deliverable_path=final_review_path, deliverable_type='documentation',
+                    is_final_review=True, final_review_path=final_review_path,
+                )
+            elif prompt and not work_order_id and not is_authoring:
                 adhoc_file = self.sync_path / 'inbox' / self.agent / 'adhoc.md'
                 m_tf = re.search(r"Target files?:\s*\n?\s*[-*]?\s*([a-zA-Z0-9_./\\-]+)", prompt)
                 deliv_path = m_tf.group(1).strip() if m_tf else None
@@ -150,6 +167,13 @@ class _ExecutionMixin:
             task_contract = load_harness_contract(
                 self.project_path, self.agent, task.work_order_id
             )
+            if task.is_final_review and task_contract is None:
+                from types import SimpleNamespace
+                task_contract = SimpleNamespace(
+                    agent_id=self.agent, work_order=task.identifier,
+                    allow_rules=(), deny_rules=(), write_mode='read-only',
+                    budget={}, skills=[],
+                )
             assigned_skills = list(getattr(task_contract, "skills", []) or [])
             if not assigned_skills and task.work_order_id:
                 for sub in ("ACTIVE", "BLOCKED", "COMPLETED"):
@@ -482,7 +506,7 @@ class _ExecutionMixin:
                 ]
                 decision, auto_added_files = reconcile_modified_files(decision, written_paths)
 
-            if self.agent == 'claude' and decision is not None:
+            if self.agent == 'claude' and decision is not None and not task.is_final_review:
                 decision, auto_added_files = self._reconcile_authored_work_orders(
                     workspace_root, decision, auto_added_files
                 )
@@ -490,6 +514,14 @@ class _ExecutionMixin:
             # Post-execution declared validation
             from validators.harness.contract_gate import verify_post_execution
             from validators.harness.d024_gate import D024ViolationError
+            post_execution_contract = task_contract
+            if task.is_final_review:
+                from copy import deepcopy
+                post_execution_contract = deepcopy(task_contract)
+                post_execution_contract.write_mode = 'read-write'
+                post_execution_contract.allow_rules = [{'path': task.final_review_path}]
+                post_execution_contract.scope['write'] = 'read-write'
+                post_execution_contract.scope['allow'] = [{'path': task.final_review_path}]
             try:
                 observed_files_for_gate: tuple[str, ...] | None = None
                 if tool_runtime is not None:
@@ -520,7 +552,7 @@ class _ExecutionMixin:
                     task,
                     decision,
                     observed_files=observed_files_for_gate,
-                    contract=task_contract,
+                    contract=post_execution_contract,
                 )
             except D024ViolationError as d024_exc:
                 return HarnessRunResult(

@@ -47,9 +47,12 @@ from .models import (
     ReplayAttackError,
     RunState,
     StateIntegrityError,
+    SupervisorOutcome,
     SupervisorStateManager,
     _extract_op_error,
     _strip_code_fences,
+    classify_supervisor_outcome,
+    resolve_next_execution_phase,
 )
 from .release import (
     archive_blocked_work_orders,
@@ -65,6 +68,8 @@ __all__ = [
     "LifecycleSupervisor",
     "Phase",
     "RunState",
+    "SupervisorOutcome",
+    "classify_supervisor_outcome",
     "archive_completed_work_orders",
     "archive_blocked_work_orders",
     "commit_feature_deliverable",

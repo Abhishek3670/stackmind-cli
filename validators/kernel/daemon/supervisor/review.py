@@ -17,6 +17,16 @@ import yaml
 
 from validators.clock import now as _now
 
+_ARCHIVED_VERDICT_MARKERS = (
+    "-stale-",
+    "-invalidated-",
+    "-consumed-",
+    "-rejected-",
+    "-pre_repair-",
+    "-infra_retry-",
+    "-superseded-",
+)
+
 from .attempts import (
     AttemptStatus,
     BudgetKey,
@@ -112,7 +122,7 @@ class _ReviewMixin:
                     for f in d.iterdir():
                         if not f.is_file():
                             continue
-                        if any(k in f.name for k in ("-stale-", "-invalidated-", "-consumed-")):
+                        if any(k in f.name.lower() for k in _ARCHIVED_VERDICT_MARKERS):
                             continue
                         if f.suffix.lower() == ".json" or any(k in f.name.lower() for k in ("verdict", "review")):
                             try:
@@ -137,6 +147,14 @@ class _ReviewMixin:
                     targets.setdefault(owner, snippet)
         if not targets:
             return None
+        if not verdict_hits and len(targets) > 1:
+            state.error = (
+                f"AMBIGUOUS_DEFECT_OWNERSHIP: QA failure could map to multiple work orders "
+                f"({', '.join(sorted(targets.keys()))}); human review required instead of broad expansion"
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
 
         feedback = (blocker_text or err_msg or "").strip() or "QA reported failing tests"
 
@@ -193,7 +211,15 @@ class _ReviewMixin:
             if state.published_wo_ids and target_id not in state.published_wo_ids:
                 state.published_wo_ids.append(target_id)
 
-            def _rework_prompt(n: int, agent: str, _t=target_id, _f=finding) -> str:
+            tx = None
+            if hasattr(self, "_freeze_repair_transaction"):
+                tx, tx_halt = self._freeze_repair_transaction(state, ws, target_id, finding_text=finding or feedback)
+                if tx_halt is not None:
+                    return tx_halt
+
+            def _rework_prompt(n: int, agent: str, _t=target_id, _f=finding, _tx=tx) -> str:
+                if _tx is not None and hasattr(self, "_build_focused_repair_prompt"):
+                    return self._build_focused_repair_prompt(_tx, n, agent)
                 return (
                     f"Rework work order {_t} after a QA defect finding (attempt {n}). "
                     f"Gemma's QA suite reports the following failing check — fix the "
@@ -202,7 +228,13 @@ class _ReviewMixin:
                 )
 
             try:
-                if self._retry_worker(state, ws, target_id, _rework_prompt):
+                if self._retry_worker(
+                    state,
+                    ws,
+                    target_id,
+                    _rework_prompt,
+                    idempotency_key=(tx or {}).get("idempotency_key"),
+                ):
                     dispatched.append(target_id)
                     self._archive_verdicts_for_wo(target_id, ws)
             except OperationContentionError:
@@ -269,7 +301,7 @@ class _ReviewMixin:
                 if not f.is_file():
                     continue
                 name = f.name
-                if any(k in name for k in ("-stale-", "-invalidated-", "-consumed-")):
+                if any(k in name.lower() for k in _ARCHIVED_VERDICT_MARKERS):
                     continue
                 is_json = f.suffix.lower() == ".json"
                 text = ""
@@ -407,7 +439,7 @@ class _ReviewMixin:
             for f in list(d.iterdir()):
                 if not f.is_file():
                     continue
-                if any(k in f.name for k in ("-stale-", "-invalidated-", "-consumed-")):
+                if any(k in f.name.lower() for k in _ARCHIVED_VERDICT_MARKERS):
                     continue
                 is_json = f.suffix.lower() == ".json"
                 if not is_json and not any(k in f.name.lower() for k in ("verdict", "review")):
@@ -874,6 +906,16 @@ class _ReviewMixin:
                                 parent_operation_id=parent_op_id,
                             )
                         except OperationContentionError:
+                            if hasattr(self, "_record_contention_deferral"):
+                                self._record_contention_deferral(
+                                    state,
+                                    subsystem="integration_rework",
+                                    action="rework",
+                                    budget_key=BudgetKey.WORKER_TASK,
+                                    scope=wo_id,
+                                    work_order_id=wo_id,
+                                    reason="integration rework waited behind active slot owner",
+                                )
                             pass
                         except Exception:
                             state.failed_wo_ids.append(wo_id)
@@ -897,6 +939,32 @@ class _ReviewMixin:
             self._mark_wo_status_on_disk(ws, int_wo, "COMPLETED")
             self._transition(state, Phase.FINAL_REVIEW)
             return AdvanceResult.TRANSITIONED
+
+        if not state.integration_operation_id:
+            # Gate integration review on canonical completeness + QA passes for all required orders.
+            from validators.harness import review_gate
+            required = review_gate.required_wo_ids_for_run(state, ws)
+            completed_set = {str(w) for w in (state.completed_wo_ids or [])}
+            completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+            if completed_dir.is_dir():
+                completed_set |= {p.stem for p in completed_dir.glob("WO-*.yaml")}
+            open_set: set[str] = set()
+            for ob in ("ACTIVE", "BLOCKED"):
+                b_dir = ws / ".sync" / "work-orders" / ob
+                if b_dir.is_dir():
+                    open_set |= {p.stem for p in b_dir.glob("WO-*.yaml")}
+            completed_set -= open_set
+            incomplete_req = [w for w in required if w not in completed_set]
+            if incomplete_req:
+                state.error = (
+                    "INTEGRATION_PREREQUISITES_UNMET: required work orders are not completed: "
+                    + ", ".join(incomplete_req)
+                )
+                for wid in incomplete_req:
+                    if wid not in state.worker_wo_ids:
+                        state.worker_wo_ids.append(wid)
+                self._transition(state, Phase.DISPATCHING)
+                return AdvanceResult.TRANSITIONED
 
         if not state.integration_wo_id:
             from ..authoring import get_next_work_order_int
@@ -1513,6 +1581,70 @@ class _ReviewMixin:
         }
         from validators.harness import review_gate
 
+        # Close only run-level execution blockers whose original work order is
+        # completed, its QA/completion evidence is still valid, and an applied
+        # recovery decision exists for that same order.
+        from .control_plane import resolve_blocker
+        for blocker_id, blocker in (getattr(state, "blocker_registry", {}) or {}).items():
+            if (
+                not isinstance(blocker, dict)
+                or str(blocker.get("status") or "").upper() not in {"OPEN", "ACKNOWLEDGED", "RESOLUTION_REQUESTED", "REOPENED"}
+                or str(blocker.get("owner_subsystem") or "").lower() != "execution"
+                or str(blocker.get("blocker_type") or "").upper() != "WORKER_FAILURE"
+                or str(blocker.get("failure_class") or "").upper() != "TRANSIENT"
+            ):
+                continue
+            wo_id = str(blocker.get("work_order_id") or "").strip()
+            if not wo_id:
+                match = re.search(r"\bWO-\d+\b", str(blocker.get("resolution_condition") or ""), re.IGNORECASE)
+                wo_id = match.group(0).upper() if match else ""
+            if not wo_id or wo_id not in state.completed_wo_ids:
+                continue
+            recovery = next(
+                (
+                    item for item in reversed(getattr(state, "recovery_decisions", []) or [])
+                    if isinstance(item, dict)
+                    and str(item.get("work_order") or "").upper() == wo_id
+                    and item.get("applied") is True
+                ),
+                None,
+            )
+            completed_file = completed_dir / f"{wo_id}.yaml"
+            try:
+                completed_data = yaml.safe_load(completed_file.read_text(encoding="utf-8"))
+            except Exception:
+                completed_data = None
+            qa_gate = review_gate.evaluate_qa_gate(ws, wo_id)
+            if (
+                recovery is None
+                or not isinstance(completed_data, dict)
+                or str(completed_data.get("status") or "").upper() != "COMPLETED"
+                or not qa_gate.passed
+            ):
+                continue
+            hashes = (completed_data.get("completion") or {}).get("deliverable_hashes")
+            if not isinstance(hashes, dict) or not hashes:
+                continue
+            resolved, _ = resolve_blocker(
+                state,
+                blocker_id,
+                actor="supervisor",
+                subsystem="execution",
+                expected_version=blocker.get("version"),
+                evidence={
+                    "work_order_id": wo_id,
+                    "work_order_status": "COMPLETED",
+                    "qa_gate": "PASS",
+                    "qa_subject_hash": (qa_gate.verdict or {}).get("subject_hash"),
+                    "recovery_action": recovery.get("action"),
+                    "recovery_evidence_key": recovery.get("evidence_key"),
+                    "completion_hash_paths": sorted(str(path) for path in hashes),
+                },
+                resolution_event_id=f"recovery:{recovery.get('evidence_key') or blocker_id}",
+            )
+            if resolved:
+                cleaned.append(f"resolved blocker {blocker_id} from recovered {wo_id}")
+
         for b_dir in (active_dir, completed_dir):
             if not b_dir.is_dir():
                 continue
@@ -1612,7 +1744,9 @@ class _ReviewMixin:
             if isinstance(h, dict) and h.get("event") in ("release_integrity_blocked", "release_integrity_stale"):
                 latest_block_ts = str(h.get("timestamp") or "")
                 break
-        verdict_ts = str((verdict or {}).get("timestamp") or "") if isinstance(verdict, dict) else ""
+        verdict_ts = str(
+            ((verdict or {}).get("revalidated_at") or (verdict or {}).get("timestamp") or "")
+        ) if isinstance(verdict, dict) else ""
         stale_vs_release_block = bool(
             latest_block_ts and (not verdict_ts or verdict_ts <= latest_block_ts)
         )
@@ -1662,6 +1796,50 @@ class _ReviewMixin:
                     return AdvanceResult.WAITING_FOR_HUMAN
                 state.final_review_rounds += 1
                 state.error = f"FINAL_REVIEW_MISSING_VERDICT: Architect completed final review without writing verdict ({why})"
+
+        if verdict is None and not state.final_review_operation_id:
+            # A previously accepted review archived only because release was blocked
+            # remains usable once its hashes and the current deterministic release gate pass.
+            from validators.harness.delivery_integrity import evaluate_release_readiness
+
+            release = evaluate_release_readiness(ws, state, require_documentation=True)
+            if release.passed:
+                archive_dir = ws / ".sync" / "reviews" / "final"
+                archived = sorted(
+                    archive_dir.glob(f"{state.run_id}-release-blocked-*.json"),
+                    key=lambda path: path.stat().st_mtime,
+                    reverse=True,
+                )
+                for path in archived:
+                    try:
+                        candidate = json.loads(path.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    accepted, _ = review_gate.validate_final_verdict(
+                        candidate,
+                        ws,
+                        run_id=state.run_id,
+                        plan_id=state.plan_id,
+                        required_wo_ids=required,
+                    )
+                    if not accepted or str(candidate.get("status") or "").upper() != "PASS":
+                        continue
+                    revalidated_at = _now()
+                    candidate["revalidated_at"] = revalidated_at
+                    candidate["revalidation_source"] = "harness_release_recovery"
+                    try:
+                        review_gate.persist_final_verdict(ws, candidate)
+                    except Exception:
+                        break
+                    state.final_review_history.append({
+                        "event": "final_verdict_revalidated_after_release_recovery",
+                        "source_verdict": path.name,
+                        "timestamp": revalidated_at,
+                        "release_evidence_sha256": release.evidence.get("evidence_sha256"),
+                    })
+                    state.error = None
+                    self._transition(state, Phase.PRODUCT_READY)
+                    return AdvanceResult.TRANSITIONED
 
         if verdict is not None and not ok:
             # A rejected (or stale) final review routes bounded corrective work
@@ -1897,6 +2075,8 @@ class _ReviewMixin:
                 prompt,
                 role="architecture",
                 agent_id="claude",
+                is_final_review=True,
+                final_review_path=rel_verdict,
             )
             state.final_review_operation_id = (op or {}).get("operation_id")
             state.error = None

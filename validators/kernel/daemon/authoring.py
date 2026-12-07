@@ -868,23 +868,28 @@ def validate_work_orders_ownership(wos: list[dict[str, Any]]) -> tuple[bool, lis
     def are_serialized(wo_a: str, wo_b: str) -> bool:
         return _is_descendant(wo_b, wo_a) or _is_descendant(wo_a, wo_b)
 
-    file_to_wos: dict[str, list[str]] = {}
-    for wo in wos:
-        wo_id = str(wo.get("id") or "")
-        paths = extract_declared_deliverable_paths(wo)
-        for p in paths:
-            file_to_wos.setdefault(p, []).append(wo_id)
+    from validators.kernel.work_order_ops import deliverable_paths_overlap, normalize_deliverable_path
 
-    for file_path, claiming_wos in sorted(file_to_wos.items()):
-        if len(claiming_wos) > 1:
-            for i in range(len(claiming_wos)):
-                for j in range(i + 1, len(claiming_wos)):
-                    wo_a = claiming_wos[i]
-                    wo_b = claiming_wos[j]
-                    if not are_serialized(wo_a, wo_b):
+    wo_paths = {
+        str(wo.get("id") or ""): sorted({
+            normalize_deliverable_path(path)
+            for path in extract_declared_deliverable_paths(wo)
+            if normalize_deliverable_path(path)
+        })
+        for wo in wos
+    }
+    for i, wo_a in enumerate(wos):
+        id_a = str(wo_a.get("id") or "")
+        for wo_b in wos[i + 1:]:
+            id_b = str(wo_b.get("id") or "")
+            if id_a == id_b or are_serialized(id_a, id_b):
+                continue
+            for path_a in wo_paths.get(id_a, []):
+                for path_b in wo_paths.get(id_b, []):
+                    if deliverable_paths_overlap(path_a, path_b):
                         errors.append(
-                            f"Overlapping file ownership detected for '{file_path}': "
-                            f"work orders '{wo_a}' and '{wo_b}' claim the same deliverable concurrently "
+                            f"Overlapping file ownership detected for '{path_a}' and '{path_b}': "
+                            f"work orders '{id_a}' and '{id_b}' claim overlapping deliverables "
                             f"without dependency ordering"
                         )
 
@@ -1429,6 +1434,7 @@ def synthesize_child_work_orders(
 
     from validators.kernel.work_order_ops import (
         _normalized_deliverables_for_data,
+        deliverable_paths_overlap,
         normalize_deliverable_path,
         scan_canonical_work_orders,
     )
@@ -1587,18 +1593,28 @@ def synthesize_child_work_orders(
                     f"Plan contains {validation_wo_count} validation work orders, exceeding limit {max_validation_wos}"
                 )
         for norm_dp in _normalized_deliverables_for_data(wo_rec):
-            if norm_dp in seen_batch_deliverables and seen_batch_deliverables[norm_dp] != wo_id:
+            batch_owner = next(
+                (
+                    owner_id for existing_path, owner_id in seen_batch_deliverables.items()
+                    if owner_id != wo_id and deliverable_paths_overlap(norm_dp, existing_path)
+                ),
+                None,
+            )
+            if batch_owner:
                 raise PlanValidationError(
-                    f"Duplicate deliverable '{norm_dp}' claimed by both {seen_batch_deliverables[norm_dp]} and {wo_id}"
+                    f"Overlapping deliverable '{norm_dp}' claimed by both {batch_owner} and {wo_id}"
                 )
             seen_batch_deliverables[norm_dp] = wo_id
             existing_owners = [
-                oid for oid in canon_reg.deliverable_owners.get(norm_dp, ())
+                oid
+                for existing_path, owners in canon_reg.deliverable_owners.items()
+                if deliverable_paths_overlap(norm_dp, existing_path)
+                for oid in owners
                 if oid != wo_id and oid != str(wo.get("supersedes") or wo.get("replaces") or "")
             ]
             if existing_owners and not wo.get("supersedes") and not wo.get("replaces"):
                 raise PlanValidationError(
-                    f"Deliverable '{norm_dp}' for {wo_id} is already owned by existing work order(s): {', '.join(existing_owners)}"
+                    f"Deliverable '{norm_dp}' for {wo_id} overlaps existing work order(s): {', '.join(sorted(set(existing_owners)))}"
                 )
 
         rel_wo_path = f".sync/work-orders/ACTIVE/{wo_id}.yaml"
@@ -1668,6 +1684,7 @@ def synthesize_child_work_orders(
     index_yaml = yaml.safe_dump(index_data, sort_keys=False)
     batches_data[plan_key] = {
         "wo_ids": [str(r["id"]) for r in created_records],
+        "plan_hash": hashlib.sha256((plan_raw_text or "").encode("utf-8")).hexdigest(),
         "record_hashes": {
             str(r["id"]): _wo_record_digest(r, normalize_deliverable_path)
             for r in created_records

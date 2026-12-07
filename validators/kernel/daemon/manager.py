@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import random
 import time
 import re
 from datetime import datetime, timezone
@@ -868,7 +871,12 @@ class SessionManager:
                             loaded_state = self.supervisor.load_run_state(r_id, ws)
                             if loaded_state:
                                 self._active_runs[r_id] = loaded_state
-                                if loaded_state.phase != Phase.COMPLETE:
+                                if loaded_state.phase not in (
+                                    Phase.COMPLETE,
+                                    Phase.FAILED,
+                                    Phase.WAITING_FOR_HUMAN,
+                                    Phase.AWAITING_APPROVAL,
+                                ):
                                     if session.get("state") == "WAITING":
                                         session["state"] = "RUNNING"
                                         session["updated_at"] = _now()
@@ -1899,7 +1907,7 @@ class SessionManager:
                 default_grant = int(env_budget_str) if env_budget_str else 500
             except ValueError:
                 default_grant = 500
-            if getattr(state, "global_turn_budget", 0) <= 50:
+            if not preserve_counters and getattr(state, "global_turn_budget", 0) <= 50:
                 state.global_turn_budget = max(getattr(state, "initial_turn_budget", 0) or 100, default_grant)
             state.human_resumes_used = 0
             state.max_human_resumes = max(getattr(state, "max_human_resumes", 2), 100)
@@ -2408,6 +2416,21 @@ class SessionManager:
                         state.completed_wo_ids.remove(wo_id)
                     if wo_id not in state.worker_wo_ids:
                         state.worker_wo_ids.append(wo_id)
+
+            registry_conflicts: list[str] = []
+            try:
+                from validators.kernel.work_order_ops import reconcile_run_state_work_orders
+                registry_result = reconcile_run_state_work_orders(ws, state)
+                registry_conflicts = list(registry_result.get("conflicts") or [])
+            except Exception as exc:
+                registry_conflicts = [f"Canonical work-order reconciliation failed: {exc}"]
+
+            if registry_conflicts:
+                state.phase = Phase.WAITING_FOR_HUMAN
+                state.exit_code = 3
+                state.error = "WORK_ORDER_REGISTRY_CONFLICT: " + "; ".join(registry_conflicts)
+                session["state"] = "WAITING"
+                session["updated_at"] = _now()
             if state.phase == Phase.COMPLETE and state.worker_wo_ids:
                 state.phase = Phase.DISPATCHING
                 state.exit_code = 0
@@ -2417,7 +2440,9 @@ class SessionManager:
                 state.error = None
 
             target_phase = None
-            if state.phase != Phase.COMPLETE:
+            if registry_conflicts:
+                self._cleanup_orphaned_operations(state, session)
+            elif state.phase != Phase.COMPLETE:
                 target_phase = self._prepare_run_for_resume(state, session, ws)
             else:
                 self._cleanup_orphaned_operations(state, session)
@@ -2445,7 +2470,7 @@ class SessionManager:
             except Exception:
                 pass
             existing_thread = self._run_driver_threads.get(target_run_id)
-            if existing_thread is None or not existing_thread.is_alive():
+            if not registry_conflicts and (existing_thread is None or not existing_thread.is_alive()):
                 stop_event = Event()
                 self._run_stop_events[target_run_id] = stop_event
                 driver_thread = Thread(
@@ -2604,8 +2629,60 @@ class SessionManager:
                             )
                         session["active_operation"] = None
                     else:
+                        slot_owner = active_rec or {}
+                        owner_wo = slot_owner.get("work_order_id")
+                        queue = session.setdefault("contention_queue", [])
+                        req_role = self._canonical_role(
+                            role or agent_id or (session.get("agent") if parent_operation_id is None else "backend")
+                        )
+                        req_agent = str(agent_id or role or req_role).lower().strip()
+                        q_key = f"{work_order_id or operation_name}:{req_role}:{req_agent}"
+                        existing_pos = next(
+                            (idx for idx, entry in enumerate(queue) if entry.get("queue_key") == q_key),
+                            None,
+                        )
+                        if existing_pos is None:
+                            queue.append({
+                                "queue_key": q_key,
+                                "work_order_id": work_order_id,
+                                "role": req_role,
+                                "agent_id": req_agent,
+                                "operation": operation_name,
+                                "enqueued_at": _now(),
+                                "slot_owner_operation_id": active_op_id,
+                            })
+                            existing_pos = len(queue) - 1
+                        session["contention_state"] = {
+                            "slot_owner_operation_id": active_op_id,
+                            "slot_owner_wo_id": owner_wo,
+                            "queue_length": len(queue),
+                        }
+                        self._save()
                         from .supervisor import OperationContentionError
-                        raise OperationContentionError("session already has an active operation")
+                        raise OperationContentionError(
+                            f"session already has an active operation (owner={active_op_id}, queue_pos={existing_pos})"
+                        )
+
+            queue = session.setdefault("contention_queue", [])
+            req_role = self._canonical_role(
+                role or agent_id or (session.get("agent") if parent_operation_id is None else "backend")
+            )
+            req_agent = str(agent_id or role or req_role).lower().strip()
+            q_key = f"{work_order_id or operation_name}:{req_role}:{req_agent}"
+            if parent_operation_id is None and queue:
+                queued_keys = {entry.get("queue_key") for entry in queue if isinstance(entry, dict)}
+                head = queue[0] if isinstance(queue[0], dict) else None
+                if head and head.get("queue_key") == q_key:
+                    queue.pop(0)
+                elif q_key in queued_keys and head:
+                    pos = next(
+                        (idx for idx, entry in enumerate(queue) if entry.get("queue_key") == q_key),
+                        0,
+                    )
+                    from .supervisor import OperationContentionError
+                    raise OperationContentionError(
+                        f"session contention FIFO wait (head={head.get('queue_key')}, queue_pos={pos})"
+                    )
 
             operation_id = str(uuid4())
             cancel = Event()
@@ -2618,13 +2695,50 @@ class SessionManager:
             role_cfg_for_rec = self._roles.get(canonical_for_rec, {})
             b_id_for_rec = (metadata or {}).get("backend") or (metadata or {}).get("provider") or role_cfg_for_rec.get("backend") or session.get("provider")
             m_id_for_rec = (metadata or {}).get("model") or role_cfg_for_rec.get("model") or session.get("model")
+            meta_dict = dict(metadata or {})
+            prompt_str = str(meta_dict.get("prompt") or "")
+            handoff_run_id = meta_dict.get("run_id")
+            if not handoff_run_id:
+                for run_id_cand, r_state in self._active_runs.items():
+                    if getattr(r_state, "session_id", None) == session_id:
+                        handoff_run_id = run_id_cand
+                        break
+            contract_rev = meta_dict.get("contract_revision")
+            expected_art = meta_dict.get("expected_artifact")
+            handoff_envelope = {
+                "operation_id": operation_id,
+                "run_id": handoff_run_id,
+                "work_order_id": work_order_id,
+                "agent_id": effective_agent_id,
+                "role": effective_role,
+                "contract_revision": contract_rev,
+                "expected_artifact": expected_art,
+                "budget_reservation": meta_dict.get("budget_reservation"),
+                "progress_timestamp": now,
+                "evidence": dict(meta_dict.get("evidence") or {}) if isinstance(meta_dict.get("evidence"), dict) else {},
+                "queued_user_prompt_id": meta_dict.get("queued_user_prompt_id") or meta_dict.get("idempotency_key"),
+                "user_queue_position": meta_dict.get("user_queue_position"),
+            }
+            handoff_envelope["input_hash"] = meta_dict.get("input_hash") or hashlib.sha256(
+                json.dumps(
+                    {
+                        "prompt": prompt_str,
+                        "work_order_id": work_order_id,
+                        "role": effective_role,
+                        "agent_id": effective_agent_id,
+                        "contract_revision": contract_rev,
+                        "expected_artifact": expected_art,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
             record = {
                 "operation_id": operation_id,
                 "parent_operation_id": parent_operation_id,
                 "children": [],
                 "child_results": {},
                 "operation": operation_name,
-                "metadata": metadata or {},
+                "metadata": meta_dict,
                 "work_order_id": work_order_id,
                 "contract_scope": contract_scope,
                 "role": effective_role,
@@ -2632,6 +2746,7 @@ class SessionManager:
                 "backend": b_id_for_rec,
                 "backend_id": b_id_for_rec,
                 "model": m_id_for_rec,
+                "handoff_envelope": handoff_envelope,
                 "status": "RUNNING",
                 "started_at": now,
                 "transitions": [
@@ -2654,6 +2769,14 @@ class SessionManager:
                         if isinstance(loaded_contract, dict):
                             session["contract"] = loaded_contract
                             self.events.publish("contract.loaded", session_id, contract=loaded_contract)
+                            if not contract_rev:
+                                raw_contract_txt = c_path.read_text(encoding="utf-8")
+                                rev_val = loaded_contract.get("revision") or loaded_contract.get("contract_revision")
+                                handoff_envelope["contract_revision"] = (
+                                    str(rev_val)
+                                    if rev_val is not None
+                                    else hashlib.sha256(raw_contract_txt.encode("utf-8")).hexdigest()[:16]
+                                )
                             if not role and not agent_id:
                                 c_agent = loaded_contract.get("agent_id")
                                 c_role = loaded_contract.get("identity", {}).get("role")
@@ -2662,19 +2785,29 @@ class SessionManager:
                                     effective_role = self._canonical_role(c_role or effective_agent_id)
                                     record["role"] = effective_role
                                     record["agent_id"] = effective_agent_id
-                    if not role and not agent_id and effective_agent_id in {session.get("agent"), "claude", "architecture"}:
+                                    handoff_envelope["role"] = effective_role
+                                    handoff_envelope["agent_id"] = effective_agent_id
+                    if not expected_art or (not role and not agent_id and effective_agent_id in {session.get("agent"), "claude", "architecture"}):
                         for sub in ("ACTIVE", "BLOCKED", "COMPLETED"):
                             wo_file = ws_dir / ".sync" / "work-orders" / sub / f"{work_order_id}.yaml"
                             if wo_file.exists():
                                 wo_data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
                                 if isinstance(wo_data, dict):
-                                    assigned = wo_data.get("assigned_agents", [])
-                                    if isinstance(assigned, list) and assigned:
-                                        effective_agent_id = str(assigned[0]).lower().strip()
-                                        effective_role = self._canonical_role(effective_agent_id)
-                                        record["role"] = effective_role
-                                        record["agent_id"] = effective_agent_id
-                                        break
+                                    if not handoff_envelope.get("expected_artifact"):
+                                        deliv = wo_data.get("deliverable")
+                                        d_path = deliv.get("path") if isinstance(deliv, dict) else deliv
+                                        if d_path:
+                                            handoff_envelope["expected_artifact"] = str(d_path)
+                                    if not role and not agent_id:
+                                        assigned = wo_data.get("assigned_agents", [])
+                                        if isinstance(assigned, list) and assigned:
+                                            effective_agent_id = str(assigned[0]).lower().strip()
+                                            effective_role = self._canonical_role(effective_agent_id)
+                                            record["role"] = effective_role
+                                            record["agent_id"] = effective_agent_id
+                                            handoff_envelope["role"] = effective_role
+                                            handoff_envelope["agent_id"] = effective_agent_id
+                                    break
                 except Exception:
                     pass
 
@@ -2689,6 +2822,7 @@ class SessionManager:
                 "contract_scope": contract_scope,
                 "role": effective_role,
                 "agent_id": effective_agent_id,
+                "handoff_envelope": handoff_envelope,
             }
             self.events.publish("operation.requested", session_id, **payload)
             self.events.publish("operation.authorized", session_id, operation_id=operation_id)
@@ -2722,6 +2856,43 @@ class SessionManager:
                 )
             self._save()
             return cancel, operation_id
+
+    def get_slot_owner_operation(self, session_id: str) -> dict[str, Any] | None:
+        """Return the operation currently holding the exclusive session slot, if any."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if not session:
+                return None
+            active_id = session.get("active_operation")
+            if not active_id:
+                return None
+            for rec in reversed(session.get("journal", [])):
+                if rec.get("operation_id") == active_id:
+                    return dict(rec)
+            return {"operation_id": active_id}
+
+    def get_contention_queue(self, session_id: str) -> list[dict[str, Any]]:
+        """Return a snapshot of queued contenders waiting on the session slot in FIFO order."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if not session:
+                return []
+            return [dict(item) for item in (session.get("contention_queue") or [])]
+
+    def update_operation_handoff(self, operation_id: str, **updates: Any) -> bool:
+        """Update bounded handoff envelope metadata on an existing operation record."""
+        with self._lock:
+            try:
+                _, rec = self._operation(operation_id)
+            except KeyError:
+                return False
+            env = rec.setdefault("handoff_envelope", {"operation_id": operation_id})
+            for k, v in updates.items():
+                if v is not None:
+                    env[k] = v
+            env["progress_timestamp"] = _now()
+            self._save()
+            return True
 
     def _operation(self, operation_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         for session in self._sessions.values():
@@ -2980,6 +3151,15 @@ class SessionManager:
             self._active.pop(target_op_id, None)
             if session.get("active_operation") == target_op_id:
                 session["active_operation"] = None
+                session.pop("contention_state", None)
+            if isinstance(record.get("handoff_envelope"), dict):
+                record["handoff_envelope"]["progress_timestamp"] = _now()
+                if isinstance(record.get("result"), dict):
+                    record["handoff_envelope"]["evidence"] = {
+                        k: record["result"].get(k)
+                        for k in ("status", "test_command", "test_exit_code", "summary", "modified_files")
+                        if record["result"].get(k) is not None
+                    }
             event = (
                 "operation.cancelled" if final_status == "CANCELLED"
                 else "operation.failed" if final_status == "FAILED"
@@ -3077,7 +3257,9 @@ class SessionManager:
                         continue
                     meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
                     if meta.get("idempotency_key") == idem_key and str(rec.get("status") or "").upper() not in ("CANCELLED", "CANCELED"):
-                        return dict(rec)
+                        replay = dict(rec)
+                        replay["_idempotent_replay"] = True
+                        return replay
             wo_id = params.get("work_order_id")
             if wo_id and not params.get("role") and not params.get("agent_id"):
                 ws_path = Path(session.get("workspace", "."))
@@ -3162,6 +3344,11 @@ class SessionManager:
                     params["run_id"] = created_run_id
                 else:
                     params["run_id"] = existing_run_id
+            elif "run_id" not in params:
+                for r_id_cand, r_state in self._active_runs.items():
+                    if getattr(r_state, "session_id", None) == session_id:
+                        params["run_id"] = r_id_cand
+                        break
 
             cancel_event, operation_id = self.begin_operation(
                 session_id,
@@ -3377,121 +3564,104 @@ class SessionManager:
                     self._operation_event.clear()
                     continue
                 if (result in (AdvanceResult.BLOCKED, AdvanceResult.WAITING_FOR_HUMAN) or state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN)):
-                    # Check if this is a hard model or turn budget limitation that genuinely requires human intervention
-                    is_hard_limitation = False
-                    err_lower = str(state.error or "").lower()
-                    if getattr(state, "budget_exhausted", False) or getattr(state, "global_turn_budget", 1) <= 0:
-                        is_hard_limitation = True
-                    elif any(kw in err_lower for kw in (
-                        "final_review_budget_exhausted",
-                        "max_gitops_retries_exhausted",
-                        "daily usage",
-                        "daily limit",
-                        "insufficient_quota",
-                        "quota_exceeded",
-                        "exceeded your current quota",
-                        "credit limit",
-                        "billing",
-                        "prompt_exceeds_quota",
-                        "invalid_api_key",
-                        "unauthorized",
-                    )):
-                        is_hard_limitation = True
+                    from .supervisor.models import SupervisorOutcome, classify_supervisor_outcome
 
-                    if not is_hard_limitation and not stop_event.is_set():
-                        auto_resumes = getattr(state, "_auto_resumes_used", 0)
-                        max_auto_resumes = int(os.environ.get("STACKMIND_MAX_AUTO_RESUMES", 20))
-                        current_fp = self._compute_resume_fingerprint(state, ws)
-                        prev_fp = getattr(state, "last_auto_resume_fingerprint", None)
-                        is_transient_provider = any(
-                            kw in err_lower
-                            for kw in (
-                                "429",
-                                "too many requests",
-                                "rate limit",
-                                "reset after",
-                                "502",
-                                "503",
-                                "504",
-                                "overloaded",
-                                "service unavailable",
-                                "degraded function",
-                            )
+                    outcome = classify_supervisor_outcome(state, result)
+                    state.last_outcome = outcome.value
+                    current_fp = self._compute_resume_fingerprint(state, ws)
+                    prev_fp = getattr(state, "last_auto_resume_fingerprint", None)
+                    auto_resumes = getattr(state, "auto_resumes_used", 0)
+                    max_auto_resumes = int(os.environ.get("STACKMIND_MAX_AUTO_RESUMES", 20))
+                    unchanged_resumes = getattr(state, "unchanged_transient_resumes", 0)
+                    max_transient_unchanged = int(os.environ.get("STACKMIND_MAX_TRANSIENT_AUTO_RESUMES", 2))
+
+                    # Never auto-resume WAITING_FOR_HUMAN, AWAITING_APPROVAL, BUDGET_EXHAUSTED, or TERMINAL.
+                    # Only bounded RETRY_TRANSIENT (provider/daemon) or verified-progress REPAIR_REQUIRED
+                    # may auto-resume autonomously.
+                    can_resume = False
+                    if (
+                        not stop_event.is_set()
+                        and state.phase not in (Phase.WAITING_FOR_HUMAN, Phase.AWAITING_APPROVAL, Phase.COMPLETE, Phase.FAILED)
+                        and not getattr(state, "budget_exhausted", False)
+                        and getattr(state, "global_turn_budget", 1) > 0
+                        and auto_resumes < max_auto_resumes
+                    ):
+                        if outcome == SupervisorOutcome.RETRY_TRANSIENT:
+                            can_resume = (current_fp != prev_fp) or (unchanged_resumes < max_transient_unchanged)
+                        elif outcome == SupervisorOutcome.REPAIR_REQUIRED and getattr(state, "verified_recovery_progress", False):
+                            can_resume = True
+
+                    if can_resume:
+                        state.auto_resumes_used = auto_resumes + 1
+                        state.unchanged_transient_resumes = (unchanged_resumes + 1) if current_fp == prev_fp else 0
+                        if outcome == SupervisorOutcome.REPAIR_REQUIRED:
+                            state.verified_recovery_progress = False
+                        state.last_auto_resume_fingerprint = current_fp
+                        prev_err = state.error or state.phase.value
+                        base_backoff = min(1.0 * (2 ** auto_resumes), 30.0)
+                        backoff = base_backoff + random.uniform(0.0, min(1.0, base_backoff * 0.25))
+                        time.sleep(backoff)
+
+                        # Autonomous self-healing actions on workspace
+                        try:
+                            from validators.kernel.work_order_ops import heal_work_order_graph
+                            heal_work_order_graph(ws)
+                        except Exception:
+                            pass
+                        try:
+                            from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
+                            ensure_workspace_protocol_scaffolding(ws)
+                            ensure_canonical_tree(ws)
+                        except Exception:
+                            pass
+                        try:
+                            from .authoring import reconcile_active_work_orders_with_plan
+                            reconcile_active_work_orders_with_plan(ws)
+                        except Exception:
+                            pass
+
+                        state.contention_count = 0
+                        state.exit_code = 0
+
+                        session = self._sessions.get(state.session_id) or {}
+                        if session.get("state") in {"PAUSED", "WAITING", "CANCELLED", "BLOCKED", "FAILED"}:
+                            session["state"] = "RUNNING"
+                            session["updated_at"] = _now()
+
+                        target_phase = self._prepare_run_for_resume(
+                            state, session, ws, preserve_counters=True
                         )
-                        unchanged_resumes = getattr(state, "_unchanged_transient_resumes", 0)
-                        max_transient_unchanged = int(os.environ.get("STACKMIND_MAX_TRANSIENT_AUTO_RESUMES", 2))
-                        can_resume = (current_fp != prev_fp) or (
-                            is_transient_provider and unchanged_resumes < max_transient_unchanged
+                        state.last_auto_resume_fingerprint = self._compute_resume_fingerprint(state, ws)
+                        state._terminal_blocked_emitted_key = None
+                        self.events.publish(
+                            "run.auto_resumed",
+                            state.session_id,
+                            run_id=run_id,
+                            phase=state.phase.value,
+                            outcome=outcome.value,
+                            previous_error=prev_err,
+                            attempt=state.auto_resumes_used,
+                            max_attempts=max_auto_resumes,
+                            fingerprint=current_fp[:12],
                         )
-                        if can_resume and auto_resumes < max_auto_resumes:
-                            state._auto_resumes_used = auto_resumes + 1
-                            state._unchanged_transient_resumes = (unchanged_resumes + 1) if current_fp == prev_fp else 0
-                            state.last_auto_resume_fingerprint = current_fp
-                            prev_err = state.error or state.phase.value
-                            backoff = min(1.0 + (auto_resumes * 0.2), 5.0)
-                            time.sleep(backoff)
-
-                            # Autonomous self-healing actions on workspace
-                            try:
-                                from validators.kernel.work_order_ops import heal_work_order_graph
-                                heal_work_order_graph(ws)
-                            except Exception:
-                                pass
-                            try:
-                                from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
-                                ensure_workspace_protocol_scaffolding(ws)
-                                ensure_canonical_tree(ws)
-                            except Exception:
-                                pass
-                            try:
-                                from .authoring import reconcile_active_work_orders_with_plan
-                                reconcile_active_work_orders_with_plan(ws)
-                            except Exception:
-                                pass
-
-                            state.contention_count = 0
-                            state.exit_code = 0
-
-                            session = self._sessions.get(state.session_id) or {}
-                            if session.get("state") in {"PAUSED", "WAITING", "CANCELLED", "BLOCKED", "FAILED"}:
-                                session["state"] = "RUNNING"
-                                session["updated_at"] = _now()
-
-                            target_phase = self._prepare_run_for_resume(
-                                state, session, ws, preserve_counters=True
-                            )
-                            # Refresh fingerprint against post-prepare state so internal
-                            # unblocking/sync rewrites don't look like external changes.
-                            state.last_auto_resume_fingerprint = self._compute_resume_fingerprint(state, ws)
-                            state._terminal_blocked_emitted_key = None
-                            self.events.publish(
-                                "run.auto_resumed",
-                                state.session_id,
-                                run_id=run_id,
-                                phase=state.phase.value,
-                                previous_error=prev_err,
-                                attempt=state._auto_resumes_used,
-                                max_attempts=max_auto_resumes,
-                                fingerprint=current_fp[:12],
-                            )
-                            try:
-                                self.supervisor.save_run_state(state, ws)
-                            except Exception:
-                                pass
-                            continue
-                        if not can_resume:
-                            term_key = (state.phase.value, current_fp)
-                            if getattr(state, "_terminal_blocked_emitted_key", None) != term_key:
-                                state._terminal_blocked_emitted_key = term_key
-                                self.events.publish(
-                                    "run.blocked_terminal",
-                                    state.session_id,
-                                    run_id=run_id,
-                                    phase=state.phase.value,
-                                    reason="BLOCKED unchanged across auto-resume check",
-                                    error=state.error,
-                                    fingerprint=current_fp[:12],
-                                )
+                        try:
+                            self.supervisor.save_run_state(state, ws)
+                        except Exception:
+                            pass
+                        continue
+                    term_key = (state.phase.value, outcome.value, current_fp)
+                    if getattr(state, "_terminal_blocked_emitted_key", None) != term_key:
+                        state._terminal_blocked_emitted_key = term_key
+                        self.events.publish(
+                            "run.blocked_terminal",
+                            state.session_id,
+                            run_id=run_id,
+                            phase=state.phase.value,
+                            outcome=outcome.value,
+                            reason=f"Halted cleanly with outcome {outcome.value}",
+                            error=state.error,
+                            fingerprint=current_fp[:12],
+                        )
 
                     # Halt cleanly on terminal BLOCKED or WAITING_FOR_HUMAN once unchanged,
                     # hard-limited, or auto-resume budget exhausted (resume_run spawns a fresh driver).
@@ -3568,6 +3738,24 @@ class SessionManager:
                     break
         finally:
             stop_event.set()
+            terminal_session_state = {
+                Phase.FAILED: "FAILED",
+                Phase.BLOCKED: "BLOCKED",
+                Phase.WAITING_FOR_HUMAN: "WAITING",
+            }.get(state.phase)
+            if terminal_session_state:
+                with self._lock:
+                    session = self._sessions.get(state.session_id)
+                    if session and session.get("state") != terminal_session_state:
+                        try:
+                            self._set_state(
+                                state.session_id,
+                                terminal_session_state,
+                                f"session.{terminal_session_state.lower()}",
+                                allow_terminal=True,
+                            )
+                        except Exception:
+                            pass
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         """Get the state dictionary for an active or persisted run."""
@@ -3721,6 +3909,8 @@ class SessionManager:
             wo_id_param = op_rec.get("work_order_id")
             is_authoring_param = bool(op_rec.get("metadata", {}).get("is_authoring"))
             is_delivery_status_param = bool(op_rec.get("metadata", {}).get("is_delivery_status"))
+            is_final_review_param = bool(op_rec.get("metadata", {}).get("is_final_review"))
+            final_review_path_param = op_rec.get("metadata", {}).get("final_review_path")
             session_history: list[dict[str, str]] = []
             if not wo_id_param and not is_authoring_param:
                 # Conversational / ad-hoc turn: inherit chat history
@@ -3767,6 +3957,8 @@ class SessionManager:
                     work_order_id=wo_id_param,
                     is_authoring=is_authoring_param,
                     is_delivery_status=is_delivery_status_param,
+                    is_final_review=is_final_review_param,
+                    final_review_path=final_review_path_param,
                     session_history=session_history,
                 )
             except TypeError:
@@ -3979,8 +4171,14 @@ class SessionManager:
                                 content=plan_content,
                                 metadata=plan_meta,
                             )
-                    except Exception:
-                        pass
+                    except Exception as plan_exc:
+                        self.events.publish(
+                            "plan.proposal_from_artifact_failed",
+                            session_id,
+                            operation_id=operation_id,
+                            plan_path=str(plan_file),
+                            error=str(plan_exc),
+                        )
 
                 # Selectively trigger incremental knowledge graph update if code files were modified
                 try:
@@ -4009,8 +4207,27 @@ class SessionManager:
                 )
                 self.complete_operation(session_id, operation_id, result_data)
 
-                # Autonomous Multi-Agent Dispatch from Architect (Hybrid Pattern)
+                # Autonomous Multi-Agent Dispatch: only the coordinator/architect
+                # may spawn new goals or delegated tasks; workers cannot self-delegate.
+                is_coordinator = (
+                    op_role in ("architecture", "supervisor")
+                    or str(agent or "").lower().strip() == "claude"
+                ) and not op_rec.get("delegated_from")
                 triggered_goal = res_meta.get("triggered_goal") or res_payload.get("triggered_goal")
+                delegated_tasks = res_meta.get("delegated_tasks") or res_payload.get("delegated_tasks") or []
+                if isinstance(delegated_tasks, dict):
+                    delegated_tasks = [delegated_tasks]
+                if not is_coordinator and (triggered_goal or delegated_tasks):
+                    self.events.publish(
+                        "delegation.rejected",
+                        session_id,
+                        operation_id=operation_id,
+                        role=op_role,
+                        agent_id=agent,
+                        reason="Workers cannot delegate tasks outside their own work order without coordinator approval",
+                    )
+                    triggered_goal = None
+                    delegated_tasks = []
                 if triggered_goal and isinstance(triggered_goal, dict):
                     goal_text = str(triggered_goal.get("goal") or "").strip()
                     if not goal_text:
@@ -4027,9 +4244,6 @@ class SessionManager:
                     except Exception as e:
                         self.events.publish("error", session_id, message=f"Failed to auto-trigger goal: {e}")
 
-                delegated_tasks = res_meta.get("delegated_tasks") or res_payload.get("delegated_tasks") or []
-                if isinstance(delegated_tasks, dict):
-                    delegated_tasks = [delegated_tasks]
                 for d_task in delegated_tasks:
                     if isinstance(d_task, dict) and d_task.get("agent") and d_task.get("instructions"):
                         target_agent = str(d_task["agent"]).lower().strip()
@@ -4117,19 +4331,21 @@ class SessionManager:
                         errors=computed_err,
                         operation_id=operation_id,
                     )
+                    try:
+                        repair_plan_path = plan_file.relative_to(ws_path).as_posix()
+                    except ValueError:
+                        repair_plan_path = "PLAN.md"
                     repair_prompt = (
-                        f"CRITICAL ARCHITECTURE INSTRUCTION: Your previous staged PLAN.md was REJECTED by the verification gate with the following errors:\n"
+                        "Repair the rejected project plan using the original goal and constraints from the "
+                        "planning task. The staged change was rejected for these exact reasons:\n"
                         f"{computed_err}\n\n"
-                        f"Please immediately re-author a strictly compliant PLAN.md file using write_file with the following structure:\n"
-                        f"# Project Plan: <Project Name>\n\n"
-                        f"## Current Architecture\n"
-                        f"- Backend: <technologies and design>\n"
-                        f"- Frontend: <technologies and design>\n"
-                        f"- Database: <technologies and design>\n\n"
-                        f"## Milestones & Roadmap\n"
-                        f"- [ ] Milestone 1: <Description>\n"
-                        f"- [ ] Milestone 2: <Description>\n\n"
-                        f"Write the valid PLAN.md file now."
+                        f"Write only the canonical plan file at `{repair_plan_path}`. Do not edit, replace, "
+                        "or re-create any existing work order, contract, INDEX.yaml, or other `.sync` file; "
+                        "WO-000 is planning input and must remain unchanged. Preserve the requested scope and "
+                        "explicit constraints. Do not add irrelevant architecture sections (for example a "
+                        "frontend for a CLI project). Include an architecture summary and actionable, ordered "
+                        "milestones with concrete deliverables and acceptance checks. Then finish the planning "
+                        "turn so the Harness can validate the canonical plan artifact."
                     )
                     self.complete_operation(session_id, operation_id, result_data, status="BLOCKED")
                     self.events.tool_result(

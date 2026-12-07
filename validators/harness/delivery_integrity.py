@@ -824,6 +824,22 @@ def sha256_file(path: Path | str) -> str | None:
         return None
 
 
+def _matches_text_line_ending_variant(path: Path, expected: str) -> bool:
+    """Accept only LF/CRLF representation changes for valid UTF-8 text files."""
+    try:
+        raw = path.read_bytes()
+        raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if b"\x00" in raw:
+        return False
+    normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    variants = {hashlib.sha256(normalized).hexdigest()}
+    if b"\n" in normalized:
+        variants.add(hashlib.sha256(normalized.replace(b"\n", b"\r\n")).hexdigest())
+    return expected in variants
+
+
 def _looks_like_placeholder(text: str, rel_path: str) -> str | None:
     if not text.strip():
         return "file is empty"
@@ -930,16 +946,26 @@ def evaluate_artifact_integrity(
                 and downstream_completed
                 and not placeholder
             )
+            line_endings_only = bool(
+                expected
+                and expected != digest
+                and _matches_text_line_ending_variant(resolved, expected)
+            )
             stale = (
                 bool(expected)
                 and expected != digest
+                and not line_endings_only
                 and not is_gitops_doc
                 and not is_playbook_doc
                 and not matches_other_completion
                 and not matches_integration
                 and not is_valid_delivered_file
             )
-            artifact_evidence[rel] = {"sha256": digest, "bytes": resolved.stat().st_size}
+            artifact_evidence[rel] = {
+                "sha256": digest,
+                "bytes": resolved.stat().st_size,
+                **({"line_endings_only_difference": True} if line_endings_only else {}),
+            }
             if placeholder:
                 checks.append(DeliveryCheck(
                     f"artifact:{wo_id}:{rel}", False, FAILED,
@@ -1344,15 +1370,31 @@ def evaluate_release_readiness(
     """Fail-closed release evaluation across planning, artifacts, QA and integration."""
     ws = Path(workspace)
     orders = load_work_orders(ws, state=state)
+    excluded_ids = {
+        str(getattr(state, "planning_wo_id", None) or ""),
+        "WO-000",
+        str(getattr(state, "gitops_wo_id", None) or ""),
+        str(getattr(state, "integration_wo_id", None) or ""),
+    }
+    superseded_ids = {str(x) for x in (getattr(state, "superseded_wo_ids", None) or [])}
+    required_orders = sorted(
+        wo_id for wo_id, wo in orders.items()
+        if str(wo.get("status", "")).upper() not in ("CANCELLED", "SUPERSEDED")
+        and wo_id not in excluded_ids
+        and wo_id not in superseded_ids
+        and str(wo.get("type", "")).upper() not in ("RESEARCH", "ORCHESTRATION", "GITOPS", "RELEASE")
+        and "integration review" not in str(wo.get("title", "")).lower()
+    )
     completed = sorted(
         wo_id for wo_id, wo in orders.items()
         if str(wo.get("status", "")).upper() == "COMPLETED"
     ) or sorted(orders)
+    artifact_targets = sorted(set(completed) | set(required_orders))
     checks: list[DeliveryCheck] = []
 
     planning = evaluate_planning_completeness(ws, require_executable=require_executable, state=state)
-    artifacts = evaluate_artifact_integrity(ws, completed, state=state)
-    qa = evaluate_qa_evidence(ws, completed, state=state)
+    artifacts = evaluate_artifact_integrity(ws, artifact_targets, state=state)
+    qa = evaluate_qa_evidence(ws, artifact_targets, state=state)
     integration = evaluate_integration(ws, completed, state=state, integration_op=integration_op)
     for decision in (planning, artifacts, qa, integration):
         checks.append(DeliveryCheck(

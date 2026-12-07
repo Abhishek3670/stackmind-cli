@@ -118,8 +118,10 @@ class _CompletionMixin:
         task_text = f'Task: {request.task.title}\n\n{request.task.body}\n\n'
         full_task_desc = f"{request.task.title}\n{request.task.body}"
         is_architecture = self._is_architect_agent()
+        is_final_review = bool(getattr(request.task, 'is_final_review', False))
         is_authoring_task = (
             is_architecture
+            and not is_final_review
             and (
                 getattr(request.task, "is_authoring", False)
                 or getattr(request, "is_authoring", False)
@@ -179,7 +181,8 @@ class _CompletionMixin:
             body=request.task.body,
         )
         task_phase = (
-            "planning" if is_plan_task
+            "final_review" if getattr(request.task, 'is_final_review', False)
+            else "planning" if is_plan_task
             else "authoring" if is_authoring_task
             else "integration" if is_integration_review
             else "delivery_status" if is_delivery_status
@@ -197,13 +200,16 @@ class _CompletionMixin:
                 phase=task_phase,
                 backend_id=self.backend_id,
             ),
+            restricted_write_paths=(
+                (request.task.final_review_path,) if task_phase == 'final_review' and request.task.final_review_path else None
+            ),
             on_tool_call=getattr(self, 'on_tool_call', None),
             on_tool_result=getattr(self, 'on_tool_result', None),
             on_thinking=getattr(self, 'on_thinking', None),
             on_token=getattr(self, 'on_token', None),
             on_usage=getattr(self, 'on_usage', None),
         )
-        gateway.is_authoring = is_authoring_task or is_architecture
+        gateway.is_authoring = (is_authoring_task or is_architecture) and not is_final_review
         gateway.is_architecture = is_architecture
         gateway.is_adhoc = (request.task.kind == 'adhoc')
         if is_plan_task:
@@ -544,7 +550,10 @@ class _CompletionMixin:
                 max_tool_calls=self.max_tool_calls,
                 timeout=self.turn_timeout,
                 cancellation_token=request.cancellation,
-                required_deliverable=request.task.deliverable_path if not is_architecture else None,
+                required_deliverable=(
+                    request.task.deliverable_path
+                    if not is_architecture or is_final_review else None
+                ),
             )
         except (
             ToolLimitExceededError,

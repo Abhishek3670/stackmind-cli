@@ -1466,6 +1466,13 @@ def normalize_deliverable_path(raw: Any) -> str:
     return os.path.normcase(norm).replace("\\", "/")
 
 
+def deliverable_paths_overlap(left: Any, right: Any) -> bool:
+    """Return whether two deliverables share a file or directory subtree."""
+    a = normalize_deliverable_path(left)
+    b = normalize_deliverable_path(right)
+    return bool(a and b and (a == b or a.startswith(f"{b}/") or b.startswith(f"{a}/")))
+
+
 def _normalized_deliverables_for_data(data: dict[str, Any]) -> tuple[str, ...]:
     paths: list[str] = []
     deliv = data.get("deliverable")
@@ -1642,9 +1649,50 @@ def reconcile_run_state_work_orders(ws: Path | str, state: Any) -> dict[str, Any
     recovery_wo_id = getattr(state, "recovery_wo_id", None)
     executing_wo_id = getattr(state, "executing_wo_id", None)
 
+    ownership_conflicts: list[str] = []
+    live_worker_ids = [
+        str(wid) for wid in worker_wo_ids
+        if str(wid) not in set(superseded_wo_ids)
+        and reg.status_of(str(wid)) in ("ACTIVE", "BLOCKED")
+        and str(wid) in reg.records
+    ]
+
+    def _depends_on(source_id: str, target_id: str) -> bool:
+        pending = list(reg.records[source_id].dependencies)
+        visited: set[str] = set()
+        while pending:
+            dep_id = pending.pop()
+            if dep_id == target_id:
+                return True
+            if dep_id not in visited:
+                visited.add(dep_id)
+                dep_ref = reg.records.get(dep_id)
+                if dep_ref is not None:
+                    pending.extend(dep_ref.dependencies)
+        return False
+
+    for index, left_id in enumerate(live_worker_ids):
+        left = reg.records[left_id]
+        left_paths = _normalized_deliverables_for_data(left.data)
+        for right_id in live_worker_ids[index + 1:]:
+            if _depends_on(left_id, right_id) or _depends_on(right_id, left_id):
+                continue
+            right = reg.records[right_id]
+            for left_path in left_paths:
+                for right_path in _normalized_deliverables_for_data(right.data):
+                    if deliverable_paths_overlap(left_path, right_path):
+                        msg = (
+                            f"Overlapping active deliverable ownership: {left_id} owns '{left_path}' and "
+                            f"{right_id} owns '{right_path}' without dependency ordering"
+                        )
+                        ownership_conflicts.append(msg)
+                        conflicts.append(msg)
+
     known_state_ids = list(
         dict.fromkeys(
             [str(w) for w in worker_wo_ids + blocked_wo_ids + failed_wo_ids]
+            + [str(w) for w in completed_wo_ids]
+            + ([str(getattr(state, "gitops_wo_id", None))] if getattr(state, "gitops_wo_id", None) else [])
             + ([str(recovery_wo_id)] if recovery_wo_id else [])
             + ([str(executing_wo_id)] if executing_wo_id else [])
             + [str(w) for w in worker_blockers.keys()]
@@ -1689,9 +1737,18 @@ def reconcile_run_state_work_orders(ws: Path | str, state: Any) -> dict[str, Any
             if executing_wo_id == wid:
                 executing_wo_id = None
             terminal_synced.append(f"{wid}:CANCELLED")
-        elif has_wo_store and status is None and wid not in reg.contracts:
-            # Synthesized integration/plan-deviation tokens remain owned by review flow unless missing regular WO
+        elif has_wo_store and status is None and (
+            wid in completed_wo_ids
+            or wid == getattr(state, "gitops_wo_id", None)
+            or wid not in reg.contracts
+        ):
+            # Synthesized integration/plan-deviation/bootstrap tokens remain owned by review flow unless missing regular WO
             if str(wid).startswith(("PLAN_DEV_", "WO-000")):
+                continue
+            if wid in completed_wo_ids or wid == getattr(state, "gitops_wo_id", None):
+                conflicts.append(
+                    f"Terminal work order {wid} is recorded in RunState but has no canonical work-order record"
+                )
                 continue
             deps_on_orphan = active_dependents.get(wid, [])
             if deps_on_orphan:
@@ -1726,6 +1783,7 @@ def reconcile_run_state_work_orders(ws: Path | str, state: Any) -> dict[str, Any
     return {
         "registry": reg,
         "conflicts": conflicts,
+        "ownership_conflicts": ownership_conflicts,
         "removed_orphans": removed_orphans,
         "terminal_synced": terminal_synced,
     }
@@ -1749,6 +1807,7 @@ __all__ = [
     "cleanup_cancelled_operation",
     "contract_revision",
     "dependency_graph",
+    "deliverable_paths_overlap",
     "finalize_operation",
     "heal_work_order_graph",
     "journal_dir",

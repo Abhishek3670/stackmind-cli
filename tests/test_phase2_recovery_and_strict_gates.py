@@ -183,7 +183,7 @@ def test_change_aware_auto_resume_keeps_blocked_terminal_without_wiping_counters
     assert state.recovery_attempts == {"WO-001": 2}
     assert "WO-001" in state.worker_blockers
 
-    # 2. _drive_run auto-resumes once on new fingerprint, then halts terminal BLOCKED when unchanged.
+    # 2. _drive_run keeps non-transient PERMANENT_FAILURE terminal immediately without spurious resume.
     monkeypatch.setattr("validators.kernel.daemon.manager.time.sleep", lambda _s: None)
     advances = {"n": 0}
 
@@ -200,9 +200,8 @@ def test_change_aware_auto_resume_keeps_blocked_terminal_without_wiping_counters
     stop_ev = threading.Event()
     mgr._drive_run("run-blocked", stop_ev)
 
-    # Tick 1 hits BLOCKED -> 1st resume allowed because prev_fp was None -> Tick 2 hits BLOCKED -> unchanged fp stops!
-    assert advances["n"] == 2
-    assert state._auto_resumes_used == 1
+    assert advances["n"] == 1
+    assert state._auto_resumes_used == 0
     assert state.phase == Phase.BLOCKED
 
 
@@ -242,8 +241,8 @@ def test_waiting_for_human_halts_cleanly_and_emits_terminal_once(tmp_path: Path,
     stop_ev = threading.Event()
     mgr._drive_run("run-wfh", stop_ev)
 
-    assert advances["n"] == 2
-    assert state._auto_resumes_used == 1
+    assert advances["n"] == 1
+    assert state._auto_resumes_used == 0
     assert state.phase == Phase.WAITING_FOR_HUMAN
     blocked_events = [e for e in mgr.events.dump() if e.get("name") == "run.blocked_terminal"]
     assert len(blocked_events) == 1

@@ -5,6 +5,8 @@ Part of the :mod:`validators.kernel.daemon.supervisor` package.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import logging
 import re
@@ -35,6 +37,7 @@ from .dependencies import (
 )
 from .models import (
     _OPERATION_TERMINAL,
+    EXIT_BUDGET_EXHAUSTED,
     EXIT_RETRIES_EXHAUSTED,
     GOVERNANCE_FAILURE_CODES,
     TRANSIENT_RETRYABLE_CODES,
@@ -536,6 +539,11 @@ class _ExecutionMixin:
                     # stays ACTIVE and is re-dispatched once the session frees,
                     # without consuming retry budget on a turn that never ran.
                     state.retry_counts[wo_id] = retries
+                    slot_op_id = (
+                        self._resolve_slot_owner_op_id(state)
+                        if hasattr(self, "_resolve_slot_owner_op_id")
+                        else op.get("operation_id")
+                    )
                     record_deferral(
                         state,
                         subsystem="dispatch",
@@ -543,7 +551,7 @@ class _ExecutionMixin:
                         deferral=FailureClass.CONTENTION,
                         budget_key=BudgetKey.WORKER_TASK,
                         scope=wo_id,
-                        operation_id=op.get("operation_id"),
+                        operation_id=slot_op_id or op.get("operation_id"),
                         work_order_id=wo_id,
                         reason="sibling turn active; retry budget rolled back, not consumed",
                     )
@@ -664,6 +672,11 @@ class _ExecutionMixin:
                     # budget back and let advance() wait — the work order stays
                     # ACTIVE and is re-dispatched once the session frees.
                     state.retry_counts[wo_id] = retries
+                    slot_op_id = (
+                        self._resolve_slot_owner_op_id(state)
+                        if hasattr(self, "_resolve_slot_owner_op_id")
+                        else op.get("operation_id")
+                    )
                     record_deferral(
                         state,
                         subsystem="worker",
@@ -671,7 +684,7 @@ class _ExecutionMixin:
                         deferral=FailureClass.CONTENTION,
                         budget_key=BudgetKey.WORKER_TASK,
                         scope=wo_id,
-                        operation_id=op.get("operation_id"),
+                        operation_id=slot_op_id or op.get("operation_id"),
                         work_order_id=wo_id,
                         reason="sibling turn active; retry budget rolled back, not consumed",
                     )
@@ -853,7 +866,13 @@ class _ExecutionMixin:
         return False, None
 
     def _retry_worker(
-        self, state: RunState, ws: Path, wo_id: str, make_prompt: Callable[[int, str], str],
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        make_prompt: Callable[[int, str], str],
+        *,
+        idempotency_key: str | None = None,
     ) -> bool:
         """Bounded worker retry: two-tier attempt and retry mechanism.
 
@@ -897,18 +916,31 @@ class _ExecutionMixin:
         state.attempt_counts[wo_id] = attempts
 
         agent = self._agent_for_wo(wo_id, ws)
+        turn_kwargs: dict[str, Any] = {
+            "role": self._role_for_agent(agent),
+            "agent_id": agent,
+            "work_order_id": wo_id,
+            "parent_operation_id": state.batch_operation_id,
+            "attempt": attempts,
+            "max_attempts": state.max_attempts,
+            "retry": retries,
+            "max_retries": state.max_retries,
+        }
+        if idempotency_key:
+            try:
+                sig = inspect.signature(self.manager.start_turn)
+                if any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD or p_name == "idempotency_key"
+                    for p_name, p in sig.parameters.items()
+                ):
+                    turn_kwargs["idempotency_key"] = idempotency_key
+            except (TypeError, ValueError):
+                pass
         try:
             op = self.manager.start_turn(
                 state.session_id,
                 make_prompt(attempts + 1, agent),
-                role=self._role_for_agent(agent),
-                agent_id=agent,
-                work_order_id=wo_id,
-                parent_operation_id=state.batch_operation_id,
-                attempt=attempts,
-                max_attempts=state.max_attempts,
-                retry=retries,
-                max_retries=state.max_retries,
+                **turn_kwargs,
             )
             # Attempt boundary reached: the worker turn actually started.
             op_id = op.get("operation_id") if isinstance(op, dict) else None
@@ -926,6 +958,11 @@ class _ExecutionMixin:
             )
         except OperationContentionError:
             state.attempt_counts[wo_id] = max(0, attempts - 1)
+            slot_op_id = (
+                self._resolve_slot_owner_op_id(state)
+                if hasattr(self, "_resolve_slot_owner_op_id")
+                else None
+            )
             record_deferral(
                 state,
                 subsystem="worker",
@@ -933,6 +970,7 @@ class _ExecutionMixin:
                 deferral=FailureClass.CONTENTION,
                 budget_key=BudgetKey.WORKER_TASK,
                 scope=wo_id,
+                operation_id=slot_op_id,
                 work_order_id=wo_id,
                 reason="sibling turn active; attempt rolled back, not consumed",
             )
@@ -2411,6 +2449,19 @@ class _ExecutionMixin:
         )
         deliv_text = "\n".join(f"- {p}" for p in deliverables) or "- (no declared deliverable)"
         current_hash = review_gate.subject_hash(ws, wo_id)
+        wo_rev = int(data.get("revision") or 1) if isinstance(data, dict) else 1
+        c_rev = 1
+        contract_file = ws / ".sync" / "contracts" / f"{wo_id}.yaml"
+        if contract_file.is_file():
+            try:
+                cdata = yaml.safe_load(contract_file.read_text(encoding="utf-8")) or {}
+                c_rev = int(cdata.get("schema_version") or cdata.get("revision") or 1)
+            except Exception:
+                c_rev = 1
+        source_hashes = {
+            rel: review_gate.file_sha256(ws / rel)
+            for rel in deliverables
+        }
         verdict_path = review_gate.qa_verdict_path(ws, wo_id)
         try:
             rel_verdict = verdict_path.relative_to(ws).as_posix()
@@ -2427,7 +2478,7 @@ class _ExecutionMixin:
         )
 
         return (
-            f"Mandatory QA review for work order {wo_id}.\n\n"
+            f"Mandatory QA review for work order {wo_id} (run {state.run_id}, WO revision {wo_rev}, contract revision {c_rev}).\n\n"
             "The worker declared completion, but completion claims are not evidence. "
             "Independently verify the deliverables against the approved plan, the "
             "work-order acceptance criteria "
@@ -2454,17 +2505,23 @@ class _ExecutionMixin:
             f"  submit_qa_verdict(wo_id='{wo_id}', verdict='PASS'|'FAIL'|'NO_TEST_EVIDENCE', summary='...')\n"
             "The `submit_qa_verdict` tool automatically derives the authoritative subject_hash and stamps the UTC timestamp.\n\n"
 
-            f"Alternatively, you may persist the structured verdict as JSON to `${rel_verdict}` using write_file. "
+            f"Alternatively, you may persist the structured verdict as JSON to `{rel_verdict}` using write_file. "
             "The verdict MUST be exactly this shape:\n"
             "{\n"
             f'  "schema": "{review_gate.QA_VERDICT_SCHEMA}",\n'
+            f'  "run_id": "{state.run_id}",\n'
             f'  "work_order_id": "{wo_id}",\n'
+            f'  "work_order_revision": {wo_rev},\n'
+            f'  "contract_revision": {c_rev},\n'
             f'  "revision": {attempt + 1},\n'
             '  "reviewer": "gemma",\n'
             '  "reviewer_role": "qa",\n'
             f'  "timestamp": "<ISO-8601 UTC>",\n'
             '  "verdict": "PASS" | "FAIL" | "NO_TEST_EVIDENCE",\n'
             f'  "subject_hash": "{current_hash}",\n'
+            f'  "source_hashes": {json.dumps(source_hashes)},\n'
+            '  "test_command": "<executed command>",\n'
+            '  "exit_code": 0,\n'
             '  "criteria": [{"id": "...", "description": "...", '
             '"outcome": "PASS|FAIL", "evidence": "..."}],\n'
             '  "evidence": [{"kind": "test|build|inspection", "command": "...", '
@@ -2634,6 +2691,175 @@ class _ExecutionMixin:
 
         review_gate.persist_qa_verdict(ws, canonical_verdict)
 
+    def _freeze_repair_transaction(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        *,
+        feedback_packet: dict[str, Any] | None = None,
+        finding_text: str = "",
+    ) -> tuple[dict[str, Any] | None, AdvanceResult | None]:
+        """Freeze QA failure evidence, validate reserves, and prevent identical-evidence repair loops."""
+        from validators.harness import review_gate
+
+        wo_data = review_gate.load_wo(ws, wo_id) or {}
+        pre_hash = review_gate.subject_hash(ws, wo_id)
+        wo_rev = int(wo_data.get("revision") or 1) if isinstance(wo_data, dict) else 1
+        c_rev = 1
+        c_file = ws / ".sync" / "contracts" / f"{wo_id}.yaml"
+        if c_file.is_file():
+            try:
+                cdata = yaml.safe_load(c_file.read_text(encoding="utf-8")) or {}
+                c_rev = int(cdata.get("revision") or cdata.get("contract_revision") or cdata.get("schema_version") or 1)
+            except Exception:
+                c_rev = 1
+
+        allowed_files = review_gate.wo_deliverable_paths(wo_data)
+        pkt = dict(feedback_packet or (state.qa_feedback_packets or {}).get(wo_id) or {})
+        failing_criterion = str(
+            pkt.get("single_failing_criterion")
+            or pkt.get("one_next_action")
+            or finding_text
+            or "Fix the failing deliverable criterion"
+        ).strip()
+        failing_command = str(pkt.get("failing_command") or "").strip()
+        exit_code = pkt.get("exit_code")
+        failing_output = str(pkt.get("failing_output") or finding_text or "").strip()[:500]
+        expected_proof = (
+            f"Authorized update to {', '.join(allowed_files) or wo_id} (new subject_hash != {pre_hash[:12]}), "
+            "clean deterministic check, and fresh QA PASS."
+        )
+        ev_payload = {
+            "wo_id": wo_id,
+            "pre_hash": pre_hash,
+            "wo_rev": wo_rev,
+            "c_rev": c_rev,
+            "failing_criterion": failing_criterion,
+            "failing_command": failing_command,
+            "exit_code": exit_code,
+            "failing_output": failing_output[:300],
+        }
+        ev_fp = hashlib.sha256(json.dumps(ev_payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+        prev_tx = (state.repair_transactions or {}).get(wo_id)
+        if (
+            isinstance(prev_tx, dict)
+            and prev_tx.get("status") in ("DISPATCHED", "VERIFIED", "HALTED_NO_DIFF", "HALTED_REPEAT")
+            and prev_tx.get("evidence_fingerprint") == ev_fp
+            and prev_tx.get("pre_repair_subject_hash") == pre_hash
+        ):
+            prev_tx["status"] = "HALTED_REPEAT"
+            state.error = (
+                f"REPAIR_REPEATED_EVIDENCE: identical failure evidence persists on {wo_id} "
+                f"(fingerprint={ev_fp[:12]}); human review required"
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return None, AdvanceResult.WAITING_FOR_HUMAN
+
+        reserve = max(0, int(getattr(state, "protected_verification_reserve", 0) or 0))
+        global_b = int(getattr(state, "global_turn_budget", 0) or 0)
+        if global_b <= 0 or (reserve > 0 and (global_b - reserve) <= 0):
+            state.budget_exhausted = global_b <= 0
+            state.error = (
+                f"BUDGET_EXHAUSTED: insufficient worker/verification reserves ({global_b} total, "
+                f"{reserve} protected reserve) to repair and re-verify {wo_id}"
+            )
+            state.exit_code = EXIT_BUDGET_EXHAUSTED
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return None, AdvanceResult.WAITING_FOR_HUMAN
+
+        tx = {
+            "wo_id": wo_id,
+            "evidence_fingerprint": ev_fp,
+            "pre_repair_subject_hash": pre_hash,
+            "work_order_revision": wo_rev,
+            "contract_revision": c_rev,
+            "allowed_files": allowed_files,
+            "single_failing_criterion": failing_criterion,
+            "failing_command": failing_command,
+            "exit_code": exit_code,
+            "failing_output": failing_output,
+            "expected_proof": expected_proof,
+            "idempotency_key": f"{state.run_id}:repair:{wo_id}:{ev_fp[:12]}",
+            "status": "DISPATCHED",
+            "created_at": _now(),
+        }
+        state.repair_transactions[wo_id] = tx
+        return tx, None
+
+    @staticmethod
+    def _build_focused_repair_prompt(tx: dict[str, Any], attempt: int, agent: str) -> str:
+        """Build a short, tightly scoped repair prompt from a frozen repair transaction."""
+        allowed = ", ".join(tx.get("allowed_files") or ()) or "assigned deliverables only"
+        cmd = tx.get("failing_command")
+        cmd_txt = f"{cmd} (exit={tx.get('exit_code')})" if cmd else "(see failing output)"
+        return (
+            f"Rework work order {tx['wo_id']} after mandatory QA review "
+            f"(focused attempt {attempt}, key={tx['idempotency_key']}):\n"
+            f"- Failing criterion: {tx.get('single_failing_criterion')}\n"
+            f"- Failing command: {cmd_txt}\n"
+            f"- Failing output: {tx.get('failing_output') or '(none)'}\n"
+            f"- Allowed files ONLY: {allowed}\n"
+            f"- Expected proof: {tx.get('expected_proof')}\n"
+            "Modify only the allowed files listed above, or finish with `no_change_reason` if already fixed externally."
+        )
+
+    def _verify_post_repair_transaction(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        op: dict[str, Any],
+        wo_data: dict[str, Any] | None,
+    ) -> AdvanceResult | None:
+        """Enforce post-repair deliverable hash change and deterministic verification before fresh QA."""
+        from validators.harness import review_gate
+
+        tx = (getattr(state, "repair_transactions", None) or {}).get(wo_id)
+        if not isinstance(tx, dict) or tx.get("status") != "DISPATCHED":
+            return None
+
+        post_hash = review_gate.subject_hash(ws, wo_id)
+        op_res = op.get("result") if isinstance(op.get("result"), dict) else {}
+        no_change_reason = str(op_res.get("no_change_reason") or "").strip()
+        reported_mod_files = [
+            str(p).strip() for p in (op_res.get("modified_files") or ()) if str(p or "").strip()
+        ]
+        if post_hash == tx.get("pre_repair_subject_hash") and not reported_mod_files and not no_change_reason:
+            tx["status"] = "HALTED_NO_DIFF"
+            state.error = (
+                f"REPAIR_EMPTY_DIFF: repair turn for {wo_id} finished without changing authorized "
+                f"deliverables or providing no_change_reason"
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+
+        passed, det_msg, det_ev = review_gate.run_stack_appropriate_verifier(ws, wo_id, wo_data)
+        tx["post_repair_subject_hash"] = post_hash
+        tx["no_change_reason"] = no_change_reason or None
+        tx["deterministic_check"] = {"passed": bool(passed), "message": det_msg, "evidence": det_ev}
+        if not passed:
+            tx["status"] = "HALTED_VERIFY_FAIL"
+            state.error = (
+                f"REPAIR_VERIFICATION_FAILED: deterministic check failed after repair of {wo_id}: {det_msg}"
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+
+        tx["status"] = "VERIFIED"
+        tx["verified_at"] = _now()
+        existing_v = review_gate.load_qa_verdict(ws, wo_id)
+        if isinstance(existing_v, dict):
+            ev_status = str(existing_v.get("verdict") or "").upper()
+            ev_hash = str(existing_v.get("subject_hash") or "")
+            if ev_status not in ("PASS", "QA_PASS") or (post_hash and ev_hash and ev_hash != post_hash):
+                review_gate.archive_qa_verdict(ws, wo_id, suffix="pre_repair")
+        return None
+
     def _escalate_qa_or_halt(self, state: RunState, wo_id: str, reason: str) -> AdvanceResult:
         """Escalate QA failure to Architect recovery, or halt for human once max_retries is reached."""
         state.exit_code = 3
@@ -2661,6 +2887,7 @@ class _ExecutionMixin:
         from validators.harness import review_gate
 
         op_id = state.qa_review_operations.get(wo_id)
+        ongoing: dict[str, Any] | None = None
         if op_id:
             ongoing = self._get_operation(op_id)
             if ongoing is not None and str(ongoing.get("status", "")).upper() not in _OPERATION_TERMINAL:
@@ -2684,27 +2911,49 @@ class _ExecutionMixin:
             if decision.passed:
                 return None
             if decision.verdict is None:
-                # The dispatch path already counted this review turn (prior_attempts + 1).
-                # Counting it again here made ONE failed review exhaust a budget of two.
+                # Separate QA provider/operation failures from missing verdicts.
+                op_st = str((ongoing or {}).get("status") or "").upper()
+                op_err = str(((ongoing or {}).get("result") or {}).get("error") or (ongoing or {}).get("error") or "")
+                qa_cls = review_gate.classify_qa_failure(decision, None, op_status=op_st, op_error=op_err, workspace=ws)
+                if qa_cls == review_gate.QAFailureClass.PROVIDER_FAILURE:
+                    pkt = review_gate.build_qa_feedback_packet(wo_id, None, decision, failure_class=qa_cls, workspace=ws)
+                    pkt["failing_output"] = op_err or f"QA operation ended with status {op_st}"
+                    state.qa_feedback_packets[wo_id] = pkt
+                    state.worker_blockers.setdefault(wo_id, {})["qa_feedback_packet"] = pkt
                 if state.qa_review_attempts.get(wo_id, 0) >= state.max_qa_review_attempts:
                     return self._escalate_qa_or_halt(
                         state,
                         wo_id,
                         (
-                            f"QA review for {wo_id} produced no verdict after "
-                            f"{state.qa_review_attempts[wo_id]} attempt(s): {decision.detail}"
+                            f"QA review for {wo_id} produced no verdict ({qa_cls.value}) after "
+                            f"{state.qa_review_attempts[wo_id]} attempt(s): {op_err or decision.detail}"
                         ),
                     )
 
         verdict = decision.verdict
-        stale = "stale" in str(decision.detail or "")
-        if verdict is not None and (stale or str(verdict.get("verdict", "")).upper() == "FAIL"):
-            # A failed or stale verdict can never authorise acceptance: archive it
-            # so repair is followed by a genuinely fresh review.
+        qa_class = review_gate.classify_qa_failure(decision, verdict, workspace=ws) if verdict is not None else review_gate.QAFailureClass.MISSING_EVIDENCE
+        if verdict is not None:
+            pkt = review_gate.build_qa_feedback_packet(wo_id, verdict, decision, failure_class=qa_class, workspace=ws)
+            state.qa_feedback_packets[wo_id] = pkt
+            state.worker_blockers.setdefault(wo_id, {})["qa_feedback_packet"] = pkt
+
+        stale_or_missing_ev = qa_class in (
+            review_gate.QAFailureClass.STALE_SUBJECT,
+            review_gate.QAFailureClass.MISSING_EVIDENCE,
+        )
+        if verdict is not None and (stale_or_missing_ev or str(verdict.get("verdict", "")).upper() == "FAIL" or qa_class == review_gate.QAFailureClass.SCOPE_VIOLATION):
             review_gate.archive_qa_verdict(
-                ws, wo_id, suffix="stale" if stale else "rejected"
+                ws,
+                wo_id,
+                suffix="stale" if qa_class == review_gate.QAFailureClass.STALE_SUBJECT else "rejected",
             )
-            if not stale:
+            if qa_class == review_gate.QAFailureClass.SCOPE_VIOLATION:
+                return self._escalate_qa_or_halt(
+                    state,
+                    wo_id,
+                    f"QA scope/contract violation for {wo_id}: {decision.detail or decision.reason}",
+                )
+            if qa_class == review_gate.QAFailureClass.PRODUCT_FAILURE:
                 reworks = state.qa_reworks.get(wo_id, 0)
                 if reworks >= state.max_qa_reworks:
                     return self._escalate_qa_or_halt(
@@ -2732,22 +2981,20 @@ class _ExecutionMixin:
                             cmd = ev_item.get("command") or ev_item.get("kind", "evidence")
                             res_txt = ev_item.get("result", "")
                             findings_items.append(f"Test `{cmd}` failed: {res_txt}")
-                findings = "\n".join(f"- {f}" for f in findings_items)
-                correction = "\n".join(f"- {a}" for a in decision.required_actions)
-                data = review_gate.load_wo(ws, wo_id)
-                deliv_paths = review_gate.wo_deliverable_paths(data)
-                deliv_desc = ", ".join(deliv_paths) if deliv_paths else "assigned deliverables"
+                findings_summary = "; ".join(findings_items)
+                pkt_info = state.qa_feedback_packets.get(wo_id) or {}
+                tx, tx_halt = self._freeze_repair_transaction(
+                    state,
+                    ws,
+                    wo_id,
+                    feedback_packet=pkt_info,
+                    finding_text=findings_summary,
+                )
+                if tx_halt is not None:
+                    return tx_halt
 
-                def _qa_rework_prompt(n: int, agent: str) -> str:
-                    return (
-                        f"Rework work order {wo_id} after mandatory QA review (attempt {n}).\n"
-                        f"Target deliverable(s): {deliv_desc}\n\n"
-                        f"QA findings:\n"
-                        f"{findings or '- deliverable did not satisfy the acceptance criteria'}\n\n"
-                        + (f"Required corrective actions:\n{correction}\n\n" if correction else "")
-                        + f"CRITICAL SCOPE RULE: Restrict your changes strictly to your assigned deliverable(s): {deliv_desc}. Do NOT attempt to create or modify companion files owned by other work orders or marked read_only_files (such as companion CSS, JS, or tests). Those are authored by other workers in separate work orders.\n"
-                        + "When you finish, the deliverable must be re-verified and re-reviewed by QA before it can be accepted."
-                    )
+                def _qa_rework_prompt(n: int, agent: str, _tx=tx) -> str:
+                    return self._build_focused_repair_prompt(_tx, n, agent)
 
                 if wo_id in state.completed_wo_ids:
                     state.completed_wo_ids.remove(wo_id)
@@ -2755,7 +3002,13 @@ class _ExecutionMixin:
                     self._unarchive_work_order(ws, wo_id)
                     if wo_id not in state.worker_wo_ids:
                         state.worker_wo_ids.append(wo_id)
-                if self._retry_worker(state, ws, wo_id, _qa_rework_prompt):
+                if self._retry_worker(
+                    state,
+                    ws,
+                    wo_id,
+                    _qa_rework_prompt,
+                    idempotency_key=(tx or {}).get("idempotency_key"),
+                ):
                     return None
 
         # No usable verdict yet → dispatch an independent QA review turn,
@@ -2812,6 +3065,11 @@ class _ExecutionMixin:
             # for it without consuming a QA review attempt and without ever
             # creating a duplicate QA operation.
             state.qa_review_attempts[wo_id] = prior_attempts
+            slot_op_id = (
+                self._resolve_slot_owner_op_id(state)
+                if hasattr(self, "_resolve_slot_owner_op_id")
+                else None
+            )
             record_deferral(
                 state,
                 subsystem="qa_review",
@@ -2819,6 +3077,7 @@ class _ExecutionMixin:
                 deferral=FailureClass.CONTENTION,
                 budget_key=BudgetKey.QA_REVIEW,
                 scope=wo_id,
+                operation_id=slot_op_id,
                 work_order_id=wo_id,
                 reason="review dispatch blocked by session contention; attempt not consumed",
             )
