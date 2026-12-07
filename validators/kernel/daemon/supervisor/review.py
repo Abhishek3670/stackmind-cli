@@ -1452,28 +1452,50 @@ class _ReviewMixin:
                 and wo_id != getattr(state, "executing_wo_id", None)
             )
             if is_stranded_research:
-                completed_dir.mkdir(parents=True, exist_ok=True)
-                dest = completed_dir / wo_file.name
-                try:
-                    plan_file = ws / deliv_path
-                    digest = self._sha256_file(plan_file)
-                    data["status"] = "COMPLETED"
-                    data["updated"] = _now()
-                    if digest:
-                        comp = data.setdefault("completion", {})
-                        if isinstance(comp, dict):
-                            comp["work_order_id"] = wo_id
-                            comp.setdefault("deliverable_hashes", {})[deliv_path] = digest
-                            comp.setdefault("completed_at", _now())
-                    dest.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-                    wo_file.unlink(missing_ok=True)
-                    if wo_id not in state.completed_wo_ids:
-                        state.completed_wo_ids.append(wo_id)
+                plan_file = ws / deliv_path
+                if plan_file.is_file():
+                    completed_dir.mkdir(parents=True, exist_ok=True)
+                    dest = completed_dir / wo_file.name
+                    try:
+                        digest = self._sha256_file(plan_file)
+                        data["status"] = "COMPLETED"
+                        data["updated"] = _now()
+                        if digest:
+                            comp = data.setdefault("completion", {})
+                            if isinstance(comp, dict):
+                                comp["work_order_id"] = wo_id
+                                comp.setdefault("deliverable_hashes", {})[deliv_path] = digest
+                                comp.setdefault("completed_at", _now())
+                        dest.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+                        wo_file.unlink(missing_ok=True)
+                        if wo_id not in state.completed_wo_ids:
+                            state.completed_wo_ids.append(wo_id)
+                        if wo_id in state.worker_wo_ids:
+                            state.worker_wo_ids.remove(wo_id)
+                        cleaned.append(wo_id)
+                    except Exception:
+                        pass
+                else:
+                    cancel_work_order(
+                        ws,
+                        wo_id,
+                        reason=f"Stranded duplicate planning work order whose path '{deliv_path}' is superseded by PLAN.md",
+                        actor="supervisor",
+                    )
+                    cancelled_dir.mkdir(parents=True, exist_ok=True)
+                    dest = cancelled_dir / wo_file.name
+                    try:
+                        updated = yaml.safe_load(wo_file.read_text(encoding="utf-8")) or data
+                        updated["status"] = "CANCELLED"
+                        dest.write_text(yaml.safe_dump(updated, sort_keys=False), encoding="utf-8")
+                        wo_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    if wo_id not in state.superseded_wo_ids:
+                        state.superseded_wo_ids.append(wo_id)
                     if wo_id in state.worker_wo_ids:
                         state.worker_wo_ids.remove(wo_id)
                     cleaned.append(wo_id)
-                except Exception:
-                    pass
 
         # Sync any dependency IDs certified completed by both passing QA verdict and applied completion decision
         # (protects runs where an older harness orphaned a completed WO file cleanly).
