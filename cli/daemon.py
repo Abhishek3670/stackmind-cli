@@ -90,6 +90,11 @@ def daemon_start(port: int, workspace: Path):
     from validators.kernel.daemon import LocalDaemon
 
     workspace = workspace.resolve()
+    if port != 0 and daemon_health(f"http://127.0.0.1:{port}") is not None:
+        raise click.ClickException(
+            f"Port {port} is already served by another StackMind daemon. "
+            "Stop or restart that daemon with its own --workspace, or pass --port."
+        )
     console.print(f"[bold green][+] Starting StackMind LocalDaemon on port {port}...[/bold green]")
     srv = LocalDaemon(str(daemon_state_dir(workspace)), port=port).start()
     write_daemon_pid(workspace, srv.address[1])

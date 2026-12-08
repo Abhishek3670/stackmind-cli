@@ -1141,13 +1141,21 @@ class AutonomousDeliveryState:
         key = (role, clean)
         self._finalize_last_thinking_segment()
 
-        # Suppress duplicate messages (check immediate last message or recent assistant/system window)
+        # Suppress duplicate messages within the same turn (stop at a non-command user prompt
+        # so repeated errors or identical replies on subsequent turns are never dropped).
         search_window = (
             reversed(self.messages[-8:])
             if (role in ("assistant", "system") and not is_command)
             else ([self.messages[-1]] if self.messages else [])
         )
         for prev_msg in search_window:
+            if (
+                role in ("assistant", "system")
+                and not is_command
+                and prev_msg.role == "user"
+                and not getattr(prev_msg, "is_command", False)
+            ):
+                break
             if prev_msg.role == role and prev_msg.content.strip() == clean:
                 if actions is not None:
                     prev_msg.actions = actions

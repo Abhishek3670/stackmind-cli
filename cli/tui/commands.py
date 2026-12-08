@@ -3819,7 +3819,7 @@ def dispatch_delivery_command(
             )
         elif "budget" in err_str and "exhaust" in err_str:
             hint = "Global turn budget is exhausted. Run :resume to continue with additional budget."
-            state.add_message("system", f"[ERROR] Could not submit turn: {err}\nHint: {hint}")
+            state.add_message("system", f"[ERROR] Could not submit turn: {err}\nHint: {hint}", is_error=True)
             err_box = render_error_box_str(
                 f"Could not submit turn: {err}",
                 title="BUDGET EXHAUSTED",
@@ -3832,14 +3832,14 @@ def dispatch_delivery_command(
                 title="CONNECTION ERROR",
                 hint="Daemon connection was lost. Use :reconnect to restore connection.",
             )
-            state.add_message("system", f"[ERROR] Could not submit turn: {err}")
+            state.add_message("system", f"[ERROR] Could not submit turn: {err}", is_error=True)
         else:
             err_box = render_error_box_str(
                 f"Could not submit turn: {err}",
                 title="TURN SUBMISSION ERROR",
                 hint="An operation may already be in flight. Use :status, :cancel, or :reconnect.",
             )
-            state.add_message("system", f"[ERROR] Could not submit turn: {err}")
+            state.add_message("system", f"[ERROR] Could not submit turn: {err}", is_error=True)
         if is_tty:
             redraw_full_screen(
                 session,
