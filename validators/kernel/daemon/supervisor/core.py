@@ -637,6 +637,42 @@ class LifecycleSupervisor(
         self._transition(state, Phase.FAILED)
         return AdvanceResult.FAILED
 
+    def _resolve_state_for_turn(self, *args: Any, **kwargs: Any) -> RunState | None:
+        """Resolve the RunState governing this turn without leaking state across sessions or new goals."""
+        if kwargs.get("is_goal") and not kwargs.get("run_id"):
+            return None
+        call_run_id = str(kwargs.get("run_id") or "").strip()
+        call_session_id = str(kwargs.get("session_id") or (args[0] if args else "") or "").strip()
+
+        active_runs = getattr(self.manager, "_active_runs", None)
+        if isinstance(active_runs, dict) and active_runs:
+            if call_run_id and call_run_id in active_runs:
+                cand = active_runs[call_run_id]
+                if not call_session_id or getattr(cand, "session_id", None) == call_session_id:
+                    return cand
+            if call_session_id:
+                for cand in reversed(list(active_runs.values())):
+                    if (
+                        getattr(cand, "session_id", None) == call_session_id
+                        and getattr(cand, "phase", None) not in (Phase.COMPLETE, Phase.FAILED)
+                    ):
+                        return cand
+
+        cur = self._current_state
+        if cur is None:
+            return None
+        if call_run_id and getattr(cur, "run_id", None) != call_run_id:
+            return None
+        if call_session_id and getattr(cur, "session_id", None) != call_session_id:
+            return None
+        if (
+            getattr(cur, "phase", None) in (Phase.COMPLETE, Phase.FAILED)
+            and not call_run_id
+            and not kwargs.get("work_order_id")
+        ):
+            return None
+        return cur
+
     def _wrap_manager_for_budget(self) -> None:
         """Intercept manager.start_turn to enforce global turn budget decrement."""
         original_start_turn = getattr(self.manager, "start_turn", None)
@@ -644,7 +680,7 @@ class LifecycleSupervisor(
             return
 
         def hooked_start_turn(*args: Any, **kwargs: Any) -> Any:
-            state = self._current_state
+            state = self._resolve_state_for_turn(*args, **kwargs)
             role_low = str(kwargs.get("role") or "").lower()
             is_verification = False
             stage = "implementation"

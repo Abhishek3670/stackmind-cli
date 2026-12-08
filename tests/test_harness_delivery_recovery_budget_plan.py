@@ -608,6 +608,31 @@ def test_p0c_concurrent_daemon_rejection_releases_provisional_reservation(tmp_pa
     assert not any(k.startswith("pending:") for k in state.reserved_operations)
 
 
+def test_p0c_fresh_session_turn_not_blocked_by_other_session_exhausted_budget(tmp_path: Path) -> None:
+    """Conversational turns and new goals in a fresh session must not inherit another session's exhausted RunState."""
+    ws_old = _make_workspace(tmp_path / "old")
+    ws_fresh = _make_workspace(tmp_path / "fresh")
+
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess_old = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws_old))
+    sess_fresh = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws_fresh))
+
+    st_old = mgr.supervisor.start_run("run-old", "Old Goal", ws_old, sess_old["session_id"])
+    mgr._active_runs["run-old"] = st_old
+    st_old.global_turn_budget = 0
+    st_old.budget_exhausted = True
+
+    # Conversational prompt in fresh session succeeds even though old session's _current_state is exhausted
+    chat_op = mgr.start_turn(sess_fresh["session_id"], "hey", role="architecture", agent_id="claude")
+    assert chat_op.get("operation_id")
+    mgr.complete_operation(sess_fresh["session_id"], chat_op["operation_id"], {"status": "completed"}, status="COMPLETED")
+
+    # Even starting a new :goal in the same daemon creates its own fresh funded RunState
+    goal_op = mgr.start_turn(sess_old["session_id"], "Build CLI tool", is_goal=True)
+    assert goal_op.get("run_id") and goal_op["run_id"] != "run-old"
+
+
 # ── P2: Full Multi-Order Acceptance Scripted Simulation & Reconciliation ────
 
 
