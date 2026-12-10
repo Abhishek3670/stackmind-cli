@@ -80,6 +80,17 @@ STANDARD_KERNEL_TOOLS: tuple[ToolDefinition, ...] = (
         },
     ),
     ToolDefinition(
+        name="make_directory",
+        description="Create a directory (and any necessary parent directories) within the scratch workspace. Automatically initializes an empty directory with a .gitkeep file.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative directory path to create inside workspace"},
+            },
+            "required": ["path"],
+        },
+    ),
+    ToolDefinition(
         name="batch_write_files",
         description="Write multiple files in a single batch operation within the scratch workspace. Each file is independently validated and governed.",
         parameters={
@@ -1418,6 +1429,7 @@ PLANNING_CORE_TOOL_NAMES = (
     "list_directory",
     "read_file",
     "write_file",
+    "make_directory",
     "batch_write_files",
     "web_search",
     "image_search",
@@ -1428,6 +1440,7 @@ PLANNING_CORE_TOOL_NAMES = (
 AUTHORING_CORE_TOOL_NAMES = (
     "read_file",
     "write_file",
+    "make_directory",
     "batch_write_files",
     "delegate_task",
     "list_directory",
@@ -1437,17 +1450,19 @@ AUTHORING_CORE_TOOL_NAMES = (
 ARCHITECTURE_INVESTIGATION_TOOL_NAMES = (
     "read_file",
     "write_file",
+    "make_directory",
     "batch_write_files",
     "list_directory",
     "query_graph",
     "find_symbol",
     "find_references",
+    "impact_analysis",
+    "dependency_analysis",
     "web_search",
     "image_search",
     "web_fetch",
     "git_log",
     "git_diff",
-    "run_command",
     "run_tests",
     "run_lint",
     "verify_deliverable",
@@ -1465,6 +1480,8 @@ ARCHITECTURE_ADHOC_TOOL_NAMES = (
     "query_graph",
     "find_symbol",
     "find_references",
+    "impact_analysis",
+    "dependency_analysis",
     "web_search",
     "image_search",
     "web_fetch",
@@ -1475,6 +1492,12 @@ ARCHITECTURE_ADHOC_TOOL_NAMES = (
     "update_work_order",
     "reopen_work_order",
     "revalidate_work_order",
+)
+ARCHITECTURE_FINAL_REVIEW_TOOL_NAMES = (
+    "read_file", "list_directory", "glob", "grep", "query_graph",
+    "find_symbol", "find_references", "impact_analysis", "dependency_analysis",
+    "git_log", "git_diff", "run_tests", "run_lint", "verify_deliverable",
+    "write_file",
 )
 
 
@@ -1488,6 +1511,8 @@ WORKER_CODE_CORE_TOOL_NAMES = (
     "glob",
     "grep",
     "query_graph",
+    "impact_analysis",
+    "dependency_analysis",
     "git_diff",
     "git_changed_files",
     "run_command",
@@ -1506,6 +1531,23 @@ WORKER_QA_CORE_TOOL_NAMES = (
     "run_lint",
     "run_security_scan",
     "verify_deliverable",
+)
+QA_REVIEW_CORE_TOOL_NAMES = (
+    # Independent QA review is read-only except for the canonical verdict
+    # submission. In particular, omit shell commands and file-writing tools so
+    # a weak reviewer cannot create ad-hoc fixtures in the product workspace.
+    "read_file",
+    "list_directory",
+    "glob",
+    "query_graph",
+    "git_diff",
+    "git_changed_files",
+    "verify_diff",
+    "run_tests",
+    "run_lint",
+    "run_security_scan",
+    "verify_deliverable",
+    "submit_qa_verdict",
 )
 WORKER_GITOPS_CORE_TOOL_NAMES = (
     "read_file",
@@ -1538,7 +1580,9 @@ def get_curated_tools_for_phase(
     request_tools_def = next((t for t in STANDARD_KERNEL_TOOLS if t.name == "request_tools"), None)
 
     if is_architect:
-        if phase == "planning":
+        if phase == "final_review":
+            wanted = set(ARCHITECTURE_FINAL_REVIEW_TOOL_NAMES)
+        elif phase == "planning":
             wanted = set(PLANNING_CORE_TOOL_NAMES)
         elif phase == "authoring":
             wanted = set(AUTHORING_CORE_TOOL_NAMES)
@@ -1548,7 +1592,7 @@ def get_curated_tools_for_phase(
             wanted = set(ARCHITECTURE_INVESTIGATION_TOOL_NAMES)
 
         curated = [t for t in all_permitted if t.name in wanted]
-        if request_tools_def and request_tools_def not in curated:
+        if phase != "final_review" and request_tools_def and request_tools_def not in curated:
             curated.append(request_tools_def)
         return curated
 
@@ -1557,7 +1601,9 @@ def get_curated_tools_for_phase(
     # supply role-specific core tool sets (5-8 tools) + request_tools for on-demand discovery.
     is_local_backend = backend_id in ("ollama", "local", "local-llm")
     if is_local_backend or phase is not None:
-        if norm_role in ("gemma", "qa"):
+        if norm_role in ("gemma", "qa") and phase == "qa_review":
+            wanted = set(QA_REVIEW_CORE_TOOL_NAMES)
+        elif norm_role in ("gemma", "qa"):
             wanted = set(WORKER_QA_CORE_TOOL_NAMES)
         elif norm_role in ("local-llm", "gitops"):
             wanted = set(WORKER_GITOPS_CORE_TOOL_NAMES)
@@ -1565,7 +1611,7 @@ def get_curated_tools_for_phase(
             wanted = set(WORKER_CODE_CORE_TOOL_NAMES)
 
         curated = [t for t in all_permitted if t.name in wanted]
-        if request_tools_def and request_tools_def not in curated:
+        if phase != "qa_review" and request_tools_def and request_tools_def not in curated:
             curated.append(request_tools_def)
         return curated
 
@@ -1580,18 +1626,15 @@ DEFAULT_MAX_TOOL_OUTPUT_CHARS: int = 16_000
 DEFAULT_MAX_CONSECUTIVE_IDENTICAL_CALLS: int = 3
 DEFAULT_MAX_CONSECUTIVE_FAILURES: int = 3
 DEFAULT_MAX_TOTAL_IDENTICAL_CALLS: int = 3
-# A streaming provider must keep producing. These bounds guarantee every turn
-# reaches a terminal state even when the transport never closes: silence longer
-# than the idle timeout aborts the stream, and the turn deadline bounds streams
-# that trickle output forever.
+# A streaming provider must keep producing. The idle timeout aborts stalled
+# transports; the optional turn deadline caps total wall-clock generation time.
 DEFAULT_STREAM_IDLE_TIMEOUT: float = float(os.environ.get("PROVIDER_STREAM_IDLE_TIMEOUT", "600"))
-# Prompt prefill for a long planning prompt can legitimately take minutes before
-# the first token, so the wait for the first chunk is wider than the gap allowed
-# between chunks once generation has started.
+# Prompt prefill for a long planning prompt can legitimately take a couple of
+# minutes before the first token, but 10 minutes silently stalls recovery turns.
 DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT: float = float(
-    os.environ.get("PROVIDER_STREAM_FIRST_CHUNK_TIMEOUT", "600")
+    os.environ.get("PROVIDER_STREAM_FIRST_CHUNK_TIMEOUT", "180")
 )
-DEFAULT_TURN_TIMEOUT: float = float(os.environ.get("PROVIDER_TURN_TIMEOUT", "1800"))
+DEFAULT_TURN_TIMEOUT: float = float(os.environ.get("PROVIDER_TURN_TIMEOUT", "0"))
 _STREAM_POLL_INTERVAL: float = 0.1
 
 
@@ -1653,6 +1696,7 @@ def _iter_stream_bounded(
     deadline: float | None,
     first_chunk_timeout: float | None = None,
     cancellation_token: Any | None = None,
+    rate_limit_backoff_until: Callable[[], float | None] | None = None,
     abort: Callable[[], None] | None = None,
     poll_interval: float | None = None,
 ) -> Iterator[Any]:
@@ -1700,6 +1744,15 @@ def _iter_stream_bounded(
             )
 
         limit = first_chunk_timeout if received == 0 and first_chunk_timeout else idle_timeout
+        if received == 0 and rate_limit_backoff_until is not None:
+            try:
+                backoff_until = rate_limit_backoff_until()
+                if backoff_until is not None:
+                    # Preserve the normal first-token allowance after the
+                    # deliberate five-minute provider cooldown has elapsed.
+                    limit = max(limit or 0.0, max(0.0, backoff_until - now) + (first_chunk_timeout or 0.0))
+            except Exception:
+                pass
         wait = interval
         if limit is not None and limit > 0:
             wait = min(wait, max(0.0, limit - (now - last_chunk_at)))
@@ -1775,6 +1828,7 @@ class ProviderGateway:
         attempt: Attempt | None = None,
         contract: AgentContract | None = None,
         tools: Sequence[ToolDefinition] = STANDARD_KERNEL_TOOLS,
+        restricted_write_paths: Sequence[str] | None = None,
         max_tool_output_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
         on_tool_call: Callable[[str, dict[str, Any], str], None] | None = None,
         on_tool_result: Callable[[str, str, str, Any, Any], None] | None = None,
@@ -1791,6 +1845,10 @@ class ProviderGateway:
         self.on_thinking = on_thinking
         self.on_token = on_token
         self.on_usage = on_usage
+        self.restricted_write_paths = (
+            {Path(p).as_posix().lstrip('/').casefold() for p in restricted_write_paths}
+            if restricted_write_paths is not None else None
+        )
         active_tools = list(tools)
         if self.contract and hasattr(tool_gateway, "boundary") and hasattr(tool_gateway.boundary, "evaluator"):
             evaluator = tool_gateway.boundary.evaluator
@@ -1801,7 +1859,7 @@ class ProviderGateway:
             if not can_run_cmd:
                 active_tools = [t for t in active_tools if t.name != "run_command"]
         request_tools_def = next((t for t in STANDARD_KERNEL_TOOLS if t.name == "request_tools"), None)
-        if request_tools_def and request_tools_def.name not in {t.name for t in active_tools}:
+        if self.restricted_write_paths is None and request_tools_def and request_tools_def.name not in {t.name for t in active_tools}:
             active_tools.append(request_tools_def)
         self.active_tools_list: list[ToolDefinition] = active_tools
         self.tools = tuple(active_tools)
@@ -1955,6 +2013,15 @@ class ProviderGateway:
 
         name = tool_call.name
         args = tool_call.arguments or {}
+
+        if self.restricted_write_paths is not None and name in {
+            "write_file", "batch_write_files", "edit_file", "apply_patch", "make_directory"
+        }:
+            target = next((args.get(k) for k in ("path", "target", "filename", "file", "filepath", "file_path") if args.get(k)), "")
+            normalized = Path(str(target).replace('\\', '/')).as_posix().lstrip('/').casefold()
+            if name != "write_file" or normalized not in self.restricted_write_paths:
+                self.consecutive_failures += 1
+                return "Error: final review can only write its assigned verdict file."
 
         try:
             if name == "read_file":
@@ -2319,8 +2386,8 @@ class ProviderGateway:
                         kwargs[param_name] = args.get("version")
                     elif param_name == "entry" and any(k in args for k in ("changelog", "text", "content")):
                         kwargs[param_name] = args.get("changelog") or args.get("text") or args.get("content")
-                    elif param_name == "goal" and any(k in args for k in ("prompt", "description", "task", "text")):
-                        kwargs[param_name] = args.get("goal") or args.get("prompt") or args.get("description") or args.get("task") or args.get("text")
+                    elif param_name == "goal":
+                        kwargs[param_name] = args.get("goal") or args.get("prompt") or args.get("description") or args.get("task") or args.get("text") or ""
                     elif param_name == "target_agent" and any(k in args for k in ("agent", "agent_name", "role", "target")):
                         kwargs[param_name] = args.get("target_agent") or args.get("agent") or args.get("agent_name") or args.get("role") or args.get("target")
                     elif param_name == "target_files" and any(k in args for k in ("files", "target_file", "file", "paths")):
@@ -2335,6 +2402,17 @@ class ProviderGateway:
                     c_f = result.get("contract_file")
                     if c_f and c_f not in self.written_files:
                         self.written_files.append(str(c_f))
+                elif name == "submit_qa_verdict" and isinstance(result, dict):
+                    v_p = result.get("path")
+                    if v_p and v_p not in self.written_files:
+                        self.written_files.append(str(v_p))
+                elif name in ("submit_verdict", "request_changes", "approve_work_order"):
+                    clean_id = os.path.basename(str(kwargs.get("wo_id") or "")).replace(".yaml", "").strip()
+                    if clean_id:
+                        recip = "claude" if str(kwargs.get("verdict", "")).upper().strip() in ("APPROVED", "PASS") else "codex"
+                        v_p = f".sync/inbox/{recip}/verdict_{clean_id}.md"
+                        if v_p not in self.written_files:
+                            self.written_files.append(v_p)
                 if name == "apply_patch":
                     p_content = kwargs.get("patch_content") or ""
                     tgt = kwargs.get("target") or "file"
@@ -2575,6 +2653,11 @@ class ProviderGateway:
                     except ValueError:
                         pass
 
+            first_chunk_to = (
+                min(DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT, stream_idle_to)
+                if stream_idle_to > 0
+                else DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT
+            )
             try:
                 for chunk in _iter_stream_bounded(
                     self.adapter.stream(
@@ -2585,9 +2668,10 @@ class ProviderGateway:
                         **kwargs,
                     ),
                     idle_timeout=stream_idle_to,
-                    first_chunk_timeout=DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT,
+                    first_chunk_timeout=first_chunk_to,
                     deadline=stream_deadline,
                     cancellation_token=cancellation_token,
+                    rate_limit_backoff_until=lambda: getattr(self.adapter, "_rate_limit_backoff_until", None),
                     abort=getattr(self.adapter, "abort", None),
                 ):
                     check_cancellation(cancellation_token)
@@ -2951,7 +3035,16 @@ class ProviderGateway:
 
             # 1b. Anti-Stagnation Circuit Breaker: detect consecutive passive inspection/reads
             READ_TOOLS = {"read_file", "list_directory", "glob", "grep", "read_many_files", "get_symbol"}
-            if len(recent_signatures) >= 4:
+            is_audit_or_review = (
+                getattr(self, "is_architecture", False)
+                or getattr(self, "is_qa_review", False)
+                or any(
+                    kw in str(getattr(msg, "content", "")).lower()
+                    for msg in messages[:4]
+                    for kw in ("mandatory qa review", "final acceptance review", "acceptance audit", "audit the actual implementation", "integration review")
+                )
+            )
+            if not is_audit_or_review and len(recent_signatures) >= 4:
                 last_4_tools = [s[0] for s in recent_signatures[-4:]]
                 if all(t in READ_TOOLS for t in last_4_tools):
                     if loop_nudges < max_loop_nudges:

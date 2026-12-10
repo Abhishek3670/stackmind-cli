@@ -74,3 +74,16 @@ def test_tui_detachment_does_not_stop_externally_owned_daemon(tmp_path, monkeypa
         owned, url, is_attached = tui_app.resolve_tui_daemon(tmp_path)
         assert owned is None and is_attached
         assert daemon_health(url) is not None
+
+
+def test_daemon_start_fails_clearly_when_port_already_served(tmp_path):
+    other_ws = tmp_path / "other_ws"
+    target_ws = tmp_path / "target_ws"
+    target_ws.mkdir()
+    with LocalDaemon(other_ws / ".sync" / "runtime" / "daemon", port=0) as daemon:
+        result = CliRunner().invoke(
+            daemon_group,
+            ["start", "--port", str(daemon.address[1]), "--workspace", str(target_ws)],
+        )
+    assert result.exit_code != 0
+    assert "already served" in result.output

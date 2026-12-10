@@ -1133,6 +1133,80 @@ def test_add_model_with_mouse_noise_in_settings_loop(tmp_path: Path):
     assert cust_prov.default_model == "qwen2.5-coder:32b"
 
 
+def test_read_field_input_raw_mode_windows_console(monkeypatch):
+    """Verify _read_field_input configures raw no-echo console mode on Windows and ignores mouse motion."""
+    import io
+    from unittest.mock import MagicMock
+    from cli.tui.keyboard import Key
+    from cli.tui.settings_panel import _read_field_input
+    from cli.tui.state import AutonomousDeliveryState
+
+    state = AutonomousDeliveryState(session_id="s_raw_win")
+    state.mouse_reporting_enabled = True
+
+    events = [
+        "^[[<35;40;25M",
+        "35;40;24M",
+        "c",
+        "u",
+        "s",
+        "t",
+        "o",
+        "m",
+        "-",
+        "m",
+        "o",
+        "d",
+        "e",
+        "l",
+        Key.ENTER,
+    ]
+    mock_events = iter(events)
+
+    mock_kernel32 = MagicMock()
+    initial_mode = 0x01F7  # Normal Windows console mode with ECHO, LINE_INPUT, PROCESSED_INPUT, MOUSE_INPUT
+    current_mode = initial_mode
+
+    def fake_get_console_mode(h, mode_ptr):
+        import ctypes
+        ctypes.cast(mode_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = current_mode
+        return 1
+
+    def fake_set_console_mode(h, new_m):
+        nonlocal current_mode
+        current_mode = new_m
+        return 1
+
+    mock_kernel32.GetConsoleMode.side_effect = fake_get_console_mode
+    mock_kernel32.SetConsoleMode.side_effect = fake_set_console_mode
+    mock_kernel32.GetStdHandle.return_value = 100
+
+    mock_reader = MagicMock()
+    mock_reader._get_input_handle.return_value = 100
+    mock_reader.handle = 100
+
+    monkeypatch.setattr("os.name", "nt")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)  # stdin isatty is False, but console handle exists!
+    monkeypatch.setattr("ctypes.WinDLL", lambda lib, **kw: mock_kernel32)
+    monkeypatch.setattr("cli.tui.keyboard._win32_reader", mock_reader)
+    monkeypatch.setattr("cli.tui.settings_panel.read_next_key", lambda: next(mock_events))
+    monkeypatch.setattr("cli.tui.settings_panel.disable_mouse_reporting", lambda s: None)
+    monkeypatch.setattr("cli.tui.settings_panel.enable_mouse_reporting", lambda s: None)
+    monkeypatch.setattr("cli.tui.settings_panel.drain_console_input", lambda: None)
+
+    buf = io.StringIO()
+    buf.isatty = lambda: True  # type: ignore
+
+    res = _read_field_input("Enter model name to add to Custom (OpenAI-compat): ", key_stream=None, state=state, stream=buf)
+    assert res == "custom-model"
+    # Ensure ECHO (0x0004) and LINE_INPUT (0x0002) were disabled during execution
+    calls = [c[0][1] for c in mock_kernel32.SetConsoleMode.call_args_list]
+    assert any((mode & 0x0006 == 0) and (mode & 0x0010 != 0) for mode in calls)
+    # Mode was restored to initial mode upon exit
+    assert calls[-1] == initial_mode
+
+
+
 
 
 

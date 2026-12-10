@@ -7,7 +7,6 @@ artifact set and classifies anything it refuses to normalize as
 ARCHITECT-DECISION-REQUIRED for a targeted repair turn.
 
 Invariants injected here (from validators/harness/authoring_policy.py):
-- QA verdict channel authorization on gemma (QA) contracts
 - milestone_id linkage on work orders matched to the approved plan
 
 Semantic decisions (budgets, deliverables, dependencies, scope, test
@@ -26,10 +25,7 @@ import yaml
 
 from validators.harness.authoring_policy import (
     POLICY_VERSION,
-    QA_VERDICT_CHANNEL,
-    QA_VERDICT_PROBE_PATH,
     TEST_PLAN_FIELD,
-    qa_verdict_channel_required,
 )
 from validators.harness.authoring_readiness import (
     ReadinessIssue,
@@ -340,6 +336,28 @@ def compile_authoring_artifacts(
     had_ambiguity = False
 
     for rel, wo_path, data in wo_records:
+        # Agent role linter: Architect cannot be assigned to implement work orders
+        wo_assigned = data.get("assigned_agents")
+        prim = (
+            str(wo_assigned[0]).strip().lower()
+            if isinstance(wo_assigned, list) and wo_assigned
+            else str(wo_assigned or "").strip().lower()
+        )
+        if prim in ("claude", "architecture"):
+            deliv = data.get("deliverable")
+            deliv_path = _normalize_rel(deliv.get("path") if isinstance(deliv, dict) else deliv)
+            is_test = _is_qa_wo(data) or deliv_path.startswith("tests/") or "test" in Path(deliv_path).name
+            if is_test:
+                new_agent = "gemma"
+            elif any(deliv_path.endswith(ext) for ext in (".html", ".htm", ".css", ".scss", ".js", ".jsx", ".ts", ".tsx", ".svg")) or "frontend" in deliv_path or "public" in deliv_path:
+                new_agent = "gemini"
+            elif any(deliv_path.endswith(ext) for ext in ("VERSION.md", "CHANGELOG.md", "README.md")) and str(data.get("type", "")).upper() == "DOCUMENTATION":
+                new_agent = "local-llm"
+            else:
+                new_agent = "codex"
+            data["assigned_agents"] = [new_agent]
+            _mark(rel, f"assigned_agents: {prim} -> {new_agent} (architect cannot implement deliverables)", data, wo_path)
+
         # 1. Declared test plan validation (structural only — coverage is
         #    validated by the readiness gate against the canonical set).
         if data.get(TEST_PLAN_FIELD) is not None:
@@ -532,7 +550,7 @@ def compile_authoring_artifacts(
             data["test_plan"] = [{"sources": [deliv_path_str], "tests": [suite]}]
             _mark(rel, f"+test_plan (consolidated default -> {suite})", data, wo_path)
 
-    # ── Contracts: identity normalization + QA verdict channel + deliverable scope ────────
+    # ── Contracts: identity normalization + deliverable scope ────────
     wo_assignees: dict[str, str] = {}
     wo_deliverables: dict[str, str] = {}
     for sub in ("ACTIVE", "COMPLETED", "BLOCKED"):
@@ -571,19 +589,36 @@ def compile_authoring_artifacts(
         if assignee and str(data.get("agent_id") or "").strip().lower() != assignee:
             data["agent_id"] = assignee
             _mark(rel, f"agent_id -> {assignee} (matches work order assignee)", data, contract_path)
+        elif not assignee and str(data.get("agent_id") or "").strip().lower() in ("claude", "architecture"):
+            scope = data.get("scope") or {}
+            allow = scope.get("allow") or []
+            allow_paths = [str(x.get("module") if isinstance(x, dict) else x) for x in allow]
+            if any("test" in p for p in allow_paths):
+                data["agent_id"] = "gemma"
+            elif any(any(p.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in p for p in allow_paths):
+                data["agent_id"] = "gemini"
+            else:
+                data["agent_id"] = "codex"
+            _mark(rel, f"agent_id -> {data['agent_id']} (architect contract fallback)", data, contract_path)
 
         scope = data.get("scope")
         if not isinstance(scope, dict):
             scope = {}
             data["scope"] = scope
 
-        if qa_verdict_channel_required(data.get("agent_id")) and not _scope_allows(data, QA_VERDICT_PROBE_PATH):
-            allow = scope.get("allow")
-            if not isinstance(allow, list):
-                allow = []
-                scope["allow"] = allow
-            allow.append({"module": QA_VERDICT_CHANNEL})
-            _mark(rel, f"+scope.allow: {QA_VERDICT_CHANNEL}", data, contract_path)
+        # QA workers report findings in their HarnessDecision; retire legacy
+        # inbox write grants when normalizing older contracts.
+        if str(data.get("agent_id") or "").strip().lower() in ("gemma", "qa"):
+            old_allow = scope.get("allow")
+            if isinstance(old_allow, list):
+                filtered_allow = [
+                    item for item in old_allow
+                    if str(item.get("module") if isinstance(item, dict) else item)
+                    .replace("\\", "/").strip("/").lower() != ".sync/inbox/claude/**"
+                ]
+                if len(filtered_allow) != len(old_allow):
+                    scope["allow"] = filtered_allow
+                    _mark(rel, "-scope.allow: legacy QA inbox verdict channel", data, contract_path)
 
         deliv_path = wo_deliverables.get(wo_ref)
         if deliv_path and not _scope_allows(data, deliv_path):

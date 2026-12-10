@@ -45,6 +45,42 @@ class ProviderAdapter(ABC):
         self.model_name = model_name
         self._active_stream: Any = None
 
+    RATE_LIMIT_RETRY_DELAY_SECONDS = 300.0
+
+    def _wait_for_rate_limit_retry(self, cancellation_token: Any | None = None) -> None:
+        """Wait five minutes before one delayed retry, while remaining cancellable."""
+        # The gateway's stream watchdog uses this monotonic deadline to extend
+        # the no-first-token window during intentional provider backoff.
+        self._rate_limit_backoff_until = time.monotonic() + self.RATE_LIMIT_RETRY_DELAY_SECONDS
+        wait = getattr(cancellation_token, "wait", None)
+        if callable(wait):
+            if wait(self.RATE_LIMIT_RETRY_DELAY_SECONDS):
+                raise TimeoutError("Operation was cancelled during provider rate-limit backoff", provider=self.provider_name)
+            return
+        deadline = time.monotonic() + self.RATE_LIMIT_RETRY_DELAY_SECONDS
+        while time.monotonic() < deadline:
+            cancelled = bool(getattr(cancellation_token, "is_set", lambda: False)())
+            if cancelled or (callable(cancellation_token) and cancellation_token()):
+                raise TimeoutError("Operation was cancelled during provider rate-limit backoff", provider=self.provider_name)
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+    def _retry_rate_limited_once(self, request: Callable[[], Any], cancellation_token: Any | None = None) -> Any:
+        """Retry a request once after five minutes when the provider returns 429."""
+        try:
+            return request()
+        except RateLimitError:
+            self._wait_for_rate_limit_retry(cancellation_token)
+            if cancellation_token is not None:
+                is_set = getattr(cancellation_token, "is_set", None)
+                if callable(is_set) and is_set():
+                    raise TimeoutError("Operation was cancelled", provider=self.provider_name)
+            return request()
+        except urllib.error.HTTPError as ex:
+            if ex.code != 429:
+                raise
+            self._wait_for_rate_limit_retry(cancellation_token)
+            return request()
+
     def abort(self) -> None:
         """Release an in-flight streaming response so a blocked read returns.
 
@@ -186,7 +222,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
         if self.transport is not None:
             try:
-                return self.transport(payload, stream, actual_timeout)
+                return self._retry_rate_limited_once(
+                    lambda: self.transport(payload, stream, actual_timeout), cancellation_token
+                )
             except ProviderError:
                 raise
             except Exception as ex:
@@ -205,13 +243,21 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
 
         max_retries = 6
-        for attempt in range(max_retries + 1):
+        delayed_rate_limit_retry = False
+        for attempt in range(max_retries + 2):
             try:
                 response = urllib.request.urlopen(req, timeout=actual_timeout)  # noqa: S310
                 return response
             except urllib.error.HTTPError as ex:
                 body = ex.read().decode("utf-8", errors="replace")
-                if ex.code in (429, 502, 503, 504) and attempt < max_retries:
+                is_degraded_400 = ex.code == 400 and "degraded function" in body.lower()
+                if ex.code == 429 and not delayed_rate_limit_retry:
+                    delayed_rate_limit_retry = True
+                    self._wait_for_rate_limit_retry(cancellation_token)
+                    continue
+                if ex.code == 429:
+                    raise self._map_http_error(ex.code, body) from ex
+                if (ex.code in (429, 502, 503, 504) or is_degraded_400) and attempt < max_retries:
                     self._check_cancellation(cancellation_token)
                     retry_after = ex.headers.get("Retry-After") if hasattr(ex, "headers") and ex.headers else None
                     delay = None
@@ -751,7 +797,9 @@ class OllamaAdapter(ProviderAdapter):
 
         if self.transport is not None:
             try:
-                return self.transport(payload, stream, actual_timeout)
+                return self._retry_rate_limited_once(
+                    lambda: self.transport(payload, stream, actual_timeout), cancellation_token
+                )
             except ProviderError:
                 raise
             except Exception as ex:
@@ -762,15 +810,22 @@ class OllamaAdapter(ProviderAdapter):
         headers = {"Content-Type": "application/json"}
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
 
-        max_429_retries = 3
-        for attempt in range(max_429_retries + 1):
+        delayed_retry_used = False
+        for _ in range(2):
             try:
                 return urllib.request.urlopen(req, timeout=actual_timeout)
             except urllib.error.HTTPError as ex:
                 body = ex.read().decode("utf-8", errors="replace")
-                if ex.code == 429 and attempt < max_429_retries:
-                    time.sleep(1.5 * (attempt + 1))
+                if ex.code == 429 and not delayed_retry_used:
+                    delayed_retry_used = True
+                    self._wait_for_rate_limit_retry(cancellation_token)
                     continue
+                if ex.code == 429:
+                    raise RateLimitError(
+                        f"Ollama HTTP rate limit persisted after delayed retry: {body}",
+                        status_code=429,
+                        provider=self.provider_name,
+                    ) from ex
                 raise ProviderError(
                     f"Ollama HTTP error {ex.code}: {body}",
                     status_code=ex.code,
@@ -1034,7 +1089,7 @@ class AnthropicAdapter(ProviderAdapter):
         cancellation_token: Any | None = None,
     ) -> Any:
         if self.transport is not None:
-            return self.transport(payload, stream, timeout)
+            return self._retry_rate_limited_once(lambda: self.transport(payload, stream, timeout), cancellation_token)
 
         url = f"{self.base_url}/v1/messages"
         headers = {
@@ -1045,7 +1100,7 @@ class AnthropicAdapter(ProviderAdapter):
         }
         effective_timeout = timeout if timeout is not None else self.default_timeout
 
-        try:
+        def request() -> Any:
             req_data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=req_data, headers=headers)
             response = urllib.request.urlopen(req, timeout=effective_timeout)
@@ -1053,6 +1108,8 @@ class AnthropicAdapter(ProviderAdapter):
                 return response
             data = json.loads(response.read().decode("utf-8"))
             return data
+        try:
+            return self._retry_rate_limited_once(request, cancellation_token)
         except urllib.error.HTTPError as err:
             err_body = err.read().decode("utf-8", errors="replace")
             if err.code in (401, 403):
@@ -1279,14 +1336,16 @@ class GeminiAdapter(ProviderAdapter):
         effective_timeout = timeout if timeout is not None else self.default_timeout
 
         try:
-            req_data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=req_data,
-                headers={"Content-Type": "application/json", "User-Agent": "StackMind-CLI/3.3"},
-            )
-            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            def request() -> Any:
+                req_data = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=req_data,
+                    headers={"Content-Type": "application/json", "User-Agent": "StackMind-CLI/3.3"},
+                )
+                with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            data = self._retry_rate_limited_once(request, cancellation_token)
         except urllib.error.HTTPError as err:
             err_body = err.read().decode("utf-8", errors="replace")
             if err.code in (401, 403):

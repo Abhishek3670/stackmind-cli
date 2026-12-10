@@ -202,9 +202,11 @@ def test_tools_write_file_accepts_qa_and_test_deliverable(tmp_path: Path):
         },
     })
 
-    with pytest.raises(PermissionError) as exc_info:
-        tools.write_file("work-orders/ACTIVE/WO-002.yaml", qa_wo_yaml)
-    assert "Authoring validation failed" in str(exc_info.value)
+    tools.write_file("work-orders/ACTIVE/WO-002.yaml", qa_wo_yaml)
+    target_qa = ws.path_for(".sync/work-orders/ACTIVE/WO-002.yaml")
+    assert target_qa.exists()
+    qa_content = target_qa.read_text(encoding="utf-8")
+    assert "WO-002" in qa_content
 
     # Valid VALIDATION work order with deliverable.type 'code' must succeed:
     valid_wo_yaml = yaml.safe_dump({

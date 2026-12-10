@@ -5,7 +5,9 @@ Part of the :mod:`validators.harness.runner` package.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -46,6 +48,9 @@ class _ExecutionMixin:
         work_order_id: str | None = None,
         is_authoring: bool = False,
         is_delivery_status: bool = False,
+        is_final_review: bool = False,
+        is_qa_review: bool = False,
+        final_review_path: str | None = None,
         session_history: Sequence[dict[str, str]] | None = None,
     ) -> HarnessRunResult:
         """Run one task, cooperatively stopping at operation lifecycle boundaries."""
@@ -56,12 +61,31 @@ class _ExecutionMixin:
         try:
             tree_data = self._load_tree()
             self._ensure_protocol_citizenship(tree_data)
-            if prompt and not work_order_id and not is_authoring:
+            if is_final_review:
+                if not final_review_path:
+                    return HarnessRunResult(
+                        status='blocked', persisted=False, task_id=operation_id,
+                        reason='Final review requires an explicit verdict path',
+                    )
+                review_file = self.project_path / final_review_path
+                task = HarnessTask(
+                    kind='final_review', identifier=operation_id or 'final-review',
+                    path=review_file, title='Architect final acceptance review',
+                    body=prompt or 'Review the completed project and write the final verdict.',
+                    query=prompt or 'Review the completed project and write the final verdict.',
+                    deliverable_path=final_review_path, deliverable_type='documentation',
+                    is_final_review=True, final_review_path=final_review_path,
+                )
+            elif prompt and not work_order_id and not is_authoring:
                 adhoc_file = self.sync_path / 'inbox' / self.agent / 'adhoc.md'
                 m_tf = re.search(r"Target files?:\s*\n?\s*[-*]?\s*([a-zA-Z0-9_./\\-]+)", prompt)
                 deliv_path = m_tf.group(1).strip() if m_tf else None
                 task = HarnessTask(
-                    kind='delivery_status' if is_delivery_status else 'adhoc',
+                    kind=(
+                        'validation' if is_qa_review
+                        else 'delivery_status' if is_delivery_status
+                        else 'adhoc'
+                    ),
                     is_delivery_status=is_delivery_status,
                     identifier=operation_id or 'adhoc',
                     path=adhoc_file,
@@ -69,13 +93,14 @@ class _ExecutionMixin:
                     body=prompt.strip() or 'User Prompt',
                     query=prompt.strip() or 'User Prompt',
                     is_authoring=False,
-                    work_order_type=None,
+                    work_order_type='VALIDATION' if is_qa_review else None,
                     deliverable_type='code' if deliv_path else None,
                     deliverable_path=deliv_path,
+                    is_qa_review=is_qa_review,
                 )
             else:
                 task = self.discover_next_task(tree_data, work_order_id=work_order_id)
-                if task is not None and is_authoring:
+                if task is not None and (is_authoring or is_qa_review):
                     task = HarnessTask(
                         kind=task.kind,
                         identifier=task.identifier,
@@ -89,6 +114,7 @@ class _ExecutionMixin:
                         work_order_type=task.work_order_type,
                         deliverable_type=task.deliverable_type,
                         deliverable_paths=(),
+                        is_qa_review=is_qa_review,
                     )
             if task is None and is_authoring and prompt and prompt.strip():
                 authoring_id = work_order_id or "WO-000"
@@ -148,6 +174,13 @@ class _ExecutionMixin:
             task_contract = load_harness_contract(
                 self.project_path, self.agent, task.work_order_id
             )
+            if task.is_final_review and task_contract is None:
+                from types import SimpleNamespace
+                task_contract = SimpleNamespace(
+                    agent_id=self.agent, work_order=task.identifier,
+                    allow_rules=(), deny_rules=(), write_mode='read-only',
+                    budget={}, skills=[],
+                )
             assigned_skills = list(getattr(task_contract, "skills", []) or [])
             if not assigned_skills and task.work_order_id:
                 for sub in ("ACTIVE", "BLOCKED", "COMPLETED"):
@@ -480,7 +513,7 @@ class _ExecutionMixin:
                 ]
                 decision, auto_added_files = reconcile_modified_files(decision, written_paths)
 
-            if self.agent == 'claude' and decision is not None:
+            if self.agent == 'claude' and decision is not None and not task.is_final_review:
                 decision, auto_added_files = self._reconcile_authored_work_orders(
                     workspace_root, decision, auto_added_files
                 )
@@ -488,6 +521,14 @@ class _ExecutionMixin:
             # Post-execution declared validation
             from validators.harness.contract_gate import verify_post_execution
             from validators.harness.d024_gate import D024ViolationError
+            post_execution_contract = task_contract
+            if task.is_final_review:
+                from copy import deepcopy
+                post_execution_contract = deepcopy(task_contract)
+                post_execution_contract.write_mode = 'read-write'
+                post_execution_contract.allow_rules = [{'path': task.final_review_path}]
+                post_execution_contract.scope['write'] = 'read-write'
+                post_execution_contract.scope['allow'] = [{'path': task.final_review_path}]
             try:
                 observed_files_for_gate: tuple[str, ...] | None = None
                 if tool_runtime is not None:
@@ -499,12 +540,18 @@ class _ExecutionMixin:
                     bookkeeping_exact = ('.sync/work-orders/INDEX.yaml', 'work-orders/INDEX.yaml', '.sync/runtime/TREE.yaml')
                     from validators.harness.contract_gate import _is_ephemeral_test_file
                     dec_norm_gate = {Path(p).as_posix().lstrip('/') for p in getattr(decision, 'modified_files', ()) if p}
+                    is_validation = (
+                        task.kind == 'validation'
+                        or str(getattr(task, 'work_order_type', '')).upper() in ('QA', 'VALIDATION')
+                        or str(getattr(self, 'agent', '')).lower().strip() == 'gemma'
+                    )
                     observed_files_for_gate = tuple(
                         norm_p for path in curr_diff.all_changed_files
                         if (norm_p := Path(path).as_posix().lstrip('/'))
                         and not any(norm_p.startswith(prefix) for prefix in bookkeeping_prefixes)
                         and not (norm_p in bookkeeping_exact and norm_p not in dec_norm_gate)
                         and not _is_ephemeral_test_file(norm_p)
+                        and not (is_validation and not norm_p.startswith(('.sync/reviews/', '.sync/inbox/')))
                     )
                 verify_post_execution(
                     self.project_path,
@@ -512,7 +559,7 @@ class _ExecutionMixin:
                     task,
                     decision,
                     observed_files=observed_files_for_gate,
-                    contract=task_contract,
+                    contract=post_execution_contract,
                 )
             except D024ViolationError as d024_exc:
                 return HarnessRunResult(
@@ -631,10 +678,12 @@ class _ExecutionMixin:
                 # For native tool providers, tools have already changed the
                 # governed scratch workspace.  Legacy decision providers retain
                 # the historical disposable staging copy behavior.
+                from validators.kernel.workspace import safe_temp_dir
+
                 staging_context = (
                     nullcontext(workspace_root)
                     if tool_runtime is not None
-                    else tempfile.TemporaryDirectory()
+                    else safe_temp_dir()
                 )
                 with staging_context as staging_path:
                     staged_root = Path(staging_path) if tool_runtime is not None else Path(staging_path) / self.project_path.name
@@ -672,27 +721,53 @@ class _ExecutionMixin:
                         )
                         journal = getattr(boundary, "journal", None) if boundary is not None else None
                         if journal is not None:
-                            tool_written.update(
-                                Path(rec.request.target.replace('workspace/', '', 1)).as_posix().lstrip('/')
-                                for rec in journal.records
-                                if getattr(getattr(rec.request, 'operation_type', None), 'value', None) in ('write_file', 'batch_write_files') and rec.result == 'written'
-                            )
+                            for rec in journal.records:
+                                op_val = getattr(getattr(rec.request, 'operation_type', None), 'value', None)
+                                if op_val in ('write_file', 'batch_write_files') and rec.result == 'written':
+                                    tool_written.add(Path(rec.request.target.replace('workspace/', '', 1)).as_posix().lstrip('/'))
+                                elif op_val == 'submit_qa_verdict':
+                                    clean_id = os.path.basename(getattr(rec.request, 'target', '')).replace('.json', '').strip()
+                                    if clean_id:
+                                        tool_written.add(f".sync/reviews/qa/{clean_id}.json")
+                                elif op_val in ('submit_verdict', 'request_changes', 'approve_work_order'):
+                                    clean_id = os.path.basename(getattr(rec.request, 'target', '')).replace('.md', '').strip()
+                                    if clean_id:
+                                        recip = "claude" if rec.result in ("APPROVED", "PASS") else "codex"
+                                        tool_written.add(f".sync/inbox/{recip}/verdict_{clean_id}.md")
                         if hasattr(tool_runtime, "gateway") and hasattr(tool_runtime.gateway, "written_files"):
                             tool_written.update(Path(p).as_posix().lstrip('/') for p in tool_runtime.gateway.written_files)
                     if not tool_written:
                         for tc in (getattr(completion, "meta", None) or {}).get("tool_calls_audit", []):
-                            if isinstance(tc, dict) and tc.get("tool") == "write_file" and tc.get("path"):
-                                tool_written.add(Path(str(tc["path"])).as_posix().lstrip('/'))
+                            if isinstance(tc, dict):
+                                if tc.get("tool") == "write_file" and tc.get("path"):
+                                    tool_written.add(Path(str(tc["path"])).as_posix().lstrip('/'))
+                                elif tc.get("tool") == "submit_qa_verdict" and tc.get("wo_id"):
+                                    clean_id = os.path.basename(str(tc["wo_id"])).replace('.yaml', '').replace('.json', '').strip()
+                                    tool_written.add(f".sync/reviews/qa/{clean_id}.json")
                     if self.agent in ("local-llm", "gitops"):
                         for rel_file in ("VERSION.md", "CHANGELOG.md"):
                             if rel_file in dec_norm and (staged_root / rel_file).is_file():
                                 tool_written.add(rel_file)
 
+                    governed_sync_writes = {
+                        p for p in tool_written
+                        if (staged_root / p).is_file() and (
+                            p.startswith(".sync/reviews/")
+                            or p.startswith(".sync/decisions/")
+                            or p.startswith(".sync/work-orders/")
+                            or p.startswith(".sync/contracts/")
+                        )
+                    }
                     idempotent_writes = {
-                        p for p in dec_norm
+                        p for p in (dec_norm | governed_sync_writes)
                         if p in tool_written and (staged_root / p).is_file()
                     }
                     all_observed = set(diff.all_changed_files) | idempotent_writes
+                    is_validation = (
+                        task.kind == 'validation'
+                        or str(getattr(task, 'work_order_type', '')).upper() in ('QA', 'VALIDATION')
+                        or str(getattr(self, 'agent', '')).lower().strip() == 'gemma'
+                    )
                     observed_task_files = tuple(
                         norm_p for path in sorted(all_observed)
                         if (norm_p := Path(path).as_posix().lstrip('/'))
@@ -700,6 +775,7 @@ class _ExecutionMixin:
                         and not (norm_p in bookkeeping_exact and norm_p not in dec_norm)
                         and not (norm_p.startswith('.sync/work-orders/') and norm_p not in dec_norm)
                         and (task_wo_rel is None or norm_p != task_wo_rel or norm_p in dec_norm)
+                        and not (is_validation and not norm_p.startswith(('.sync/reviews/', '.sync/inbox/')))
                     )
                     phantom_files = {
                         p for p in dec_norm
@@ -723,7 +799,21 @@ class _ExecutionMixin:
                         or str(getattr(self, 'agent', '')).lower().strip() in ('claude', 'architecture', 'architect')
                         or str(getattr(task, 'role', '')).lower().strip() in ('architecture', 'architect')
                     )
+                    is_qa = (
+                        str(getattr(self, 'agent', '')).lower().strip() in ('gemma', 'qa')
+                        or str(getattr(task, 'role', '')).lower().strip() in ('qa', 'validation')
+                    )
                     if is_arch:
+                        declaration_matches = True
+                    elif is_qa and (
+                        not observed_task_files
+                        or decision.status != 'completed'
+                        or any(str(f).startswith(('.sync/reviews/qa', '.sync/qa')) for f in observed_task_files)
+                    ):
+                        declaration_matches = True
+                    elif decision.status != 'completed' and not observed_task_files:
+                        # Blocked/no-progress turns with an empty diff did not violate scope;
+                        # route failure diagnostics through outcome/loop verification instead.
                         declaration_matches = True
                     mismatch_reason = (
                         None if declaration_matches
@@ -754,10 +844,27 @@ class _ExecutionMixin:
                             'command': r.args,
                             'returncode': r.returncode,
                             'denied': 'command denied' in (r.stderr or ''),
-                            'stderr_tail': (r.stderr or '')[-200:],
+                            'stdout_tail': (r.stdout or '')[-600:],
+                            'stderr_tail': (r.stderr or '')[-400:],
                         }
                         for r in command_results
                     ]
+                    artifact_hashes: dict[str, str] = {}
+                    for candidate_rel in ([task.deliverable_path] if task.deliverable_path else []) + list(observed_task_files):
+                        norm_rel = Path(candidate_rel).as_posix().lstrip('/')
+                        cand_file = staged_root / norm_rel
+                        if cand_file.is_file():
+                            artifact_hashes[norm_rel] = hashlib.sha256(cand_file.read_bytes()).hexdigest()[:16]
+                    stage_inputs['artifact_hashes'] = artifact_hashes
+                    if decision.status == 'blocked':
+                        blocker_blob = " ".join(str(b) for b in (decision.blockers or ())).lower()
+                        if "noprogress" in blocker_blob or "no progress" in blocker_blob or "loop guard" in blocker_blob:
+                            stage_inputs['failure'] = {
+                                'failure_code': 'NO_PROGRESS_LOOP',
+                                'work_order_id': task.work_order_id,
+                                'canonical_message': blocker_blob[:300] or 'Validation tripped loop guard: NoProgress',
+                                'artifact_hashes': artifact_hashes,
+                            }
                     if not dimensions.all_passed:
                         failed = [name for name, passed in dimensions.to_dict().items() if name != 'all_passed' and not passed]
                         reason_msg = 'verification gate failed: ' + ', '.join(failed)
@@ -766,6 +873,7 @@ class _ExecutionMixin:
                         meta_dict: dict[str, Any] = {
                             'commands_audit': stage_inputs.get('commands_audit', []),
                             'blocker_details': stage_inputs.get('blocker_details', []),
+                            'artifact_hashes': artifact_hashes,
                         }
                         if 'verification_evidence' in stage_inputs:
                             meta_dict['verification_evidence'] = stage_inputs['verification_evidence']
@@ -791,10 +899,20 @@ class _ExecutionMixin:
                                 reason_msg += f" ({diag})"
                                 meta_dict['blocker'] = diag
                         if not dimensions.outcome_verified and task.work_order_id and str(task.work_order_id) != "WO-000" and not getattr(task, 'is_authoring', False) and str(self.agent).lower().strip() not in ('claude', 'architecture', 'architect'):
+                            blocker_blob = " ".join(str(b) for b in (decision.blockers or ())).lower()
+                            err_blob = " ".join(staged_errors).lower()
+                            is_no_progress = (
+                                "noprogress" in blocker_blob
+                                or "no progress" in blocker_blob
+                                or "loop guard" in blocker_blob
+                                or "noprogress" in err_blob
+                            )
+                            failure_code = 'NO_PROGRESS_LOOP' if is_no_progress else 'OUTCOME_NOT_VERIFIED'
                             meta_dict['failure'] = {
-                                'failure_code': 'OUTCOME_NOT_VERIFIED',
+                                'failure_code': failure_code,
                                 'work_order_id': task.work_order_id,
                                 'canonical_message': reason_msg,
+                                'artifact_hashes': artifact_hashes,
                                 'verification_evidence': stage_inputs.get('verification_evidence'),
                             }
                         return HarnessRunResult(

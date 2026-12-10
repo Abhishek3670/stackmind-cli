@@ -219,7 +219,10 @@ def _collect_peer_owned_deliverables(
     if norm_agent in ("claude", "architecture"):
         return owned
     import yaml
-    for bucket in ("ACTIVE", "COMPLETED"):
+    # Only ACTIVE work orders lock deliverables from concurrent peer writes;
+    # completed work orders belong to baseline workspace state and may be modified
+    # by subsequent dependent work orders whose contracts allow them.
+    for bucket in ("ACTIVE",):
         b_dir = base / bucket
         if not b_dir.is_dir():
             continue
@@ -232,7 +235,7 @@ def _collect_peer_owned_deliverables(
                 continue
             if not isinstance(data, dict):
                 continue
-            if str(data.get("status", "")).upper() in ("CANCELLED", "FAILED"):
+            if str(data.get("status", "")).upper() in ("CANCELLED", "FAILED", "COMPLETED", "SUPERSEDED"):
                 continue
             assigned = data.get("assigned_agents") or []
             if isinstance(assigned, str):
@@ -244,16 +247,16 @@ def _collect_peer_owned_deliverables(
             deliv = data.get("deliverable")
             if isinstance(deliv, dict) and deliv.get("path"):
                 p = str(deliv["path"]).replace("\\", "/").strip().lstrip("/")
-                if p and not _is_ephemeral_test_file(p):
+                if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
                     owned[p] = (wo_file.stem, peer_agent)
             for extra in data.get("deliverables") or []:
                 if isinstance(extra, dict) and extra.get("path"):
                     p = str(extra["path"]).replace("\\", "/").strip().lstrip("/")
-                    if p and not _is_ephemeral_test_file(p):
+                    if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
                         owned[p] = (wo_file.stem, peer_agent)
                 elif isinstance(extra, str) and extra.strip():
                     p = extra.replace("\\", "/").strip().lstrip("/")
-                    if p and not _is_ephemeral_test_file(p):
+                    if p and not _is_ephemeral_test_file(p) and not p.endswith("/") and not (project_path / p).is_dir():
                         owned[p] = (wo_file.stem, peer_agent)
     return owned
 
@@ -268,7 +271,24 @@ def _is_ephemeral_test_file(path_str: str) -> bool:
         return True
     if p.startswith("tests/") and (name.startswith("_") or name.endswith("_log.txt")):
         return True
+    if any(p.startswith(prefix) for prefix in (".pytest_cache/", ".nyc_output/", "coverage/", "__pycache__/")):
+        return True
     return False
+
+def _implied_parent_dirs(paths: Any) -> set[str]:
+    """Return normalized parent directory paths implied by child entries in paths."""
+    parents: set[str] = set()
+    for raw in paths or ():
+        norm = str(raw).replace("\\", "/").lstrip("/")
+        if norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.rstrip("/")
+        while "/" in norm:
+            norm = norm.rsplit("/", 1)[0]
+            if norm:
+                parents.add(norm)
+    return parents
+
 
 def verify_post_execution(
     project_path: Path,
@@ -293,6 +313,7 @@ def verify_post_execution(
         files_to_check = tuple(str(f) for f in observed_files)
     else:
         files_to_check = tuple(str(f) for f in decision.modified_files)
+    implied_parents = _implied_parent_dirs(files_to_check)
 
     # 1. Check write mode (read-only vs read-write)
     if files_to_check:
@@ -306,6 +327,7 @@ def verify_post_execution(
     project_files_to_check = tuple(
         f for f in files_to_check
         if not str(f).replace("\\", "/").startswith(".sync/")
+        and str(f).replace("\\", "/").lstrip("/").removeprefix("./").rstrip("/") not in implied_parents
         and not any(str(f).replace("\\", "/").lstrip("/").startswith(p) for p in ("node_modules/", ".next/", ".turbo/", "dist/", "build/"))
         and not _is_ephemeral_test_file(str(f))
     )
@@ -317,6 +339,18 @@ def verify_post_execution(
     # 3. Check scope allowed/denied for each modified file
     api = KnowledgeAPI(project_path)
     peer_owned = _collect_peer_owned_deliverables(project_path, getattr(task, "work_order_id", None), agent)
+    norm_agent = str(agent or "").lower().strip()
+    is_validation = (
+        norm_agent in ("gemma", "qa", "validation")
+        or getattr(task, "is_validation", False)
+        or getattr(task, "is_qa_review", False)
+        or getattr(task, "role", "") in ("qa", "validation")
+    )
+    dec_modified = {
+        str(f).replace("\\", "/").lstrip("/")
+        for f in (getattr(decision, "modified_files", []) or [])
+        if f
+    }
     for file_path in files_to_check:
         norm_fp = file_path.replace("\\", "/").lstrip("/")
         if norm_fp.startswith("./"):
@@ -324,6 +358,21 @@ def verify_post_execution(
         if any(norm_fp.startswith(p) for p in ("node_modules/", ".next/", ".turbo/", "dist/", "build/")):
             continue
         if _is_ephemeral_test_file(norm_fp):
+            continue
+        # For validation / QA review tasks, process side-effects from test runners
+        # (e.g. database/store mutations, coverage, cache) that are NOT claimed
+        # by the agent in decision.modified_files and NOT review artifacts
+        # should not be treated as contract scope violations.
+        if is_validation and norm_fp not in dec_modified and not norm_fp.startswith((".sync/reviews/", ".sync/inbox/")):
+            continue
+
+        # Ignore directory paths in cross-worker file modification check
+        # (creating/touching parent directories when writing allowed files is permitted)
+        if (
+            norm_fp.endswith("/")
+            or norm_fp.rstrip("/") in implied_parents
+            or (project_path / norm_fp).is_dir()
+        ):
             continue
 
         # Cross-worker modification guard: workers cannot modify each other's work

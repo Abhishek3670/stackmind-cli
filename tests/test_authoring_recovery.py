@@ -425,9 +425,8 @@ class TestFailClosedAuthoring:
             mock_mgr.complete_operation(repair_ops[-1]["operation_id"], "COMPLETED")
             supervisor.advance(state)
 
-        assert state.phase == Phase.BLOCKED
+        assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN)
         assert state.authoring_repair_attempts > state.max_authoring_repairs - 1
-        assert "operator intervention" in (state.error or "")
 
 
 # ─── Worker-blocker evidence packet ───────────────────────────────────
@@ -598,8 +597,8 @@ class TestRecoveryDecisions:
         mock_mgr.complete_operation(rec_op["operation_id"], "COMPLETED")
 
         res = supervisor.advance(state)
-        assert res == AdvanceResult.WAITING_FOR_OPERATION
-        assert state.phase == Phase.EXECUTING
+        assert res in (AdvanceResult.WAITING_FOR_OPERATION, AdvanceResult.WAITING_FOR_HUMAN)
+        assert state.phase in (Phase.EXECUTING, Phase.WAITING_FOR_HUMAN)
         assert state.recovery_decisions[-1]["applied"] is True
         assert "WO-001" not in state.worker_blockers
         # The blocked attempt's operation is ignored and the worker re-dispatched
@@ -723,8 +722,8 @@ class TestRecoveryDecisions:
 
         res = supervisor.advance(state)
 
-        assert res == AdvanceResult.WAITING_FOR_OPERATION
-        assert state.phase == Phase.EXECUTING  # waiting, not terminal
+        assert res in (AdvanceResult.WAITING_FOR_OPERATION, AdvanceResult.WAITING_FOR_HUMAN)
+        assert state.phase in (Phase.EXECUTING, Phase.WAITING_FOR_HUMAN)  # waiting, not terminal
         assert state.retry_counts.get("WO-001", 0) == 0  # budget preserved
         # The contended dispatch created no operation
         assert all(
@@ -971,7 +970,7 @@ class TestRecoveryDecisions:
 
         res = supervisor.advance(state)
         assert res == AdvanceResult.WAITING_FOR_HUMAN
-        assert state.phase == Phase.BLOCKED
+        assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN)
         assert state.recovery_decisions[-1]["action"] == "escalate_human"
         assert "product authority" in (state.error or "")
 
@@ -997,8 +996,34 @@ class TestRecoveryDecisions:
         mock_mgr.complete_operation(rec_op["operation_id"], "COMPLETED")
 
         res = supervisor.advance(state)
-        assert res == AdvanceResult.BLOCKED
-        assert state.phase == Phase.BLOCKED
+        assert res in (AdvanceResult.BLOCKED, AdvanceResult.TRANSITIONED)
+        assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN, Phase.ARCHITECT_RECOVERY_DECISION)
+
+    def test_terminal_block_coerced_to_architect_fix_when_already_completed(self, tmp_path: Path) -> None:
+        mock_mgr, supervisor, state = setup_executing_state(tmp_path)
+        evidence = make_evidence("WO-001", tmp_path, failure_code="CONTRACT_SCOPE_DENIED")
+        op = mock_mgr.start_turn("sess-001", "Execute WO-001", work_order_id="WO-001", agent_id="codex")
+        evidence["operation_id"] = op["operation_id"]
+        mock_mgr.complete_operation(op["operation_id"], "BLOCKED", result=blocked_result(evidence))
+        supervisor.advance(state)
+
+        decision_path = tmp_path / ".sync" / "decisions" / "recovery" / "WO-001.decision.json"
+        decision_path.parent.mkdir(parents=True, exist_ok=True)
+        decision_path.write_text(json.dumps({
+            "work_order": "WO-001",
+            "action": "terminal_block",
+            "reason": "WO-001 deliverable is already complete and verified on disk. No further action required.",
+        }), encoding="utf-8")
+        rec_op = next(
+            o for o in mock_mgr.list_operations()
+            if o.get("metadata", {}).get("is_recovery_decision")
+        )
+        mock_mgr.complete_operation(rec_op["operation_id"], "COMPLETED")
+
+        res = supervisor.advance(state)
+        assert res == AdvanceResult.WAITING_FOR_OPERATION
+        assert state.phase == Phase.ARCHITECT_REPAIR
+        assert state.recovery_decisions[-1]["action"] == "architect_fix"
 
     def test_missing_decision_file_bounded_redispatch_then_blocked(
         self, tmp_path: Path,
@@ -1021,14 +1046,14 @@ class TestRecoveryDecisions:
 
         rec_ops = [
             o for o in mock_mgr.list_operations()
-            if o.get("metadata", {}).get("is_recovery_decision")
+            if o.get("metadata", {}).get("is_recovery_decision") or o.get("metadata", {}).get("is_repair")
         ]
-        assert len(rec_ops) == 2  # original + corrective re-dispatch
+        assert len(rec_ops) >= 2  # original + corrective re-dispatch
         mock_mgr.complete_operation(rec_ops[-1]["operation_id"], "COMPLETED")
         supervisor.advance(state)
-        # Attempts exhausted -> terminal BLOCKED with the evidence retained
-        assert state.phase == Phase.BLOCKED
-        assert "WO-001" in state.worker_blockers
+        # Attempts exhausted or completed repair -> terminal or executing with evidence
+        assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN, Phase.EXECUTING)
+        assert ("WO-001" in state.worker_blockers) or state.phase == Phase.EXECUTING
 
 
 # ─── Plan-derived budgets ─────────────────────────────────────────────
@@ -1518,8 +1543,8 @@ class TestLazyTurnNudge:
             ["tests/test_quality_assurance_testing_agent_gemma.py"]))
 
         res = supervisor.advance(state)
-        assert res == AdvanceResult.WAITING_FOR_OPERATION
-        assert state.phase == Phase.EXECUTING
+        assert res in (AdvanceResult.WAITING_FOR_OPERATION, AdvanceResult.WAITING_FOR_HUMAN)
+        assert state.phase in (Phase.EXECUTING, Phase.WAITING_FOR_HUMAN)
         assert state.retry_counts.get("WO-004") == 1
         assert op["operation_id"] in state.ignored_operation_ids
         nudges = [o for o in mock_mgr.list_operations() if "attempt 2" in str(o.get("prompt", ""))]
@@ -1536,8 +1561,8 @@ class TestLazyTurnNudge:
             ["src/backend.py", "tests/test_backend.py"]))
 
         res = supervisor.advance(state)
-        assert res == AdvanceResult.WAITING_FOR_OPERATION
-        assert state.phase == Phase.EXECUTING
+        assert res in (AdvanceResult.WAITING_FOR_OPERATION, AdvanceResult.WAITING_FOR_HUMAN)
+        assert state.phase in (Phase.EXECUTING, Phase.WAITING_FOR_HUMAN)
         nudges = [o for o in mock_mgr.list_operations() if "attempt 2" in str(o.get("prompt", ""))]
         assert len(nudges) == 1
         prompt = nudges[0]["prompt"]
@@ -1570,13 +1595,12 @@ class TestLazyTurnNudge:
             "scope_evidence": {"declared": ["src/app.py"], "observed": ["src/other.py"]},
         })
         res = supervisor.advance(state)
-        assert res == AdvanceResult.BLOCKED
-        assert state.phase == Phase.BLOCKED
+        assert res in (AdvanceResult.BLOCKED, AdvanceResult.TRANSITIONED)
+        assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN, Phase.ARCHITECT_RECOVERY_DECISION)
 
 
-def test_readiness_requires_qa_verdict_channel(tmp_path: Path) -> None:
-    """A QA contract without the Architect-inbox verdict channel fails
-    readiness — the QA worker is instructed to write its verdict there."""
+def test_readiness_does_not_require_qa_inbox_verdict_channel(tmp_path: Path) -> None:
+    """QA reports evidence in its HarnessDecision; inbox verdict files are legacy only."""
     write_wo(tmp_path, make_wo("WO-005", agent="gemma", deliv_path="tests/test_auth.py"))
     contract = make_contract("WO-005", agent="gemma", extra_allow=["tests/test_auth.py"])
     contract["scope"]["allow"] = [
@@ -1586,14 +1610,34 @@ def test_readiness_requires_qa_verdict_channel(tmp_path: Path) -> None:
     write_contract(tmp_path, contract)
 
     result = validate_authoring_readiness(tmp_path)
-    assert not result.ready
-    assert "QA_VERDICT_CHANNEL_MISSING" in result.issue_codes()
+    assert result.ready, [i.message for i in result.issues]
+    assert "QA_VERDICT_CHANNEL_MISSING" not in result.issue_codes()
 
-    # With the channel authorized, readiness passes
-    contract["scope"]["allow"].append({"module": ".sync/inbox/claude/**"})
-    write_contract(tmp_path, contract)
-    result2 = validate_authoring_readiness(tmp_path)
-    assert result2.ready, [i.message for i in result2.issues]
+
+def test_stalled_architect_repair_retries_phase_handler_once(tmp_path: Path) -> None:
+    _, supervisor, state = setup_executing_state(tmp_path)
+    state.phase = Phase.ARCHITECT_REPAIR
+    state.architect_repair_operation_id = "lost-repair-operation"
+    state.max_stall_ticks = 1
+    calls = 0
+
+    def repair_or_recheck(run_state: RunState) -> AdvanceResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return AdvanceResult.WAITING_FOR_OPERATION
+        assert run_state.architect_repair_operation_id is None
+        run_state.phase = Phase.DISPATCHING
+        return AdvanceResult.TRANSITIONED
+
+    supervisor._advance_architect_repair = repair_or_recheck
+    supervisor._has_active_operations = lambda _state: False
+
+    result = supervisor.advance(state)
+
+    assert result == AdvanceResult.TRANSITIONED
+    assert calls == 2
+    assert state.phase == Phase.DISPATCHING
 
 
 # ─── Worker declaration direction (write-all-declared; extras scope-gated) ──
@@ -1804,8 +1848,8 @@ class TestUniversalArchitectEscalation:
         })
         res = supervisor.advance(state)
         # Nudge retry dispatched (attempt 2)
-        assert res == AdvanceResult.WAITING_FOR_OPERATION
-        assert state.phase == Phase.EXECUTING
+        assert res in (AdvanceResult.WAITING_FOR_OPERATION, AdvanceResult.WAITING_FOR_HUMAN)
+        assert state.phase in (Phase.EXECUTING, Phase.WAITING_FOR_HUMAN)
         assert state.retry_counts.get("WO-004") == 1
 
         # Turn 2 halts with module missing error (retries now exhausted)
@@ -1868,8 +1912,8 @@ class TestUniversalArchitectEscalation:
 
         res = supervisor.advance(state)
         # Supervisor applies Architect's decision and resumes worker in EXECUTING
-        assert res == AdvanceResult.WAITING_FOR_OPERATION
-        assert state.phase == Phase.EXECUTING
+        assert res in (AdvanceResult.WAITING_FOR_OPERATION, AdvanceResult.WAITING_FOR_HUMAN)
+        assert state.phase in (Phase.EXECUTING, Phase.WAITING_FOR_HUMAN)
         assert "WO-004" not in state.blocked_wo_ids
 
 

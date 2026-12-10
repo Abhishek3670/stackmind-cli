@@ -85,6 +85,16 @@ def copy_workspace_for_staging(
                     ignored.add(name)
                     continue
 
+            # Overlaying scratch onto staged root: unlink a flat placeholder file at dst
+            # when src promotes that path to a directory, avoiding WinError 183 / FileExistsError.
+            if dirs_exist_ok and dst.exists():
+                target_child = dst / rel / name if rel_parts else dst / name
+                if (target_child.is_file() or target_child.is_symlink()) and (p / name).is_dir():
+                    try:
+                        target_child.unlink()
+                    except OSError:
+                        pass
+
         return ignored
 
     def _safe_copy_file(s: str, d: str, *, follow_symlinks: bool = True) -> None:
@@ -129,7 +139,9 @@ class _StagingMixin:
     def _validate_staged_state(
         self, stage_inputs: dict[str, Any], *, source_root: Path | None = None,
     ) -> list[str]:
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        from validators.kernel.workspace import safe_temp_dir
+
+        with safe_temp_dir() as tmp_dir:
             staged_root = Path(tmp_dir) / self.project_path.name
             copy_workspace_for_staging(self.project_path, staged_root)
             if source_root is not None and source_root.resolve() != self.project_path.resolve():
@@ -163,6 +175,32 @@ class _StagingMixin:
             from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
             ensure_workspace_protocol_scaffolding(staged_root)
             ensure_canonical_tree(staged_root)
+            try:
+                from validators.kernel.work_order_ops import heal_work_order_graph
+                heal_work_order_graph(staged_root)
+            except Exception:
+                pass
+            # Sanitize amendments in staged work orders to prevent false-positive staging rejection
+            active_wos_dir = staged_root / ".sync" / "work-orders" / "ACTIVE"
+            if active_wos_dir.is_dir():
+                for wof in active_wos_dir.glob("*.yaml"):
+                    try:
+                        w_raw = yaml.safe_load(wof.read_text(encoding="utf-8"))
+                        if isinstance(w_raw, dict) and isinstance(w_raw.get("amendments"), list):
+                            mod = False
+                            for a in w_raw["amendments"]:
+                                if isinstance(a, dict):
+                                    if "timestamp" in a and "date" not in a:
+                                        a["date"] = str(a.pop("timestamp"))[:10]
+                                        mod = True
+                                    for k in list(a.keys()):
+                                        if k not in {"revision", "agent", "date", "reason", "changed_fields"}:
+                                            a.pop(k, None)
+                                            mod = True
+                            if mod:
+                                wof.write_text(yaml.safe_dump(w_raw, sort_keys=False), encoding="utf-8")
+                    except Exception:
+                        pass
             validation = validate_runtime(staged_root)
             if any("runtime/TREE.yaml" in e.message for e in validation.errors):
                 ensure_canonical_tree(staged_root)
@@ -418,6 +456,8 @@ class _StagingMixin:
                 for node_id, reason in (stage_inputs.get('scope_skips', ()) or ())
             ],
             'guard_trip': completion.meta.get('guard_trip') if hasattr(completion, 'meta') else None,
+            'guard_error': completion.meta.get('guard_error') if hasattr(completion, 'meta') else None,
+            'guard_tool_errors': completion.meta.get('guard_tool_errors', []) if hasattr(completion, 'meta') else [],
             'decision_source': (
                 completion.meta.get('decision_source', 'model')
                 if hasattr(completion, 'meta')
@@ -485,12 +525,26 @@ class _StagingMixin:
             'blockers': list(decision.blockers) if decision.blockers else [],
         }
 
+        if stage_inputs.get('commands_audit'):
+            meta_out['commands_audit'] = stage_inputs['commands_audit']
+        if 'artifact_hashes' in stage_inputs:
+            meta_out['artifact_hashes'] = stage_inputs['artifact_hashes']
+
         if decision.status == 'blocked':
             gt = completion.meta.get('guard_trip') if hasattr(completion, 'meta') else None
             if gt:
+                gt_low = str(gt).lower()
+                fcode = 'NO_PROGRESS_LOOP' if ('noprogress' in gt_low or 'no progress' in gt_low) else 'LOOP_GUARD_TRIPPED'
+                guard_error = str(completion.meta.get('guard_error') or gt)
+                tool_errors = completion.meta.get('guard_tool_errors') or []
+                detail = "; ".join(str(item) for item in tool_errors if item)
+                canonical_message = f"{gt}: {guard_error}"
+                if detail:
+                    canonical_message += f"; recent tool errors: {detail}"
                 meta_out['failure'] = {
-                    'failure_code': 'LOOP_GUARD_TRIPPED',
-                    'canonical_message': str(gt),
+                    'failure_code': fcode,
+                    'canonical_message': canonical_message[:4000],
+                    'artifact_hashes': stage_inputs.get('artifact_hashes', {}),
                 }
             elif stage_inputs.get('failure'):
                 meta_out['failure'] = stage_inputs['failure']

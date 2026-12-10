@@ -327,3 +327,61 @@ class TestSingleDeliverableOwnershipAndPeerProtection:
         assert "src/engine.js" in peer_paths
         assert "old.js" not in peer_paths
         assert "package.json" not in peer_paths
+
+    def test_directory_deliverables_never_block_child_file_creation(self, tmp_path: Path) -> None:
+        """Directory deliverables (e.g. 'src/frontend' or 'public/') must not lock out peer workers."""
+        from validators.harness.contract_gate import _collect_peer_owned_deliverables, verify_post_execution
+        from validators.harness.contract_validation import verify_post_execution as cv_verify_post_execution
+
+        _write_plan(tmp_path)
+        # Create directory on filesystem so is_dir() is True
+        (tmp_path / "src" / "frontend").mkdir(parents=True, exist_ok=True)
+        # WO-018 owns directory scaffolding 'src/frontend'
+        _write_wo(tmp_path, "WO-018", "codex", "src/frontend")
+        _write_contract(tmp_path, "WO-004", "gemini", ["src/frontend/index.html", "src/frontend/**"])
+
+        # Peer owned check must exclude directories
+        owned = _collect_peer_owned_deliverables(tmp_path, "WO-004", "gemini")
+        assert "src/frontend" not in owned
+
+        # A worker (gemini) creating a file inside src/frontend/index.html must not be blocked
+        (tmp_path / "src" / "frontend" / "index.html").write_text("<!DOCTYPE html>", encoding="utf-8")
+        task = _FakeTask("WO-004", "src/frontend/index.html")
+        decision = type("FakeDecision", (), {"status": "completed", "modified_files": ["src/frontend/index.html"]})()
+
+        # Neither gate nor contract_validation should raise CONTRACT_VALIDATION_ERROR for src/frontend
+        verify_post_execution(tmp_path, "gemini", task, decision, observed_files=["src/frontend", "src/frontend/index.html"])
+        cv_verify_post_execution(tmp_path, "gemini", task, decision, observed_files=["src/frontend", "src/frontend/index.html"])
+
+    def test_upstream_directory_deliverable_not_blocked_by_downstream_child_files(self, tmp_path: Path) -> None:
+        """Downstream dependent WOs claiming child files must not block upstream directory scaffolding."""
+        _write_plan(tmp_path)
+        _write_wo(tmp_path, "WO-002", "codex", "src/kvparse/", dependencies=[])
+        _write_wo(tmp_path, "WO-010", "codex", "src/kvparse/parser.py", dependencies=["WO-002"])
+        _write_wo(tmp_path, "WO-020", "codex", "src/kvparse/cli.py", dependencies=["WO-010"])
+        # Sibling outside WO-002's directory (even downstream) must stay read-only
+        _write_wo(tmp_path, "WO-003", "gemma", "tests/conftest.py", dependencies=["WO-002"])
+        # Unrelated parallel WO inside same subtree must stay read-only
+        _write_wo(tmp_path, "WO-099", "codex", "src/kvparse/parallel.py", dependencies=[])
+
+        _write_contract(tmp_path, "WO-002", "codex", ["src/kvparse/**"], max_files=6)
+        wo002 = yaml.safe_load((tmp_path / ".sync/work-orders/ACTIVE/WO-002.yaml").read_text(encoding="utf-8"))
+        contract002 = yaml.safe_load((tmp_path / ".sync/contracts/WO-002.yaml").read_text(encoding="utf-8"))
+
+        compiled = compile_worker_task_contract(
+            _FakeTask("WO-002", "src/kvparse/"),
+            wo002,
+            contract002,
+            tmp_path,
+        )
+        assert "src/kvparse/parser.py" not in compiled["read_only_files"]
+        assert "src/kvparse/cli.py" not in compiled["read_only_files"]
+        assert "tests/conftest.py" in compiled["read_only_files"]
+        assert "src/kvparse/parallel.py" in compiled["read_only_files"]
+
+        ownership = TaskOwnership.from_contract(compiled)
+        assert ownership.check_write("src/kvparse/parser.py") is None
+        assert ownership.check_write("src/kvparse/cli.py") is None
+        assert ownership.check_write("tests/conftest.py") is not None
+        assert ownership.check_write("src/kvparse/parallel.py") is not None
+

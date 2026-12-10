@@ -10,8 +10,10 @@ Ensures integration approval depends on deterministic, inspectable evidence:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -32,6 +34,178 @@ def content_hash_16(path: Path) -> str | None:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
     except OSError:
         return None
+
+
+# In-memory route and source file analysis cache: (path_str, mtime_ns, size_bytes) -> dict
+_ROUTE_ANALYSIS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _get_cached_route_analysis(path: Path) -> dict[str, Any] | None:
+    """Retrieve cached route/endpoint analysis if file on disk has not changed."""
+    try:
+        st = path.stat()
+        return _ROUTE_ANALYSIS_CACHE.get((str(path), st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+
+
+def _set_cached_route_analysis(path: Path, data: dict[str, Any]) -> None:
+    """Store route/endpoint analysis in in-memory cache keyed by path and mtime."""
+    try:
+        st = path.stat()
+        _ROUTE_ANALYSIS_CACHE[(str(path), st.st_mtime_ns, st.st_size)] = data
+    except OSError:
+        pass
+
+
+def _extract_python_routes_ast(text: str, rel_f: str) -> list[dict[str, Any]]:
+    """Extract FastAPI, Flask, Starlette routes via AST, resolving APIRouter and Blueprint prefixes."""
+    routes: list[dict[str, Any]] = []
+    try:
+        tree = ast.parse(text)
+    except Exception:
+        return []
+
+    # Map variable names to prefixes: router = APIRouter(prefix="/auth")
+    router_prefixes: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if isinstance(node.value, ast.Call):
+                func_name = ""
+                if isinstance(node.value.func, ast.Name):
+                    func_name = node.value.func.id
+                elif isinstance(node.value.func, ast.Attribute):
+                    func_name = node.value.func.attr
+                if func_name in ("APIRouter", "Blueprint"):
+                    prefix = ""
+                    for kw in node.value.keywords:
+                        if kw.arg in ("prefix", "url_prefix") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            prefix = kw.value.value
+                    if prefix:
+                        for name in target_names:
+                            router_prefixes[name] = prefix
+
+    # Find functions decorated with route definitions
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute):
+                    continue
+                caller_obj = dec.func.value
+                caller_name = caller_obj.id if isinstance(caller_obj, ast.Name) else ""
+                method_attr = dec.func.attr.lower()
+
+                path_val = None
+                if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                    path_val = dec.args[0].value
+                if not path_val:
+                    for kw in dec.keywords:
+                        if kw.arg in ("path", "rule") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            path_val = kw.value.value
+
+                if not path_val or not isinstance(path_val, str) or not path_val.startswith("/"):
+                    continue
+
+                prefix = router_prefixes.get(caller_name, "")
+                if prefix:
+                    p_clean = prefix.rstrip("/")
+                    r_clean = path_val.lstrip("/")
+                    full_path = f"{p_clean}/{r_clean}" if p_clean else f"/{r_clean}"
+                    if not full_path.startswith("/"):
+                        full_path = "/" + full_path
+                else:
+                    full_path = path_val
+
+                methods: set[str] = set()
+                if method_attr in ("get", "post", "put", "delete", "patch", "options", "head"):
+                    methods.add(method_attr.upper())
+                elif method_attr == "route":
+                    for kw in dec.keywords:
+                        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                            for elt in kw.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    methods.add(elt.value.upper())
+                    if not methods:
+                        methods.add("GET")
+                else:
+                    continue
+
+                norm_p = str(full_path).strip().split("?")[0].split("#")[0].rstrip("/")
+                if not norm_p.startswith("/"):
+                    norm_p = "/" + norm_p
+                routes.append({
+                    "path": norm_p,
+                    "methods": methods,
+                    "file": rel_f,
+                    "raw_route": full_path,
+                })
+
+    return routes
+
+
+def _detect_reverse_proxies_and_orchestration(workspace: Path) -> list[str]:
+    """Detect reverse proxy configs, bundler dev server proxies, and container topologies."""
+    detected: list[str] = []
+
+    # 1. Bundler dev server proxies
+    bundler_files = [
+        "vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.cjs",
+        "webpack.config.js", "webpack.config.ts", "vue.config.js",
+        "setupProxy.js", "setupProxy.ts", "next.config.js", "next.config.mjs", "nuxt.config.ts",
+    ]
+    for b_name in bundler_files:
+        b_path = workspace / b_name
+        if b_path.is_file():
+            try:
+                b_text = b_path.read_text(encoding="utf-8", errors="replace")
+                if any(k in b_text for k in ("proxy", "devServer", "rewrites")):
+                    detected.append(f"{b_name} (bundler proxy)")
+            except Exception:
+                pass
+
+    # 2. Reverse proxies (Nginx, Caddy, HAProxy)
+    proxy_names = ["nginx.conf", "Caddyfile", "haproxy.cfg"]
+    for p_name in proxy_names:
+        p_path = workspace / p_name
+        if p_path.is_file():
+            try:
+                p_text = p_path.read_text(encoding="utf-8", errors="replace")
+                if any(k in p_text for k in ("proxy_pass", "reverse_proxy", "backend", "location")):
+                    detected.append(f"{p_name} (reverse proxy)")
+            except Exception:
+                pass
+
+    for conf_dir in (workspace / "nginx", workspace / "conf.d"):
+        if conf_dir.is_dir():
+            for conf_f in conf_dir.glob("*.conf"):
+                try:
+                    c_text = conf_f.read_text(encoding="utf-8", errors="replace")
+                    if "proxy_pass" in c_text or "location" in c_text:
+                        rel = conf_f.relative_to(workspace).as_posix()
+                        detected.append(f"{rel} (reverse proxy)")
+                        break
+                except Exception:
+                    pass
+
+    # 3. Multi-container Compose & process managers
+    compose_names = ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml", "Procfile"]
+    for c_name in compose_names:
+        c_path = workspace / c_name
+        if c_path.is_file():
+            try:
+                c_text = c_path.read_text(encoding="utf-8", errors="replace")
+                if c_name == "Procfile":
+                    if any(proc in c_text for proc in ("web:", "api:", "server:")):
+                        detected.append(f"{c_name} (process manager)")
+                else:
+                    c_data = yaml.safe_load(c_text)
+                    if isinstance(c_data, dict) and isinstance(c_data.get("services"), dict) and len(c_data["services"]) >= 1:
+                        detected.append(f"{c_name} (container topology)")
+            except Exception:
+                pass
+
+    return detected
 
 
 def detect_build_requirement(workspace: Path) -> dict[str, Any] | None:
@@ -179,6 +353,46 @@ class IntegrationGate:
         blocker_details.extend(route_blockers)
         evidence_dict["routes"] = route_evidence
 
+        # 4b. Full-Stack Unified Entrypoint Integrity
+        entrypoint_check, entrypoint_issues, entrypoint_blockers, entrypoint_evidence = (
+            self._check_fullstack_entrypoint_integrity(route_evidence)
+        )
+        checks.append(entrypoint_check)
+        issues.extend(entrypoint_issues)
+        blocker_details.extend(entrypoint_blockers)
+        evidence_dict["entrypoint"] = entrypoint_evidence
+
+        # 4c. Strict Full-Stack Runtime Gates (manifest/deps, HTML/JS imports, HTTP boot probe)
+        from validators.harness.strict_runtime_gate import evaluate_strict_runtime_checks
+
+        strict_res = evaluate_strict_runtime_checks(self.workspace, state=state)
+        strict_mode = strict_res["mode"]
+        shadow_findings: list[dict[str, Any]] = list(strict_res["findings"])
+        for sc in strict_res["results"]:
+            if not sc.passed and strict_mode == "enforce":
+                issues.extend(sc.findings)
+                for msg in sc.findings:
+                    blocker_details.append({
+                        "finding": msg,
+                        "remediation": "Resolve manifest dependencies, missing imports/assets, and server boot errors before integration approval",
+                        "path": str((sc.evidence or {}).get("entrypoint") or "package.json"),
+                    })
+                checks.append(IntegrationCheck(
+                    name=sc.name,
+                    passed=False,
+                    status="failed",
+                    message=sc.message,
+                    evidence=dict(sc.evidence),
+                ))
+            else:
+                checks.append(IntegrationCheck(
+                    name=sc.name,
+                    passed=True,
+                    status="shadow_failed" if not sc.passed else sc.status,
+                    message=sc.message if sc.passed else f"[SHADOW] {sc.message}",
+                    evidence=dict(sc.evidence),
+                ))
+
         # 5. Anti-Fabrication Rule: LLM claim vs Deterministic reality
         op_res = (integration_op or {}).get("result") or {}
         llm_claimed_completed = str(op_res.get("status", "")).lower() == "completed"
@@ -211,6 +425,16 @@ class IntegrationGate:
         evidence_dict["passed"] = overall_passed
         evidence_dict["issues_count"] = len(issues)
         evidence_dict["skipped_checks"] = [c.to_dict() for c in checks if c.status == "skipped"]
+        evidence_dict["strict_gates_mode"] = strict_mode
+        if "test_execution_missing_returncode" in (evidence_dict.get("tests") or {}):
+            for mr in evidence_dict["tests"]["test_execution_missing_returncode"]:
+                shadow_findings.append({
+                    "check": "test_execution_missing_returncode",
+                    "mode": strict_mode,
+                    "message": f"Recorded test command '{mr}' lacked an explicit returncode/status",
+                    "evidence": {"command": mr},
+                })
+        evidence_dict["strict_shadow_findings"] = shadow_findings
 
         return IntegrationGateDecision(
             passed=overall_passed,
@@ -298,6 +522,13 @@ class IntegrationGate:
 
             wo_id = wo_data.get("id", wo_file.stem)
             if wo_id in excluded_ids:
+                continue
+
+            wo_status = str(wo_data.get("status") or "").upper()
+            if wo_status in ("CANCELLED", "SUPERSEDED"):
+                continue
+            # Active, pending, or uncompleted work orders have not finalized their deliverables yet
+            if wo_status in ("ACTIVE", "READY", "PENDING", "BLOCKED", "FAILED"):
                 continue
 
             # An amendment or reopen invalidated this work order's evidence;
@@ -557,7 +788,12 @@ class IntegrationGate:
             tokens = self._parse_command_tokens(cmd_str)
             tool_name = entry.get("tool") or entry.get("name")
             if self._is_test_command(tokens) or tool_name in ("run_tests", "pytest", "test"):
-                test_runs.append({"command": cmd_str or str(tool_name), "tokens": tokens, "returncode": rc})
+                test_runs.append({
+                    "command": cmd_str or str(tool_name),
+                    "tokens": tokens,
+                    "returncode": rc,
+                    "missing_returncode": not self._has_explicit_returncode(entry),
+                })
 
         rel_test_paths = [p.relative_to(self.workspace).as_posix() for p in unique_test_files]
 
@@ -591,10 +827,20 @@ class IntegrationGate:
             latest_runs[norm_key] = r
 
         evaluated_runs = list(latest_runs.values())
-        failed_runs = [r for r in evaluated_runs if r.get("returncode", 0) != 0]
+        from validators.harness.strict_runtime_gate import strict_gates_mode
+
+        strict_mode = strict_gates_mode()
+        missing_rc_cmds = [r.get("command") for r in evaluated_runs if r.get("missing_returncode")]
+        if missing_rc_cmds and strict_mode == "enforce":
+            failed_runs = [r for r in evaluated_runs if r.get("missing_returncode") or r.get("returncode", 0) != 0]
+        else:
+            failed_runs = [r for r in evaluated_runs if r.get("returncode", 0) != 0]
         if failed_runs:
             for r in failed_runs:
-                msg = f"Deterministic test failure: command '{r.get('command')}' failed with exit code {r.get('returncode')}"
+                if r.get("missing_returncode") and strict_mode == "enforce":
+                    msg = f"Deterministic test failure: command '{r.get('command')}' did not record an explicit exit code"
+                else:
+                    msg = f"Deterministic test failure: command '{r.get('command')}' failed with exit code {r.get('returncode')}"
                 issues.append(msg)
                 blockers.append({
                     "finding": msg,
@@ -614,17 +860,31 @@ class IntegrationGate:
                 {"test_files": rel_test_paths, "runs": evaluated_runs},
             )
 
+        test_ev = {"test_files": rel_test_paths, "runs": evaluated_runs}
+        if missing_rc_cmds:
+            test_ev["test_execution_missing_returncode"] = missing_rc_cmds
+        if missing_rc_cmds and state is not None:
+            shadow_list = list(getattr(state, "strict_gate_shadow_findings", []) or [])
+            for mr in missing_rc_cmds:
+                shadow_list.append({
+                    "check": "test_execution_missing_returncode",
+                    "mode": strict_mode,
+                    "message": f"Recorded test command '{mr}' lacked an explicit returncode/status",
+                    "evidence": {"command": mr},
+                })
+            state.strict_gate_shadow_findings = shadow_list[-50:]
+
         return (
             IntegrationCheck(
                 name="test_execution",
                 passed=True,
                 status="passed",
                 message=f"Recorded {len(evaluated_runs)} successful test execution(s) with exit code 0",
-                evidence={"test_files": rel_test_paths, "runs": evaluated_runs},
+                evidence=test_ev,
             ),
             [],
             [],
-            {"test_files": rel_test_paths, "runs": evaluated_runs},
+            test_ev,
         )
 
     def _check_build_execution_integrity(
@@ -935,6 +1195,8 @@ class IntegrationGate:
             wo_id = wo_data.get("id", wo_file.stem)
             if wo_id in skip_ids:
                 continue
+            if str(wo_data.get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                continue
             latest = history[-1] if isinstance(history[-1], dict) else {}
             build = latest.get("build")
             record = {
@@ -1041,9 +1303,19 @@ class IntegrationGate:
         for p in self.workspace.rglob("*.py"):
             if any(part in p.parts for part in (".git", ".sync", "__pycache__", "tests", "test", ".venv", "venv")):
                 continue
+            cached = _get_cached_route_analysis(p)
+            if cached and "backend_routes" in cached:
+                backend_routes.extend(cached["backend_routes"])
+                continue
             try:
                 text = p.read_text(encoding="utf-8", errors="replace")
                 rel_f = p.relative_to(self.workspace).as_posix()
+                file_routes: list[dict[str, Any]] = []
+
+                # AST extraction first (resolves APIRouter and Blueprint prefixes)
+                ast_routes = _extract_python_routes_ast(text, rel_f)
+                file_routes.extend(ast_routes)
+                seen_routes = {(r["path"], tuple(sorted(r["methods"]))) for r in ast_routes}
 
                 # Specific HTTP method decorators: @app.get('/path'), @router.post('/path')
                 method_matches = re.findall(
@@ -1052,12 +1324,14 @@ class IntegrationGate:
                     re.IGNORECASE,
                 )
                 for meth, path in method_matches:
-                    backend_routes.append({
-                        "path": self._normalize_route(path),
-                        "methods": {meth.upper()},
-                        "file": rel_f,
-                        "raw_route": path,
-                    })
+                    norm = self._normalize_route(path)
+                    if (norm, (meth.upper(),)) not in seen_routes:
+                        file_routes.append({
+                            "path": norm,
+                            "methods": {meth.upper()},
+                            "file": rel_f,
+                            "raw_route": path,
+                        })
 
                 # Flask @app.route('/path', methods=['GET', 'POST'])
                 route_matches = re.finditer(
@@ -1073,12 +1347,14 @@ class IntegrationGate:
                         found_methods = re.findall(r"""['"]([a-zA-Z]+)['"]""", meth_arg.group(1))
                         if found_methods:
                             methods = {m.upper() for m in found_methods}
-                    backend_routes.append({
-                        "path": self._normalize_route(path),
-                        "methods": methods,
-                        "file": rel_f,
-                        "raw_route": path,
-                    })
+                    norm = self._normalize_route(path)
+                    if (norm, tuple(sorted(methods))) not in seen_routes:
+                        file_routes.append({
+                            "path": norm,
+                            "methods": methods,
+                            "file": rel_f,
+                            "raw_route": path,
+                        })
 
                 # Flask-RESTful api.add_resource(ResourceClass, '/path')
                 restful_matches = re.findall(
@@ -1086,12 +1362,15 @@ class IntegrationGate:
                     text,
                 )
                 for path in restful_matches:
-                    backend_routes.append({
+                    file_routes.append({
                         "path": self._normalize_route(path),
                         "methods": {"*"},
                         "file": rel_f,
                         "raw_route": path,
                     })
+
+                _set_cached_route_analysis(p, {"backend_routes": file_routes})
+                backend_routes.extend(file_routes)
             except Exception:
                 pass
 
@@ -1099,9 +1378,14 @@ class IntegrationGate:
         for p in list(self.workspace.rglob("*.js")) + list(self.workspace.rglob("*.ts")):
             if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "public", "static", "dist")):
                 continue
+            cached = _get_cached_route_analysis(p)
+            if cached and "backend_routes" in cached:
+                backend_routes.extend(cached["backend_routes"])
+                continue
             try:
                 text = p.read_text(encoding="utf-8", errors="replace")
                 rel_f = p.relative_to(self.workspace).as_posix()
+                file_routes = []
 
                 # app.get('/path'), router.post('/path')
                 matches = re.findall(
@@ -1110,7 +1394,7 @@ class IntegrationGate:
                     re.IGNORECASE,
                 )
                 for meth, path in matches:
-                    backend_routes.append({
+                    file_routes.append({
                         "path": self._normalize_route(path),
                         "methods": {meth.upper()},
                         "file": rel_f,
@@ -1124,12 +1408,14 @@ class IntegrationGate:
                     re.IGNORECASE,
                 )
                 for _, path in wildcard_matches:
-                    backend_routes.append({
+                    file_routes.append({
                         "path": self._normalize_route(path),
                         "methods": {"*"},
                         "file": rel_f,
                         "raw_route": path,
                     })
+                _set_cached_route_analysis(p, {"backend_routes": file_routes})
+                backend_routes.extend(file_routes)
             except Exception:
                 pass
 
@@ -1139,18 +1425,23 @@ class IntegrationGate:
             for p in self.workspace.rglob(ext):
                 if any(part in p.parts for part in (".git", ".sync", "node_modules", "tests", "test", "__pycache__")):
                     continue
+                cached = _get_cached_route_analysis(p)
+                if cached and "frontend_calls" in cached:
+                    frontend_calls.extend(cached["frontend_calls"])
+                    continue
                 try:
                     text = p.read_text(encoding="utf-8", errors="replace")
                     rel_f = p.relative_to(self.workspace).as_posix()
+                    file_calls = []
 
                     # axios.get('/api/...'), axios.post('/api/...')
                     axios_meth = re.findall(
-                        r"""axios\.(get|post|put|delete|patch)\s*\(\s*['"`](/api/[^'"`?#\s]+)""",
+                        r"""axios\.(get|post|put|delete|patch)\s*\(\s*['"`](/api/[^'"`?#\s$]+)""",
                         text,
                         re.IGNORECASE,
                     )
                     for meth, path in axios_meth:
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth.upper(),
                             "file": rel_f,
@@ -1159,12 +1450,12 @@ class IntegrationGate:
 
                     # $.get('/api/...'), $.post('/api/...')
                     jq_meth = re.findall(
-                        r"""\$\.(get|post)\s*\(\s*['"`](/api/[^'"`?#\s]+)""",
+                        r"""\$\.(get|post)\s*\(\s*['"`](/api/[^'"`?#\s$]+)""",
                         text,
                         re.IGNORECASE,
                     )
                     for meth, path in jq_meth:
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth.upper(),
                             "file": rel_f,
@@ -1179,7 +1470,7 @@ class IntegrationGate:
                         m = re.search(r"""method\s*=\s*['"]([a-zA-Z]+)['"]""", attrs, re.IGNORECASE)
                         if m:
                             meth = m.group(1).upper()
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth,
                             "file": rel_f,
@@ -1188,7 +1479,7 @@ class IntegrationGate:
 
                     # fetch('/api/...', { method: 'POST' }) or fetch('/api/...')
                     for fetch_match in re.finditer(
-                        r"""fetch\s*\(\s*['"`](/api/[^'"`?#\s]+)['"`](?:\s*,\s*\{([^}]*)\})?""",
+                        r"""fetch\s*\(\s*['"`](/api/[^'"`?#\s$]+)['"`](?:\s*,\s*\{([^}]*)\})?""",
                         text,
                     ):
                         path = fetch_match.group(1)
@@ -1197,7 +1488,7 @@ class IntegrationGate:
                         m = re.search(r"""method\s*:\s*['"]([a-zA-Z]+)['"]""", opts, re.IGNORECASE)
                         if m:
                             meth = m.group(1).upper()
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": meth,
                             "file": rel_f,
@@ -1206,16 +1497,18 @@ class IntegrationGate:
 
                     # axios('/api/...') generic or $.ajax({url: '/api/...'})
                     generic_axios = re.findall(
-                        r"""axios\s*\(\s*['"`](/api/[^'"`?#\s]+)['"`]""",
+                        r"""axios\s*\(\s*['"`](/api/[^'"`?#\s$]+)['"`]""",
                         text,
                     )
                     for path in generic_axios:
-                        frontend_calls.append({
+                        file_calls.append({
                             "path": self._normalize_route(path),
                             "method": "*",
                             "file": rel_f,
                             "raw_endpoint": path,
                         })
+                    _set_cached_route_analysis(p, {"frontend_calls": file_calls})
+                    frontend_calls.extend(file_calls)
                 except Exception:
                     pass
 
@@ -1306,6 +1599,144 @@ class IntegrationGate:
                 "backend_routes": [f"{sorted(r['methods'])} {r['path']}" for r in backend_routes],
                 "matched_calls": [f"{c['method']} {c['raw_endpoint']}" for c in frontend_calls],
             },
+        )
+
+    def _check_fullstack_entrypoint_integrity(
+        self, route_evidence: dict[str, Any]
+    ) -> tuple[IntegrationCheck, list[str], list[dict[str, str]], dict[str, Any]]:
+        """Verify that multi-tier applications declaring frontend API calls provide a unified entrypoint or static mount."""
+        matched_calls = route_evidence.get("matched_calls") or []
+        frontend_calls = route_evidence.get("frontend_calls") or []
+        fe_calls = matched_calls or frontend_calls
+        backend_routes = route_evidence.get("backend_routes") or []
+
+        # If not a full-stack project with frontend calls to backend routes, skip
+        if not fe_calls or not backend_routes:
+            return (
+                IntegrationCheck(
+                    name="fullstack_entrypoint",
+                    passed=True,
+                    status="skipped",
+                    message="Not a multi-tier project requiring unified entrypoint hosting",
+                    reason="No cross-tier frontend-to-backend route pair detected",
+                ),
+                [],
+                [],
+                {"is_fullstack": False},
+            )
+
+        # Fast direct check: standard root and first-tier folder locations (O(1) checks, 0 tree walks)
+        entrypoint_names = {
+            "run_app.py", "run.py", "serve.py", "server.py", "app.py", "main.py", "api.py",
+            "server.js", "index.js", "app.js", "index.html", "Procfile", "docker-compose.yml",
+            "start.sh", "run.sh",
+        }
+        candidate_paths = [self.workspace / name for name in entrypoint_names] + [
+            self.workspace / sub / name
+            for sub in ("src", "backend", "frontend", "client", "ui", "app")
+            for name in entrypoint_names
+        ]
+        found_entrypoints = [
+            p.relative_to(self.workspace).as_posix()
+            for p in candidate_paths
+            if p.is_file()
+        ]
+
+        # Check package.json for start scripts
+        pkg_json = self.workspace / "package.json"
+        has_pkg_start = False
+        if pkg_json.is_file():
+            try:
+                pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
+                has_pkg_start = any(s in (pkg_data.get("scripts") or {}) for s in ("start", "dev", "serve"))
+            except Exception:
+                pass
+
+        has_static_mount = False
+        has_cors = False
+        server_files: list[str] = []
+
+        # Only walk the filesystem if an entrypoint wasn't directly found in standard locations
+        if not (found_entrypoints or has_pkg_start):
+            import os
+            skip_parts = {".git", ".sync", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
+            code_exts = {".py", ".js", ".ts"}
+            for root, dirs, files in os.walk(self.workspace):
+                dirs[:] = [d for d in dirs if d not in skip_parts and not d.startswith(".")]
+                root_path = Path(root)
+                for f in files:
+                    ext = "." + f.rsplit(".", 1)[-1].lower() if "." in f else ""
+                    if ext in code_exts:
+                        p = root_path / f
+                        if f in entrypoint_names:
+                            found_entrypoints.append(p.relative_to(self.workspace).as_posix())
+                        try:
+                            text = p.read_text(encoding="utf-8", errors="replace")
+                            rel_f = p.relative_to(self.workspace).as_posix()
+                            if any(pat in text for pat in ("StaticFiles", "mount(", "express.static", "send_from_directory", "sendFile")):
+                                has_static_mount = True
+                                server_files.append(rel_f)
+                            if any(pat in text for pat in ("CORSMiddleware", "allow_origins", "cors(", "CORS(", "flask_cors")):
+                                has_cors = True
+                        except Exception:
+                            pass
+
+        # Check reverse proxies (Nginx, Caddy, HAProxy), bundler dev server proxies, and container topologies
+        proxy_configs = _detect_reverse_proxies_and_orchestration(self.workspace)
+        if proxy_configs:
+            found_entrypoints.extend(proxy_configs)
+
+        has_entrypoint = bool(found_entrypoints or has_static_mount or has_pkg_start)
+
+        evidence = {
+            "is_fullstack": True,
+            "found_entrypoints": found_entrypoints,
+            "has_static_mount": has_static_mount,
+            "has_cors": has_cors,
+            "has_pkg_start": has_pkg_start,
+            "proxy_orchestrations": proxy_configs,
+            "mount_files": server_files,
+        }
+
+        issues: list[str] = []
+        blockers: list[dict[str, str]] = []
+
+        if not has_entrypoint:
+            msg = (
+                "Full-stack entrypoint missing: workspace contains frontend UI calls and backend API routes, "
+                "but lacks a unified application entrypoint (run_app.py, server.py, or static files mount). "
+                "Frontend relative API calls will fail when opened directly in a browser without hosting."
+            )
+            issues.append(msg)
+            blockers.append({
+                "finding": msg,
+                "remediation": "Provide a runnable entrypoint (e.g., run_app.py or server.py) that mounts frontend assets and serves backend API routes under a unified origin.",
+                "path": "run_app.py",
+            })
+            return (
+                IntegrationCheck(
+                    name="fullstack_entrypoint",
+                    passed=False,
+                    status="failed",
+                    message=msg,
+                    evidence=evidence,
+                ),
+                issues,
+                blockers,
+                evidence,
+            )
+
+        return (
+            IntegrationCheck(
+                name="fullstack_entrypoint",
+                passed=True,
+                status="passed",
+                message="Unified entrypoint or static file hosting verified for full-stack application",
+                evidence=evidence,
+            ),
+            [],
+            [],
+            evidence,
         )
 
     @staticmethod
@@ -1514,6 +1945,21 @@ class IntegrationGate:
             return False
 
         return False
+
+    @staticmethod
+    def _has_explicit_returncode(entry: dict[str, Any]) -> bool:
+        """Return True only if the audit entry carries an explicit exit code or terminal status."""
+        tool_name = entry.get("tool") or entry.get("name")
+        if "command" in entry or "CommandLine" in entry:
+            return "returncode" in entry or "exit_code" in entry
+        if tool_name in ("run_command", "bash", "execute_command"):
+            res = entry.get("result") or {}
+            return (
+                isinstance(res, dict) and ("returncode" in res or "exit_code" in res)
+            ) or "returncode" in entry or "exit_code" in entry
+        if tool_name in ("run_tests", "pytest", "test"):
+            return any(k in entry for k in ("returncode", "exit_code", "status", "passed", "failed"))
+        return "returncode" in entry or "exit_code" in entry
 
     @staticmethod
     def _extract_command_info(entry: dict[str, Any]) -> tuple[str, int]:

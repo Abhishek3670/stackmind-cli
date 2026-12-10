@@ -157,3 +157,113 @@ def test_sync_index_updates_deliverable_for_existing_orders(tmp_path: Path):
     order_0 = updated_index["orders"][0]
     assert "deliverable" in order_0
     assert order_0["deliverable"]["path"] == "src/calculator.py"
+
+
+def test_validate_work_order_deliverables_ignores_cancelled_orders(tmp_path: Path):
+    from cli.validate import _validate_work_order_deliverables, ValidationResult
+    sync_dir = tmp_path / ".sync"
+    sync_dir.mkdir(parents=True, exist_ok=True)
+    index_file = sync_dir / "work-orders" / "INDEX.yaml"
+    index_file.parent.mkdir(parents=True, exist_ok=True)
+    index_file.write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "orders": [
+                {
+                    "id": "WO-002",
+                    "type": "FEATURE",
+                    "title": "Deprecated frontend",
+                    "status": "CANCELLED",
+                    "priority": "P1",
+                    # No deliverable
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    result = ValidationResult()
+    _validate_work_order_deliverables(sync_dir, result)
+    assert not any("requires a deliverable field" in issue.message for issue in result.issues)
+
+
+def test_validate_work_order_deliverables_finds_deliverable_in_cancelled_dir(tmp_path: Path):
+    from cli.validate import _validate_work_order_deliverables, ValidationResult
+    sync_dir = tmp_path / ".sync"
+    cancelled_dir = sync_dir / "work-orders" / "CANCELLED"
+    cancelled_dir.mkdir(parents=True, exist_ok=True)
+    (cancelled_dir / "WO-002.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-002",
+            "type": "FEATURE",
+            "title": "Deprecated feature",
+            "status": "CANCELLED",
+            "deliverable": {
+                "type": "code",
+                "path": "public/index.html",
+                "description": "Cancelled markup",
+            },
+        }),
+        encoding="utf-8",
+    )
+    index_file = sync_dir / "work-orders" / "INDEX.yaml"
+    index_file.write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "orders": [
+                {
+                    "id": "WO-002",
+                    "type": "FEATURE",
+                    "title": "Deprecated feature",
+                    "status": "ACTIVE",  # Stale status in index
+                    # Missing deliverable in index, but present in CANCELLED/WO-002.yaml
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    result = ValidationResult()
+    _validate_work_order_deliverables(sync_dir, result)
+    assert not any("requires a deliverable field" in issue.message for issue in result.issues)
+
+
+def test_sync_index_reconciles_cancelled_orders_and_backfills_deliverables(tmp_path: Path):
+    sync_dir = tmp_path / ".sync"
+    cancelled_dir = sync_dir / "work-orders" / "CANCELLED"
+    cancelled_dir.mkdir(parents=True, exist_ok=True)
+    (cancelled_dir / "WO-002.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-002",
+            "type": "FEATURE",
+            "title": "Cancelled feature",
+            "status": "CANCELLED",
+            "deliverable": {
+                "type": "code",
+                "path": "public/index.html",
+                "description": "Original markup",
+            },
+        }),
+        encoding="utf-8",
+    )
+    index_file = sync_dir / "work-orders" / "INDEX.yaml"
+    index_file.write_text(
+        yaml.safe_dump({
+            "schema_version": 1,
+            "orders": [
+                {
+                    "id": "WO-002",
+                    "type": "FEATURE",
+                    "title": "Cancelled feature",
+                    "status": "ACTIVE",
+                    # No deliverable
+                }
+            ],
+            "next_id": 3,
+        }),
+        encoding="utf-8",
+    )
+    _ReconciliationMixin._sync_index_and_tree_yaml(tmp_path)
+    updated_index = yaml.safe_load(index_file.read_text(encoding="utf-8"))
+    order_0 = updated_index["orders"][0]
+    assert order_0["status"] == "CANCELLED"
+    assert "deliverable" in order_0
+    assert order_0["deliverable"]["path"] == "public/index.html"

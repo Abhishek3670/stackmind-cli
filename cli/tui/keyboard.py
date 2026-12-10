@@ -521,6 +521,8 @@ def _read_raw_key_windows(timeout: Optional[float] = None) -> Optional[str]:
         if seq:
             debug_parts.append(f"esc_seq={repr(seq)}")
             res = _parse_escape_sequence(seq)
+            if res in ("<MOUSE_IGNORE>",) or (isinstance(res, str) and res.startswith("<MOUSE_35_")):
+                res = None
         else:
             res = Key.ESCAPE
     elif ch == "^":
@@ -965,6 +967,8 @@ def _read_raw_key_posix(fd: int = 0, timeout: Optional[float] = None) -> Optiona
         if seq:
             debug_parts.append(f"seq={repr(seq)}")
             res = _parse_escape_sequence(seq)
+            if res in ("<MOUSE_IGNORE>",) or (isinstance(res, str) and res.startswith("<MOUSE_35_")):
+                res = None
         else:
             res = Key.ESCAPE
     else:
@@ -2297,27 +2301,6 @@ class RawLineEditor:
                     return
                 except Exception:
                     pass
-
-            cur_line_text = v_lines[c_line]
-            prefix = self.prompt_prefix if c_line == 0 else (
-                "\033[90m│\033[0m   " if "\033[" in self.prompt_prefix else "│   "
-            )
-            visible_prefix_len = len(_ANSI_STRIP_RE.sub("", prefix))
-            visible_right_len = len(_ANSI_STRIP_RE.sub("", self.right_border))
-            inner_available = max(0, clamped_width - visible_prefix_len - visible_right_len)
-            displayed = cur_line_text
-            self.displayed_cursor = c_col
-            spaces_count = max(0, inner_available - len(displayed))
-            line_out = f"\r{prefix}{displayed}{' ' * spaces_count}{self.right_border}"
-            target.write(line_out)
-            cursor_col = visible_prefix_len + c_col + 1
-            if c_row is not None:
-                target.write(f"\x1b[{c_row};{cursor_col}H")
-            else:
-                target.write(f"\x1b[{cursor_col}G")
-            self._update_bottom_border(target, cursor_col)
-            target.flush()
-            return
 
         if not getattr(self, "has_borders", False):
             line_out = f"\r{self.prompt_prefix}{buf_str}\x1b[K"

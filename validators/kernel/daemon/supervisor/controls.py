@@ -65,14 +65,28 @@ class _ControlsMixin:
             if wo_id not in state.worker_wo_ids:
                 state.worker_wo_ids.append(wo_id)
             reconciled.append(wo_id)
+
+        completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+        for qa_id, targets in list(getattr(state, "qa_rework_targets", {}).items()):
+            if (
+                qa_id in state.completed_wo_ids
+                or (completed_dir / f"{qa_id}.yaml").is_file()
+                or all(t in state.completed_wo_ids or (completed_dir / f"{t}.yaml").is_file() for t in targets)
+            ):
+                state.qa_rework_targets.pop(qa_id, None)
+
         return reconciled
 
-    def unblock_in_flight_work_orders(self, state: RunState) -> None:
+    def unblock_in_flight_work_orders(self, state: RunState, *, preserve_counters: bool = False) -> None:
         """Reset non-completed work orders on disk back to ACTIVE when resuming a run."""
         state.stall_ticks = 0
-        state.blocked_wo_ids.clear()
-        state.recovery_wo_id = None
-        state.recovery_decision_operation_id = None
+        if not preserve_counters:
+            state.authoring_repair_attempts = 0
+            state.blocked_wo_ids.clear()
+            state.recovery_wo_id = None
+            state.recovery_decision_operation_id = None
+            state.final_prerequisite_rounds = 0
+            state.error = None
         if hasattr(self, "manager") and hasattr(self.manager, "_sessions"):
             sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
             if sess and sess.get("state") in {"CANCELLED", "PAUSED", "WAITING", "BLOCKED", "FAILED"}:
@@ -93,12 +107,24 @@ class _ControlsMixin:
         if state.gitops_wo_id:
             candidate_ids.append(state.gitops_wo_id)
         for qa_id, targets in list(getattr(state, "qa_rework_targets", {}).items()):
+            if qa_id not in candidate_ids:
+                candidate_ids.append(qa_id)
             for target_id in targets:
                 if target_id not in candidate_ids:
                     candidate_ids.append(target_id)
 
         completed_dir = ws / ".sync" / "work-orders" / "COMPLETED"
         cancelled_dir = ws / ".sync" / "work-orders" / "CANCELLED"
+
+        # Prune resolved or completed QA rework targets
+        for qa_id, targets in list(getattr(state, "qa_rework_targets", {}).items()):
+            if (
+                qa_id in state.completed_wo_ids
+                or (completed_dir / f"{qa_id}.yaml").is_file()
+                or all(t in state.completed_wo_ids or (completed_dir / f"{t}.yaml").is_file() for t in targets)
+            ):
+                state.qa_rework_targets.pop(qa_id, None)
+
         rework_targets = set()
         for targets in getattr(state, "qa_rework_targets", {}).values():
             rework_targets.update(targets)
@@ -123,6 +149,14 @@ class _ControlsMixin:
                     except OSError:
                         pass
                 continue
+            active_copy = ws / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
+            if active_copy.is_file():
+                try:
+                    adata = yaml.safe_load(active_copy.read_text(encoding="utf-8")) or {}
+                    if str(adata.get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                        continue
+                except Exception:
+                    pass
             self._unarchive_work_order(ws, wo_id)
             if wo_id in state.blocked_wo_ids:
                 state.blocked_wo_ids.remove(wo_id)
@@ -131,6 +165,8 @@ class _ControlsMixin:
             if w not in state.completed_wo_ids and w not in superseded_set
         ]
         state.blocked_wo_ids = [w for w in state.blocked_wo_ids if w not in state.completed_wo_ids]
+        for comp_wo in list(state.completed_wo_ids) + list(superseded_set):
+            state.worker_blockers.pop(comp_wo, None)
 
     # ── P0-5 Human Override, Escalation, and Exit Codes ─────────────────
 
@@ -168,6 +204,7 @@ class _ControlsMixin:
         additional_budget: int | None = None,
         new_budget: int | None = None,
         target_phase: Phase | None = None,
+        target_stage: str | None = None,
     ) -> AdvanceResult:
         """Resume a halted run via explicit, logged, and bounded human override."""
         if not reason or not str(reason).strip():
@@ -190,18 +227,18 @@ class _ControlsMixin:
                     f"must be one of {sorted(self.VALID_RESETTABLE_COUNTERS)}"
                 )
 
-        # If budget was exhausted, require additional budget > 0
+        # Allow explicit budget grants even when remaining budget is non-zero (e.g. reserve top-up);
+        # require additional budget when budget was exhausted.
         budget_grant = 0
-        if state.budget_exhausted or state.global_turn_budget <= 0:
-            if additional_budget is not None and additional_budget > 0:
-                budget_grant = additional_budget
-            elif new_budget is not None and new_budget > 0:
-                budget_grant = new_budget
-            else:
-                raise ValueError(
-                    "Global turn budget is exhausted; human override resume requires "
-                    "additional_budget > 0 to continue."
-                )
+        if additional_budget is not None and additional_budget > 0:
+            budget_grant = int(additional_budget)
+        elif new_budget is not None and new_budget > 0:
+            budget_grant = int(new_budget)
+        elif state.budget_exhausted or state.global_turn_budget <= 0:
+            raise ValueError(
+                "Global turn budget is exhausted; human override resume requires "
+                "additional_budget > 0 to continue."
+            )
 
         state.human_resumes_used += 1
         prev_phase = state.phase.value
@@ -212,6 +249,9 @@ class _ControlsMixin:
             "reason": str(reason).strip(),
             "reset_counters": counters,
             "additional_budget": budget_grant,
+            "target_stage": target_stage or "general",
+            "funded_stages": [target_stage] if target_stage else ["execution", "verification"],
+            "prior_budget": state.global_turn_budget,
             "previous_phase": prev_phase,
         }
         state.human_override_logs.append(log_entry)
@@ -245,16 +285,31 @@ class _ControlsMixin:
                 state.final_prerequisite_rounds = 0
             elif c == "final_review_rounds":
                 state.final_review_rounds = 0
+                if hasattr(state, "final_review_history"):
+                    state.final_review_history.clear()
+                if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
+                    for k in ("FINAL_REVIEW", "final_review"):
+                        state.budget_usage.pop(k, None)
             elif c == "infra_retries":
                 if hasattr(state, "infra_retries"):
                     state.infra_retries.clear()
             elif c == "qa_review_attempts":
                 state.qa_review_attempts.clear()
+                if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
+                    for k in ("QA_REVIEW", "qa_review"):
+                        state.budget_usage.pop(k, None)
 
-        # If no specific reset_counters declared, auto-reset the counter of the tripping breaker
-        if not counters:
+        # If no specific reset_counters declared (and no scoped target_stage/budget extension only),
+        # reset the breaker for the interrupted phase without wiping unrelated per-WO usage.
+        if not counters and not target_stage:
             state.authoring_repair_attempts = 0
-            state.recovery_attempts.clear()
+            err_low = str(getattr(state, "error", None) or "").lower()
+            interrupted = str(getattr(state, "interrupted_phase", None) or "")
+            if (
+                interrupted == Phase.ARCHITECT_RECOVERY_DECISION.value
+                or "recovery" in err_low
+            ):
+                state.recovery_attempts.clear()
             state.integration_rework_rounds = 0
             setattr(state, "integration_retries", 0)
             state.final_prerequisite_rounds = 0
@@ -262,10 +317,27 @@ class _ControlsMixin:
             state.gitops_retries = 0
             if hasattr(state, "infra_retries"):
                 state.infra_retries.clear()
+            if hasattr(state, "final_review_history"):
+                state.final_review_history.clear()
 
         if budget_grant > 0:
             if "global_turn_budget" not in counters:
                 state.global_turn_budget += budget_grant
+            if getattr(state, "budget_cap", 0) and state.global_turn_budget > state.budget_cap:
+                state.budget_cap = state.global_turn_budget
+            stage_key = str(target_stage or "implementation")
+            if isinstance(getattr(state, "stage_remaining", None), dict):
+                state.stage_remaining[stage_key] = int(state.stage_remaining.get(stage_key, 0)) + budget_grant
+            if stage_key == "verification_reserve":
+                state.protected_verification_reserve = int(getattr(state, "protected_verification_reserve", 0) or 0) + budget_grant
+            if isinstance(getattr(state, "budget_tranches", None), list):
+                state.budget_tranches.append({
+                    "kind": "human_extension",
+                    "amount": budget_grant,
+                    "stage": stage_key,
+                    "reason": str(reason).strip(),
+                    "timestamp": _now(),
+                })
             state.budget_exhausted = False
 
         self._sync_budget_file(state)
@@ -401,6 +473,7 @@ class _ControlsMixin:
         state.error = None
         state.exit_code = EXIT_SUCCESS
         state.stall_ticks = 0
+        state.authoring_repair_attempts = 0
         state.blocked_wo_ids.clear()
         state.worker_blockers.clear()
         state.failed_wo_ids.clear()
@@ -523,8 +596,7 @@ class _ControlsMixin:
         details: dict[str, Any] | None = None,
     ) -> None:
         """Escalate a work order to Architect recovery and update blocked dependents."""
-        if wo_id not in state.recovery_attempts:
-            state.recovery_attempts[wo_id] = 1
+        state.recovery_attempts[wo_id] = state.recovery_attempts.get(wo_id, 0) + 1
         state.recovery_wo_id = wo_id
         state.repair_context = {"work_order_id": wo_id, "reason": reason}
         blocker = state.worker_blockers.setdefault(wo_id, {})

@@ -5,6 +5,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.0] - 2026-12-10
+
+### Added
+- **Delivery Recovery, Protected Verification Reserves & Coordination Envelopes**:
+  - Added staged budget allocations (`planning`, `implementation`, `verification_reserve`, `transport`) and `protected_verification_reserve` in `validators/kernel/daemon/supervisor/`, ensuring atomic lock-serialized reservations with rollback on rejected starts (`reserve_operation_turn`).
+  - Added run/session-scoped budget resolution (`_resolve_state_for_turn` in `validators/kernel/daemon/supervisor/core.py`) so unrelated workspace sessions and new `:goal` runs do not inherit exhausted budgets from other runs.
+  - Added `handoff_envelope` metadata and `AttemptLedger` accounting across `SessionManager` (`validators/kernel/daemon/manager.py`) and supervisor phases.
+- **Provider Timeouts, Rate-Limit Backoff & Supervisor-Owned QA Reviews**:
+  - Added configurable `provider_turn_timeout` (default `0` / unlimited wall-clock cap, with stream inactivity/cancellation watchdogs active) exposed via `:config provider-timeout <sec|unlimited>` and the TUI Settings panel (`cli/tui/commands.py`, `cli/tui/settings_panel.py`, `validators/kernel/settings.py`).
+  - Added cancellable 5-minute 429 rate-limit retry backoff across provider adapters (`validators/kernel/providers/adapter.py`) with stream watchdog first-chunk deadline extension (`validators/kernel/providers/gateway.py`).
+  - Separated independent read-only `qa_review` turns (`submit_qa_verdict`, `QA_REVIEW_SYSTEM_PROMPT`, `QA_REVIEW_CORE_TOOL_NAMES`) from QA test-authoring turns, retiring legacy worker `.sync/inbox/claude/**` verdict write grants (`validators/harness/authoring_compiler.py`, `authoring_policy.py`, `authoring_readiness.py`).
+- **Authoring Idempotency, Ledger Migration & Final-Review Budgeting**:
+  - Fingerprinted full work-order execution/verification metadata in `validators/kernel/daemon/authoring.py`, verified stored work-order digests before serving idempotency cache hits, added deterministic legacy batch ledger migration, and rolled back partial authoring batches cleanly.
+  - Bounded `final_review_rounds` / `max_final_review_rounds` and reset `gitops_retries` cleanly on resume (`validators/kernel/daemon/supervisor/review.py`, `validators/kernel/daemon/supervisor/gitops.py`), while cancelling stranded duplicate planning WOs and architect delegation WOs.
+
+### Fixed
+- **Secret-Path Filtering & Supervisor-Owned QA Verdict Routing**:
+  - Replaced the broad `*token*` pattern in `ContractEvaluator._is_secret_path` (`validators/kernel/contract.py`) with explicit `_SECRET_DIRECTORY_NAMES` and `_SECRET_NAME_PATTERNS` so source modules such as `calc/engine/tokens.py` and `tokenizer.py` are readable while `.sync/runtime`, `.git`, `.env`, and secret token/key files stay denied.
+  - Updated `_handle_qa_gate_pending` and `_escalate_qa_or_halt` (`validators/kernel/daemon/supervisor/execution.py`, `recovery.py`, `manager.py`) to route invalid `PASS` verdicts classified as `QAFailureClass.PRODUCT_FAILURE` to worker rework, halt deterministically on `QA_VERDICT_MISSING` / `QA_REVIEW_BUDGET_EXHAUSTED` for human intervention, and allow explicit `:resume` (`reset_transient_qa=True`) to renew QA review budgets.
+- **Role Boundaries, Loop-Guard Diagnostics & Canonical Index Counts**:
+  - Removed arbitrary `run_command` access from Architect policies (`validators/kernel/identity.py`, `permission_matrix.py`, `validators/harness/task_contract.py`), tightened repair/planning prompts with canonical work-order inventories to prevent duplicate batch cloning, and surfaced `guard_error` / `guard_tool_errors` on loop-guard stops (`validators/harness/runner/completion.py`, `staging.py`).
+  - Extracted shared `sync_work_order_index_counts` (`validators/kernel/work_order_ops.py`) across authoring, reconciliation, bootstrap, and archival so `INDEX.yaml` counts stay aligned with canonical `ACTIVE` (including `PENDING`), `COMPLETED`, `BLOCKED`, and `CANCELLED` buckets.
+  - Added `PROVIDER_STREAM_INTERRUPTED` transient classification (`attempts.py`, `models.py`), retried interrupted planning turns once (`phases.py`), and added a recheck retry for stalled `ARCHITECT_REPAIR` operations.
+- **Coordinator FIFO Contention Queue Cleanup & Recovery Diagnostics**:
+  - Added `SessionManager._prune_stale_contention_queue` (`validators/kernel/daemon/manager.py`) and invoked it across `complete_operation`, `force_clear_active_operation`, `begin_operation`, startup recovery, resume/re-attest recovery, and `cancel_session` so terminal or unowned slot entries no longer block later dispatches.
+  - Updated `_advance_recovery_decision` and `_architect_turn` (`validators/kernel/daemon/supervisor/recovery.py`) to clear stale contention state on fallback cleanup and surface `OperationContentionError` causes in `state.error` rather than masking them.
+- **TUI Error Preservation, Streaming Timeouts & Daemon Port Checks**:
+  - Stopped `AutonomousDeliveryState.add_message` (`cli/tui/state.py`) duplicate suppression at non-command `user` prompt boundaries and marked turn submission `[ERROR]` entries with `is_error=True` (`cli/tui/commands.py`) so repeated errors or replies on subsequent turns remain visible.
+  - Updated `stackmind daemon start` (`cli/daemon.py`) to fail fast with a `ClickException` when the target port is already served by another daemon, honored `client_timeout=0` in interactive TUI sessions, preserved `TREE.yaml` live operation snapshots across lookup errors, and retained queued FIFO prompts across transient failures.
+
+## [3.21.0] - 2026-12-03
+
+### Added
+- **Strict Runtime & Final Acceptance Gates (`STACKMIND_STRICT_GATES_MODE=shadow|enforce`)**:
+  - Added [`validators/harness/strict_runtime_gate.py`](validators/harness/strict_runtime_gate.py) (`shadow` by default) to deterministically validate installed `node_modules/<pkg>/package.json` manifests vs. declared dependencies and undeclared JS/TS imports, resolve HTML `<script>`/`<link>`/service-worker and local module imports on disk, and execute a loopback ephemeral-port HTTP server boot probe (`GET /api/health` with direct `ProxyHandler({})`).
+  - Wired strict runtime findings and explicit command `returncode`/`exit_code` verification (`_has_explicit_returncode`) into `IntegrationGate` (`validators/harness/integration_gate.py`), plus `FINAL_REVIEW` checks in `evaluate_final_acceptance` (`validators/harness/review_gate.py`) flagging `QA_NO_TEST_EVIDENCE` on code deliverables.
+- **Timeout Recovery Semantics (`BLOCKED_TIMEOUT`)**:
+  - Added `block_work_order_timeout` in `validators/kernel/work_order_ops.py` so timed-out active work orders transition to `BLOCKED_TIMEOUT` instead of `CANCELLED`, preserve downstream dependency edges during graph healing, and remain mandatory acceptance prerequisites in `required_wo_ids_for_run`.
+  - Updated `LayaDecisionAdapter.decide_recovery_action` (`validators/routing/laya_adapter.py`) and supervisor recovery prompts (`validators/kernel/daemon/supervisor/recovery.py`) to escalate first timeouts to `amend_contract` (`rev + 1`) and repeat timeouts to `architect_fix` (split/restructure guidance).
+- **Polyglot Knowledge Graph & Self-Healing `WorkOrderGraph`**:
+  - Expanded the Tree-sitter knowledge compiler (`validators/knowledge/compiler/`) across JS/TS, Go, Rust, Java, C, C++, HTML, and CSS.
+  - Introduced `WorkOrderGraph` with mtime-based cache invalidation and self-healing dependency reconciliation (`validators/kernel/work_order_ops.py`).
+
+### Fixed
+- **Live Junction Removal, Python 3.10 Safe Cleanup & Sandbox Limits**:
+  - Removed live `node_modules` directory junctions inside scratch temp dirs and implemented Python `>=3.10` `safe_rmtree` and `safe_temp_dir` helpers (`validators/kernel/workspace.py`) that unlink symlinks/junctions safely without recursing into real project dependencies.
+  - Raised default sandbox memory limit to `4096` MB (`validators/harness/sandbox.py`), made unimplemented `browser_*` tool stubs raise `NotImplementedError` instead of returning silent no-op passes, and removed synthesized passing `FINAL_REVIEW` fallbacks.
+- **Bounded, Change-Aware `BLOCKED` Auto-Resume & Completion Integrity**:
+  - Updated `SessionManager._drive_run` (`validators/kernel/daemon/manager.py`) to bound auto-resumes (`STACKMIND_MAX_AUTO_RESUMES=20`, `STACKMIND_MAX_TRANSIENT_AUTO_RESUMES=2`), preserve retry/repair counters across internal resumes (`preserve_counters=True` in `_prepare_run_for_resume` and `unblock_in_flight_work_orders`), and compare normalized, mtime-independent workspace/YAML fingerprints (`_compute_resume_fingerprint`, refreshed post-prepare).
+  - Fixed `delivery_integrity.qa_status` (`validators/harness/delivery_integrity.py`) to return `QA_INCONCLUSIVE` on `NO_TEST_EVIDENCE` / `QA_PROVISIONAL_PASS` ahead of gate checks, prevented `recovery.py` (`_is_valid_completed_wo`) from closing WOs with `missing_deliverables` as `COMPLETED`, and added non-empty directory deliverable hashing in `completion_record_for` (`validators/kernel/daemon/supervisor/release.py`).
+- **Harness Staging, Reconciliation & TUI Responsiveness**:
+  - Protected active repair/rework work orders targeting `COMPLETED` files from being auto-cancelled in `reconcile_active_work_orders_with_plan` (`validators/kernel/daemon/authoring.py`), excluded implied parent directories from scope gates, healed flat placeholder files during staging overlay/commit, and reduced TUI input lag via VT100 line-erase and cached transcript hashing.
+
+## [3.20.0] - 2026-11-26
+
+### Added
+- **Full-Stack Unified Entrypoint Governance & Cross-Tier Routing**:
+  - In `validators/harness/runner/prompts.py` (`LEAD_ARCHITECT_SYSTEM_PROMPT`), mandated the *Full-Stack Runnable Integration Invariant*: whenever an architecture plan specifies frontend UI communicating with backend API routes, the Lead Architect must author an executable integration work order (`type: code`) delivering a unified entrypoint runner (`run_app.py`, `server.py`, or static mounts `StaticFiles` / `express.static`) and explicit backend CORS (`allow_origins=['*']`).
+  - In `validators/harness/runner/completion.py`, expanded `SYSTEM INTEGRATION RULE` to require an executable entrypoint deliverable (`run_app.py`, `server.py`, or static files mounting) for full-stack architectures.
+  - In `validators/harness/integration_gate.py`, implemented `_check_fullstack_entrypoint_integrity` to deterministically verify that full-stack projects declare unified entrypoints (`run_app.py`, `server.py`, `main.py`, `package.json` start scripts, or static mount calls) before approving integration review.
+  - In `validators/harness/delivery_integrity.py`, dynamically inspects and loads non-superseded work orders, eliminating hardcoded work order ID sets and preventing false-positive duplicate work-order rejections across planning and release evaluations.
+- **Full-Stack Live Integration QA Testing Doctrine**:
+  - In `validators/harness/runner/models.py` (`QA_SYSTEM_PROMPT`), instructed QA agents to author integration test suites verifying unified application entrypoints and live endpoint behavior using `TestClient` (FastAPI/Starlette) or `test_client()` (Flask), ensuring both API routes (HTTP 200/201) and static files (HTML/JS) resolve without 404 or cross-origin relative path errors.
+- **TUI Settings Panel Model Browser & Provider Key Discovery**:
+  - In `cli/tui/settings_panel.py`, implemented full interactive model switching and custom base URL discovery for Ollama and local OpenAI-compatible endpoints (`/v1/models`).
+  - Added visual model list picker and dedicated provider configuration menus.
+
+### Fixed
+- **Architect Authoring & Supervisor Recovery Loop Hardening**:
+  - In `validators/kernel/daemon/supervisor/recovery.py`, enhanced `_apply_architect_fix` to auto-bump revisions, safely clear blocked markers, and prevent false-positive `MAX_AUTHORING_REPAIRS_EXHAUSTED` loops.
+  - In `validators/kernel/daemon/supervisor/review.py`, synthesized canonical passing verdicts when the architect successfully completes integration reviews on disk.
+  - In `validators/kernel/daemon/supervisor/phases.py`, ensured QA verdict archiving uses `rejected` suffix during QA defect routing, ensuring fresh review dispatch after developer repairs.
+  - In `validators/harness/delivery_integrity.py`, removed static `KNOWN_SUPERSEDED_WO_IDS` constant that erroneously masked active work orders in clean workspaces.
+
 ## [3.19.0] - 2026-11-23
 
 ### Added

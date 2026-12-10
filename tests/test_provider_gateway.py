@@ -495,6 +495,40 @@ def test_get_curated_tools_for_phase():
     assert "skill_mine" not in ollama_names
     assert "request_tools" in ollama_names
 
+    # Mandatory QA reviews need the canonical verdict tool on all backends.
+    for backend in ("ollama", "custom"):
+        qa_names = {
+            t.name
+            for t in get_curated_tools_for_phase("gemma", phase="qa_review", backend_id=backend)
+        }
+        assert "submit_qa_verdict" in qa_names
+        assert "run_tests" in qa_names
+        assert "write_file" not in qa_names
+        assert "run_command" not in qa_names
+        assert "request_tools" not in qa_names
+
+    worker_qa_names = {
+        t.name for t in get_curated_tools_for_phase("gemma", phase="implementation", backend_id="ollama")
+    }
+    assert "submit_qa_verdict" not in worker_qa_names
+    assert "run_tests" in worker_qa_names
+
+
+def test_qa_review_task_is_classified_separately_from_test_authoring() -> None:
+    from types import SimpleNamespace
+    from validators.harness.runner.completion import _is_qa_review_task
+
+    review = SimpleNamespace(kind="validation", title="Mandatory QA review for WO-001", body="")
+    test_authoring = SimpleNamespace(kind="implementation", title="Write unit tests", body="")
+    validation_work_order = SimpleNamespace(kind="validation", title="Verify the API integration", body="")
+    worker = SimpleNamespace(kind="validation", title="QA review", body="", is_qa_review=True)
+
+    assert _is_qa_review_task("gemma", review)
+    assert not _is_qa_review_task("gemma", test_authoring)
+    assert not _is_qa_review_task("gemma", validation_work_order)
+    assert _is_qa_review_task("gemma", worker)
+    assert not _is_qa_review_task("codex", worker)
+
 
 def test_request_tools_dynamic_activation(tmp_path):
     authoritative, workspace, tool_gw, journal, attempt, contract = _setup_test_gateway(tmp_path)
@@ -846,10 +880,109 @@ def test_openai_compatible_429_retry_success(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
 
     adapter = OpenAICompatibleAdapter(base_url="http://mock", api_key="test")
+    monkeypatch.setattr(adapter, "_wait_for_rate_limit_retry", lambda token=None: None)
     resp = adapter.complete([Message.user("Hello")])
 
     assert call_count == 2
     assert resp.message.content == "Success after 429"
+
+
+def test_openai_compatible_rate_limit_uses_five_minute_backoff(monkeypatch):
+    """A provider 429 waits five minutes once, then retries without hammering the provider."""
+    import io
+    import urllib.error
+    import urllib.request
+    from validators.kernel.providers.adapter import OpenAICompatibleAdapter
+    from validators.kernel.providers.models import Message
+
+    calls = 0
+    waits = []
+
+    class Fake429(urllib.error.HTTPError):
+        def __init__(self):
+            super().__init__("http://mock/chat/completions", 429, "Too Many Requests", {}, io.BytesIO(b"rate limited"))
+
+    class Fake200:
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": "retried"}, "finish_reason": "stop"}]}).encode()
+
+    def urlopen(req, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise Fake429()
+        return Fake200()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    adapter = OpenAICompatibleAdapter(base_url="http://mock", api_key="test")
+    monkeypatch.setattr(adapter, "_wait_for_rate_limit_retry", lambda token=None: waits.append(adapter.RATE_LIMIT_RETRY_DELAY_SECONDS))
+    response = adapter.complete([Message.user("retry")])
+    assert response.message.content == "retried"
+    assert calls == 2
+    assert waits == [300.0]
+
+
+def test_anthropic_transport_rate_limit_uses_five_minute_backoff(monkeypatch):
+    from validators.kernel.providers.adapter import AnthropicAdapter
+    from validators.kernel.providers.errors import RateLimitError
+    from validators.kernel.providers.models import Message
+
+    calls = 0
+    waits = []
+
+    def transport(payload, stream, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RateLimitError("too many requests", provider="anthropic")
+        return {"content": [{"type": "text", "text": "recovered"}]}
+
+    adapter = AnthropicAdapter(api_key="test", transport=transport)
+    monkeypatch.setattr(adapter, "_wait_for_rate_limit_retry", lambda token=None: waits.append(300.0))
+    response = adapter.complete([Message.user("retry")])
+    assert response.message.content == "recovered"
+    assert calls == 2
+    assert waits == [300.0]
+
+
+def test_provider_rate_limit_wait_is_cancellable():
+    from validators.kernel.providers.adapter import OpenAICompatibleAdapter
+    from validators.kernel.providers.errors import TimeoutError
+
+    class CancelledWait:
+        called_with = None
+
+        def wait(self, timeout):
+            self.called_with = timeout
+            return True
+
+    adapter = OpenAICompatibleAdapter()
+    token = CancelledWait()
+    with pytest.raises(TimeoutError, match="cancelled"):
+        adapter._wait_for_rate_limit_retry(token)
+    assert token.called_with == 300.0
+
+
+def test_stream_watchdog_extends_first_chunk_window_for_rate_limit_backoff():
+    """Intentional 429 cooldown must not be mistaken for a hung first token."""
+    import time
+    from validators.kernel.providers.gateway import _iter_stream_bounded
+
+    backoff_until = time.monotonic() + 0.2
+
+    def delayed_chunk():
+        time.sleep(0.05)
+        yield "provider recovered"
+
+    chunks = list(_iter_stream_bounded(
+        delayed_chunk(),
+        first_chunk_timeout=0.02,
+        idle_timeout=0.02,
+        deadline=time.monotonic() + 1,
+        rate_limit_backoff_until=lambda: backoff_until,
+        poll_interval=0.002,
+    ))
+    assert chunks == ["provider recovered"]
 
 
 

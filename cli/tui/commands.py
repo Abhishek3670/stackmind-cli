@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 import click
 from rich.text import Text
@@ -571,6 +572,16 @@ def get_status_str(
         if progress_total > 0:
             parts.append(f"Progress: {progress_done}/{progress_total} WOs completed")
 
+        # Budget summary from authoritative RunState
+        rem_b = int(getattr(state, "global_turn_budget", 0) or 0)
+        init_b = int(getattr(state, "initial_turn_budget", 0) or 0)
+        cap_b = int(getattr(state, "budget_cap", 0) or 0)
+        res_b = int(getattr(state, "protected_verification_reserve", 0) or 0)
+        if init_b > 0 or rem_b > 0:
+            cap_str = f", cap={cap_b}" if cap_b > 0 else ""
+            res_str = f", reserve={res_b}" if res_b > 0 else ""
+            parts.append(f"Budget: {rem_b}/{init_b} turns remaining{cap_str}{res_str}")
+
         # Plan approval state
         if state.phase in (ProjectPhase.AWAITING_APPROVAL, ProjectPhase.PLAN_PROPOSED):
             parts.append("Plan: awaiting approval")
@@ -625,6 +636,7 @@ def get_help_str() -> str:
         "  :roles            Interactive Agent Roles & Execution Backend bindings panel (preferred)\n"
         "  :rebind [r] [b]   [DEPRECATED] Rebind agent role to backend (use :roles instead)\n"
         "  :config           StackMind system settings, execution profiles, governance & policies\n"
+        "  :config provider-timeout <sec|unlimited> Set provider wall-clock turn deadline (default: unlimited)\n"
         "  :provider         Configure cloud and local LLM providers, API keys & endpoints (alias: :providers)\n"
         "  :providers        Alias for :provider\n"
         "  :wo               Display Work Orders table and progress\n"
@@ -2004,6 +2016,8 @@ def dispatch_delivery_command(
     *,
     client_timeout: float | None = None,
     live_manager: Any | None = None,
+    on_accepted: Any | None = None,
+    idempotency_key: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Dispatch interactive TUI commands, updating delivery state reactively."""
     effective_timeout = (
@@ -2543,6 +2557,41 @@ def dispatch_delivery_command(
                         output_str = f"[SUCCESS] Client turn timeout set to {t_val}s."
                     else:
                         output_str = f"Current client turn timeout: {getattr(settings_obj, 'client_timeout', 0)}s"
+                elif scmd in ("provider-timeout", "provider-turn-timeout", "turn-deadline"):
+                    if len(parts) >= 2:
+                        raw_timeout = parts[1].lower()
+                        if raw_timeout in {"unlimited", "off", "none", "0"}:
+                            t_val = 0
+                        elif raw_timeout.isdigit():
+                            t_val = int(raw_timeout)
+                        else:
+                            t_val = -1
+                        if t_val < 0:
+                            output_str = "[ERROR] Use :config provider-timeout <seconds|unlimited>. Seconds must be a non-negative integer."
+                        else:
+                            settings_obj.provider_turn_timeout = t_val
+                            save_settings(settings_obj, ws)
+                            state.provider_turn_timeout = t_val
+                            if client and hasattr(client, "settings_update"):
+                                try:
+                                    client.settings_update(
+                                        settings_obj.to_dict(),
+                                        workspace=str(ws) if ws else None,
+                                    )
+                                except Exception:
+                                    pass
+                            output_str = (
+                                "[SUCCESS] Provider turn deadline set to unlimited. Stream inactivity/cancellation safeguards remain active."
+                                if t_val == 0
+                                else f"[SUCCESS] Provider turn deadline set to {t_val}s."
+                            )
+                    else:
+                        t_val = int(getattr(settings_obj, "provider_turn_timeout", 0) or 0)
+                        output_str = (
+                            "Current provider turn deadline: unlimited (stream inactivity watchdog remains active)"
+                            if t_val == 0
+                            else f"Current provider turn deadline: {t_val}s"
+                        )
                 elif scmd in ("stream-idle-timeout", "stream_idle_timeout", "stream-timeout", "stream_timeout", "idle-timeout"):
                     if len(parts) >= 2 and parts[1].isdigit():
                         s_val = int(parts[1])
@@ -3629,21 +3678,30 @@ def dispatch_delivery_command(
             click.echo(pending_msg)
         return session, False
 
-    state.add_message("user", prompt_text)
-    # Redraw at prompt submission time; reuse is_tty from top of function
-    if is_tty:
-        redraw_full_screen(
-            session,
-            state,
-            clear=False,
-            include_composer=True,
-            composer_is_active=False,
-            composer_placeholder=placeholder,
-            composer_content="",
-            live_manager=live_manager,
-        )
+    if on_accepted is None:
+        state.add_message("user", prompt_text)
+        # Redraw at prompt submission time; reuse is_tty from top of function
+        if is_tty:
+            redraw_full_screen(
+                session,
+                state,
+                clear=False,
+                include_composer=True,
+                composer_is_active=False,
+                composer_placeholder=placeholder,
+                composer_content="",
+                live_manager=live_manager,
+            )
+        else:
+            click.echo(render_user_message_str(prompt_text))
     else:
-        click.echo(render_user_message_str(prompt_text))
+        recorded = getattr(state, "_queued_user_recorded", None)
+        if not isinstance(recorded, list):
+            recorded = []
+            state._queued_user_recorded = recorded
+        if not recorded or recorded[0] != normalized:
+            state.add_message("user", prompt_text)
+            recorded.insert(0, normalized)
     op_id = "turn"
 
     try:
@@ -3658,21 +3716,47 @@ def dispatch_delivery_command(
                 pass
 
         if active_op:
-            # Halt the in-flight/upcoming operation immediately so user's message executes
-            try:
-                if hasattr(client, "operation_cancel") and active_op != "turn":
-                    client.operation_cancel(active_op, cascade=True)
-                elif hasattr(client, "cancel"):
-                    client.cancel(session["session_id"])
-                elif hasattr(adapter, "command"):
-                    adapter.command(f":cancel {active_op}", session_id=session["session_id"])
-            except Exception:
-                pass
-            if active_op in state.operations:
-                state.operations[active_op].status = "CANCELLED"
-            session.pop("active_operation", None)
-            active_op = None
-            state.active_working_status = None
+            if on_accepted is not None:
+                # Retain the already-queued head item without duplicating it.
+                return session, False
+            # Queue non-command follow-ups FIFO instead of cancelling the active operation;
+            # explicit :cancel / :stop / Ctrl+C still abort immediately.
+            state.pending_user_queue.append(normalized)
+            recorded = getattr(state, "_queued_user_recorded", None)
+            if isinstance(recorded, list):
+                recorded.append(normalized)
+            pos = len(state.pending_user_queue)
+            state.composer_alert = f"Operation {active_op} active; queued follow-up #{pos}"
+            msg = (
+                f"⏳ Operation {active_op} is currently running in the background; "
+                f"follow-up queued (#{pos} in FIFO order)."
+            )
+            state.add_message("system", msg)
+            if live_manager is None:
+                click.echo(f"\n  \x1b[33m{msg}\x1b[0m\n")
+            return session, False
+
+        if on_accepted is None and getattr(state, "pending_user_queue", None):
+            # A previously retained FIFO head is waiting; append newer prompt at the tail
+            # and drain head-first so newer prompts can never bypass a failed queue head.
+            state.pending_user_queue.append(normalized)
+            recorded = getattr(state, "_queued_user_recorded", None)
+            if isinstance(recorded, list):
+                recorded.append(normalized)
+            pos = len(state.pending_user_queue)
+            msg = (
+                f"⏳ Retained follow-up at queue head; new prompt queued "
+                f"(#{pos} in FIFO order)."
+            )
+            state.add_message("system", msg)
+            return drain_pending_user_queue(
+                adapter,
+                client,
+                session,
+                state,
+                client_timeout=effective_timeout,
+                live_manager=live_manager,
+            )
 
         turn_kwargs: dict[str, Any] = {}
         if not is_goal and hasattr(state, "messages") and state.messages:
@@ -3693,7 +3777,11 @@ def dispatch_delivery_command(
                     c_hist.append({"role": m_role, "content": clean})
             if c_hist:
                 turn_kwargs["chat_history"] = c_hist[-12:]
+        if idempotency_key:
+            turn_kwargs["idempotency_key"] = idempotency_key
         result = adapter.command(normalized, session_id=session["session_id"], **turn_kwargs)
+        if on_accepted is not None:
+            on_accepted()
         op_id = result.get("operation_id", "turn") if isinstance(result, dict) else "turn"
         if is_goal:
             state.is_complete = False
@@ -3767,7 +3855,7 @@ def dispatch_delivery_command(
             )
         elif "budget" in err_str and "exhaust" in err_str:
             hint = "Global turn budget is exhausted. Run :resume to continue with additional budget."
-            state.add_message("system", f"[ERROR] Could not submit turn: {err}\nHint: {hint}")
+            state.add_message("system", f"[ERROR] Could not submit turn: {err}\nHint: {hint}", is_error=True)
             err_box = render_error_box_str(
                 f"Could not submit turn: {err}",
                 title="BUDGET EXHAUSTED",
@@ -3780,14 +3868,14 @@ def dispatch_delivery_command(
                 title="CONNECTION ERROR",
                 hint="Daemon connection was lost. Use :reconnect to restore connection.",
             )
-            state.add_message("system", f"[ERROR] Could not submit turn: {err}")
+            state.add_message("system", f"[ERROR] Could not submit turn: {err}", is_error=True)
         else:
             err_box = render_error_box_str(
                 f"Could not submit turn: {err}",
                 title="TURN SUBMISSION ERROR",
                 hint="An operation may already be in flight. Use :status, :cancel, or :reconnect.",
             )
-            state.add_message("system", f"[ERROR] Could not submit turn: {err}")
+            state.add_message("system", f"[ERROR] Could not submit turn: {err}", is_error=True)
         if is_tty:
             redraw_full_screen(
                 session,
@@ -3806,6 +3894,170 @@ def dispatch_delivery_command(
             live_manager.start(include_composer=False)
     restore_composer_focus(state)
     return session, False
+
+
+def _collect_session_operations(
+    client: Any,
+    session: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Collect recent operation records from session journal, operation.list, and operation.get."""
+    ops: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    sid = session.get("session_id")
+
+    def _add(rec: Any) -> None:
+        if isinstance(rec, Mapping) and rec.get("operation_id"):
+            oid = str(rec["operation_id"])
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                ops.append(dict(rec))
+
+    if hasattr(client, "operation_list") and sid:
+        try:
+            listed = client.operation_list(sid)
+            if isinstance(listed, list):
+                for rec in listed:
+                    _add(rec)
+        except Exception:
+            pass
+    cand_op = None
+    if hasattr(client, "get_session") and sid:
+        try:
+            fresh_s = client.get_session(sid)
+            if isinstance(fresh_s, Mapping):
+                journal = fresh_s.get("journal")
+                if isinstance(journal, list):
+                    for rec in journal:
+                        _add(rec)
+                cand_op = fresh_s.get("active_operation")
+        except Exception:
+            pass
+    if cand_op and str(cand_op) not in seen_ids and hasattr(client, "operation_get"):
+        try:
+            _add(client.operation_get(cand_op))
+        except Exception:
+            pass
+    return ops
+
+
+def _operation_matches_submission(
+    rec: Mapping[str, Any],
+    next_prompt: str,
+    clean_next: str,
+    sub_key: str,
+    pre_known_op_ids: set[str],
+    pre_active_op: Any,
+) -> bool:
+    """Return True if operation record matches the queued turn (including terminal completed turns)."""
+    op_id = str(rec.get("operation_id") or "")
+    if not op_id:
+        return False
+    op_status = str(rec.get("status") or "").upper()
+    if op_status in ("CANCELLED", "CANCELED"):
+        return False
+    meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+    if meta.get("idempotency_key") == sub_key:
+        return True
+    # Fall back to prompt matching only for new/active operations not present before dispatch.
+    if op_id in pre_known_op_ids and op_id == pre_active_op:
+        return False
+    if pre_known_op_ids and op_id in pre_known_op_ids:
+        return False
+    candidates = (
+        meta.get("prompt"),
+        meta.get("input"),
+        rec.get("prompt"),
+        rec.get("input"),
+    )
+    return any(isinstance(c, str) and c.strip() in (next_prompt.strip(), clean_next) for c in candidates)
+
+
+def drain_pending_user_queue(
+    adapter: StackMindTuiAdapter,
+    client: DaemonClient,
+    session: dict[str, Any],
+    state: AutonomousDeliveryState,
+    *,
+    client_timeout: float = 0.0,
+    live_manager: Any = None,
+) -> tuple[dict[str, Any], bool]:
+    """Dispatch the next FIFO queued user prompt once no operation is active.
+
+    Keeps the head element in ``state.pending_user_queue`` until the daemon
+    accepts the turn (including reconciling recent/terminal operations via
+    ``metadata.prompt`` and ``idempotency_key``), preventing double submits.
+    """
+    queue = getattr(state, "pending_user_queue", None)
+    if not queue or session.get("active_operation"):
+        return session, False
+    next_prompt = queue[0]
+    clean_next = next_prompt[8:].strip() if next_prompt.startswith(":prompt ") else next_prompt.strip()
+    head_key_pair = getattr(state, "_head_idempotency_key", None)
+    if isinstance(head_key_pair, tuple) and len(head_key_pair) == 2 and head_key_pair[0] == next_prompt:
+        sub_key = head_key_pair[1]
+    else:
+        sub_key = uuid4().hex[:12]
+        state._head_idempotency_key = (next_prompt, sub_key)
+
+    state._last_queue_drain_attempt_at = time.monotonic()
+    pre_active_op = session.get("active_operation")
+    pre_known_op_ids = {
+        str(op.get("operation_id")) for op in _collect_session_operations(client, session) if op.get("operation_id")
+    }
+    accepted = False
+
+    def _pop_accepted() -> None:
+        nonlocal accepted
+        if accepted:
+            return
+        accepted = True
+        if queue and queue[0] == next_prompt:
+            queue.pop(0)
+        recorded = getattr(state, "_queued_user_recorded", None)
+        if isinstance(recorded, list) and recorded and recorded[0] == next_prompt:
+            recorded.pop(0)
+        cur_pair = getattr(state, "_head_idempotency_key", None)
+        if isinstance(cur_pair, tuple) and cur_pair[0] == next_prompt:
+            state._head_idempotency_key = None
+
+    res_session, should_exit = dispatch_delivery_command(
+        adapter,
+        client,
+        session,
+        next_prompt,
+        state,
+        client_timeout=client_timeout,
+        live_manager=live_manager,
+        on_accepted=_pop_accepted,
+        idempotency_key=sub_key,
+    )
+    if not accepted and res_session.get("session_id"):
+        try:
+            for rec in reversed(_collect_session_operations(client, res_session)):
+                if _operation_matches_submission(rec, next_prompt, clean_next, sub_key, pre_known_op_ids, pre_active_op):
+                    _pop_accepted()
+                    cand_op = str(rec["operation_id"])
+                    op_status = str(rec.get("status") or "").upper()
+                    if op_status not in ("COMPLETED", "FAILED", "CANCELLED", "CANCELED", "BLOCKED"):
+                        res_session["active_operation"] = cand_op
+                        return _stream_turn_execution(
+                            adapter,
+                            client,
+                            res_session,
+                            state,
+                            op_id=cand_op,
+                            is_tty=bool(sys.stdin.isatty() and sys.stdout.isatty()),
+                            live_manager=live_manager,
+                        )
+                    res_session["active_operation"] = None
+                    break
+        except Exception:
+            pass
+    if not accepted and queue:
+        state.composer_alert = (
+            f"Retained queued prompt (1/{len(queue)}): dispatch failed — will retry automatically"
+        )
+    return res_session, should_exit
 
 
 # Legacy dispatch adapter wrapper for backward compatibility with _dispatch_command

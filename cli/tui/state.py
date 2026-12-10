@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -114,6 +115,34 @@ class OperationNode:
     children: list[str] = field(default_factory=list)
     model: str | None = None
     error: str | None = None
+    started_at: float = field(default_factory=time.monotonic)
+
+
+def _monotonic_from_started_at(started_at: Any) -> float:
+    """Translate an ISO timestamp or epoch timestamp into monotonic clock base."""
+    now_mono = time.monotonic()
+    if started_at is None or started_at == "":
+        return now_mono
+    try:
+        if isinstance(started_at, (int, float)):
+            val = float(started_at)
+            # Heuristic: epoch timestamps exceed 1e9; smaller values are treated as monotonic offsets.
+            if val > 1_000_000_000:
+                age = max(0.0, time.time() - val)
+                return now_mono - age
+            return val
+        raw = str(started_at).strip()
+        if not raw:
+            return now_mono
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        age = max(0.0, datetime.datetime.now(datetime.timezone.utc).timestamp() - dt.timestamp())
+        return now_mono - age
+    except Exception:
+        return now_mono
 
 
 @dataclass
@@ -599,6 +628,10 @@ class AutonomousDeliveryState:
         )
         self.composer_buffer: str = ""
         self.composer_alert: str | None = None
+        self.pending_user_queue: list[str] = []
+        self._queued_user_recorded: list[str] = []
+        self._head_idempotency_key: tuple[str, str] | None = None
+        self._last_queue_drain_attempt_at: float = 0.0
         self.is_typing: bool = False
         self.focus_target: str = "composer"
         self.scroll_focus: str = "conversation"
@@ -1108,13 +1141,21 @@ class AutonomousDeliveryState:
         key = (role, clean)
         self._finalize_last_thinking_segment()
 
-        # Suppress duplicate messages (check immediate last message or recent assistant/system window)
+        # Suppress duplicate messages within the same turn (stop at a non-command user prompt
+        # so repeated errors or identical replies on subsequent turns are never dropped).
         search_window = (
             reversed(self.messages[-8:])
             if (role in ("assistant", "system") and not is_command)
             else ([self.messages[-1]] if self.messages else [])
         )
         for prev_msg in search_window:
+            if (
+                role in ("assistant", "system")
+                and not is_command
+                and prev_msg.role == "user"
+                and not getattr(prev_msg, "is_command", False)
+            ):
+                break
             if prev_msg.role == role and prev_msg.content.strip() == clean:
                 if actions is not None:
                     prev_msg.actions = actions
@@ -1603,17 +1644,28 @@ class AutonomousDeliveryState:
                 op_id = entry.get("operation_id")
                 if op_id:
                     status = entry.get("status", "RUNNING")
+                    raw_started = entry.get("started_at") or entry.get("created_at")
                     if op_id not in self.operations:
                         role = entry.get("role") or self._infer_role_from_op(entry.get("operation", ""))
                         backend = entry.get("backend") or "Codex"
                         parent_id = entry.get("parent_operation_id")
-                        node = OperationNode(op_id, entry.get("operation", role), role=role, backend=backend, status=status, parent_id=parent_id)
+                        node = OperationNode(
+                            op_id,
+                            entry.get("operation", role),
+                            role=role,
+                            backend=backend,
+                            status=status,
+                            parent_id=parent_id,
+                            started_at=_monotonic_from_started_at(raw_started),
+                        )
                         self.operations[op_id] = node
                         if parent_id and parent_id in self.operations:
                             if op_id not in self.operations[parent_id].children:
                                 self.operations[parent_id].children.append(op_id)
                     else:
                         self.operations[op_id].status = status
+                        if raw_started:
+                            self.operations[op_id].started_at = _monotonic_from_started_at(raw_started)
         active_op = session.get("active_operation")
         if not active_op and "op-root" in self.operations:
             self.operations.pop("op-root", None)
@@ -2045,14 +2097,23 @@ class AutonomousDeliveryState:
 
     def get_current_operation(self) -> dict[str, Any] | None:
         """Return the currently active running operation, or None if idle (§6, §7)."""
+        last_step: str | None = None
+        if self.activity_log:
+            last_entry = self.activity_log[-1]
+            target_part = f" {last_entry.target}" if last_entry.target else ""
+            last_step = f"{last_entry.role}: {last_entry.action}{target_part}".strip()
         for op in reversed(list(self.operations.values())):
             if str(op.status).upper() in {"RUNNING", "ACTIVE"}:
+                started = getattr(op, "started_at", None)
+                elapsed_s = max(0, int(time.monotonic() - started)) if isinstance(started, (int, float)) else None
                 return {
                     "name": op.name,
                     "operation_id": op.operation_id,
                     "role": op.role,
                     "backend": op.backend,
                     "status": op.status.lower(),
+                    "elapsed_seconds": elapsed_s,
+                    "last_completed_step": last_step,
                 }
         return None
 
@@ -2132,7 +2193,22 @@ class AutonomousDeliveryState:
                         parent_id = a.get("parent_operation_id") or a.get("parentOperationId") or "op-root"
                         backend = a.get("backend", "Codex")
                         status = a.get("status", "RUNNING")
-                        node = OperationNode(op_id, normalized, role=normalized, backend=backend, status=status, parent_id=parent_id)
+                        raw_started = a.get("started_at") or a.get("created_at")
+                        existing_op = self.operations.get(op_id)
+                        started_mono = (
+                            _monotonic_from_started_at(raw_started)
+                            if raw_started
+                            else (existing_op.started_at if existing_op is not None else time.monotonic())
+                        )
+                        node = OperationNode(
+                            op_id,
+                            normalized,
+                            role=normalized,
+                            backend=backend,
+                            status=status,
+                            parent_id=parent_id,
+                            started_at=started_mono,
+                        )
                         self.operations[op_id] = node
                         if parent_id in self.operations and op_id not in self.operations[parent_id].children:
                             self.operations[parent_id].children.append(op_id)
@@ -2359,7 +2435,15 @@ class AutonomousDeliveryState:
             )
 
             # Update tree
-            node = OperationNode(op_id, normalized_role, role=normalized_role, backend=backend, status="RUNNING", parent_id=parent_id)
+            node = OperationNode(
+                op_id,
+                normalized_role,
+                role=normalized_role,
+                backend=backend,
+                status="RUNNING",
+                parent_id=parent_id,
+                started_at=_monotonic_from_started_at(payload.get("started_at") or payload.get("timestamp")),
+            )
             self.operations[op_id] = node
             if parent_id in self.operations and op_id not in self.operations[parent_id].children:
                 self.operations[parent_id].children.append(op_id)
@@ -2380,7 +2464,14 @@ class AutonomousDeliveryState:
             backend = payload.get("backend") or (self.roles[normalized_role].backend if normalized_role in self.roles else "Codex")
 
             # Update or register operation node
-            node = OperationNode(op_id, op_name or normalized_role, role=normalized_role, backend=backend, status="RUNNING")
+            node = OperationNode(
+                op_id,
+                op_name or normalized_role,
+                role=normalized_role,
+                backend=backend,
+                status="RUNNING",
+                started_at=_monotonic_from_started_at(payload.get("started_at") or payload.get("timestamp")),
+            )
             self.operations[op_id] = node
 
             if normalized_role in self.roles:
@@ -2718,6 +2809,9 @@ class AutonomousDeliveryState:
                     op.status = "COMPLETED"
             self.add_activity("StackMind", "delivered project complete handover")
             self.reconcile_roles_from_work_orders()
+            summary = payload.get("delivery_status_summary") or payload.get("summary")
+            if summary and isinstance(summary, str) and summary.strip():
+                self.add_message("assistant", summary.strip(), model="Lead Architect")
 
         elif name == "run.phase":
             phase_val = str(payload.get("phase", "")).upper()

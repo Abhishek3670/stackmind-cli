@@ -22,10 +22,17 @@ def augment_parsed_files(
 
     for parsed in parsed_files:
         for imported_local, imported_module in parsed.imports.items():
-            # Resolve root module name
-            root_mod = imported_module.split(".")[0]
-            if root_mod in module_to_parsed and root_mod != parsed.module_name:
-                import_graph[parsed.module_name].add(root_mod)
+            # Resolve full module, parent module (when symbol is appended), or root package
+            candidates = [imported_module]
+            if "." in imported_module:
+                candidates.append(imported_module.rsplit(".", 1)[0])
+                candidates.append(imported_module.split(".")[0])
+            target_mod = next((c for c in candidates if c in module_to_parsed and c != parsed.module_name), None)
+            if target_mod:
+                import_graph[parsed.module_name].add(target_mod)
+        for rel in parsed.relations:
+            if rel.relation == "IMPORTS" and rel.target_name in module_to_parsed and rel.target_name != parsed.module_name:
+                import_graph[parsed.module_name].add(rel.target_name)
 
     # Detect cycles using Tarjan's SCC algorithm
     cycles = _find_cycles(import_graph)

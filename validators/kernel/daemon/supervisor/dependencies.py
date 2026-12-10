@@ -857,16 +857,18 @@ def _completion_invalidation_reason(
         if isinstance(test_plan, list) and test_plan:
             return "completion deliverable_hashes is empty but mandatory test artifacts exist"
 
+    from .release import hash_deliverable_path
+
     for rel_path, recorded in sorted(recorded_hashes.items()):
         if not rel_path or not recorded:
             return f"completion contains malformed hash entry for '{rel_path}'"
         if not _HASH_RE.fullmatch(str(recorded)):
             return f"completion hash for '{rel_path}' is malformed"
-        resolved = _contained_file(root, str(rel_path))
-        if resolved is None:
-            return f"declared deliverable '{rel_path}' is missing or outside the workspace"
-        current = sha256_file(resolved)
+        current = hash_deliverable_path(Path(root), str(rel_path))
         if current is None:
+            resolved = _contained_file(root, str(rel_path))
+            if resolved is None and not (Path(root) / str(rel_path)).exists():
+                return f"declared deliverable '{rel_path}' is missing or outside the workspace"
             return f"declared deliverable '{rel_path}' is missing"
         if current != recorded:
             return (

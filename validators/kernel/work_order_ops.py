@@ -27,9 +27,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import posixpath
+import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -38,7 +41,10 @@ import yaml
 
 from validators.kernel.io import durable_write_text, durable_write_yaml
 
+logger = logging.getLogger("stackmind.work_order_ops")
+
 WORK_ORDER_BUCKETS = ("ACTIVE", "BLOCKED", "COMPLETED")
+ALL_WORK_ORDER_BUCKETS = ("ACTIVE", "BLOCKED", "COMPLETED", "CANCELLED")
 AUDIT_REL = Path(".sync") / "reports" / "work_order_amendments.jsonl"
 JOURNAL_REL = Path(".sync") / "runtime" / "work-order-ops"
 
@@ -847,6 +853,424 @@ def blocking_operation_for(root: Path, wo_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _parse_wo_index(wo_id: str | None) -> int | None:
+    if not wo_id:
+        return None
+    m = re.match(r"^WO-([0-9]+)$", str(wo_id).strip())
+    return int(m.group(1)) if m else None
+
+
+@dataclass
+class WorkOrderNode:
+    """A node in the WorkOrderGraph representing a single governed work order."""
+
+    wo_id: str
+    bucket: str  # "ACTIVE", "BLOCKED", "COMPLETED", "CANCELLED"
+    status: str
+    title: str = ""
+    role: str = ""
+    assigned_agents: list[str] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
+    dependents: list[str] = field(default_factory=list)
+    deliverable_path: str | None = None
+    deliverable_type: str | None = None
+    revision: int = 1
+    data: dict[str, Any] = field(default_factory=dict)
+    path: Path = field(default_factory=Path)
+
+    @property
+    def is_completed(self) -> bool:
+        return (
+            self.status.upper() == "COMPLETED"
+            or self.bucket == "COMPLETED"
+            or bool(self.data.get("completion"))
+        )
+
+    @property
+    def is_cancelled(self) -> bool:
+        return (
+            self.status.upper() in ("CANCELLED", "SUPERSEDED")
+            or self.bucket == "CANCELLED"
+            or bool(self.data.get("cancellation_reason"))
+        )
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.is_completed or self.is_cancelled or self.status.upper() in ("FAILED",)
+
+
+_WO_FILE_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+_GRAPH_CACHE: dict[str, tuple[tuple[tuple[str, int], ...], WorkOrderGraph]] = {}
+
+
+def _cached_load_yaml(path: Path) -> dict[str, Any] | None:
+    """Load YAML with mtime-based in-memory caching to eliminate redundant parsing."""
+    try:
+        p_str = str(path)
+        mtime = path.stat().st_mtime_ns
+        if p_str in _WO_FILE_CACHE:
+            cached_mtime, data = _WO_FILE_CACHE[p_str]
+            if cached_mtime == mtime:
+                return data
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _WO_FILE_CACHE[p_str] = (mtime, data)
+            return data
+    except Exception:
+        pass
+    return None
+
+
+class WorkOrderGraph:
+    """Authoritative in-memory DAG for work orders across all state buckets.
+
+    Provides topological traversal, dependency resolution, cycle detection,
+    and automatic self-healing (pruning dead dependencies, rewiring superseded ones,
+    and synchronizing INDEX.yaml / on-disk YAMLs).
+    """
+
+    def __init__(self, root: Path, nodes: dict[str, WorkOrderNode] | None = None):
+        self.root = Path(root).resolve()
+        self.nodes: dict[str, WorkOrderNode] = nodes or {}
+
+    def clone(self) -> WorkOrderGraph:
+        """Create a detached shallow clone of the graph and its nodes."""
+        new_nodes = {
+            wid: WorkOrderNode(
+                wo_id=n.wo_id,
+                bucket=n.bucket,
+                status=n.status,
+                title=n.title,
+                role=n.role,
+                assigned_agents=list(n.assigned_agents),
+                dependencies=list(n.dependencies),
+                dependents=list(n.dependents),
+                deliverable_path=n.deliverable_path,
+                deliverable_type=n.deliverable_type,
+                revision=n.revision,
+                data=dict(n.data),
+                path=n.path,
+            )
+            for wid, n in self.nodes.items()
+        }
+        return WorkOrderGraph(self.root, new_nodes)
+
+    @classmethod
+    def invalidate_cache(cls, root: Path | str | None = None) -> None:
+        """Clear cached graph and parsed YAML states for a workspace or globally."""
+        if root is not None:
+            ws_key = str(Path(root).resolve())
+            _GRAPH_CACHE.pop(ws_key, None)
+            keys = [k for k in _WO_FILE_CACHE if k.startswith(ws_key)]
+            for k in keys:
+                _WO_FILE_CACHE.pop(k, None)
+        else:
+            _GRAPH_CACHE.clear()
+            _WO_FILE_CACHE.clear()
+
+    @classmethod
+    def load(cls, root: Path | str, force_reload: bool = False) -> WorkOrderGraph:
+        """Scan all work order buckets (ACTIVE, BLOCKED, COMPLETED, CANCELLED) and build the graph.
+
+        Uses directory signature mtime caching to return immediate in-memory clones
+        when underlying YAML files have not changed.
+        """
+        ws = Path(root).resolve()
+        ws_key = str(ws)
+        buckets = ("ACTIVE", "BLOCKED", "COMPLETED", "CANCELLED")
+
+        sig_items: list[tuple[str, int]] = []
+        bucket_files: list[tuple[str, Path]] = []
+        for b in buckets:
+            b_dir = ws / ".sync" / "work-orders" / b
+            if b_dir.is_dir():
+                try:
+                    for f in sorted(b_dir.glob("*.yaml")):
+                        try:
+                            mtime = f.stat().st_mtime_ns
+                            sig_items.append((f"{b}/{f.name}", mtime))
+                            bucket_files.append((b, f))
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+
+        sig_tuple = tuple(sig_items)
+        if not force_reload and ws_key in _GRAPH_CACHE:
+            cached_sig, cached_graph = _GRAPH_CACHE[ws_key]
+            if cached_sig == sig_tuple:
+                return cached_graph.clone()
+
+        graph = cls(ws)
+        for b, f in bucket_files:
+            data = _cached_load_yaml(f)
+            if not isinstance(data, dict):
+                continue
+
+            wo_id = str(data.get("id") or f.stem).strip()
+            status = str(data.get("status") or b).strip().upper()
+            title = str(data.get("title") or "")
+            agents = [str(a).strip() for a in (data.get("assigned_agents") or []) if str(a).strip()]
+            role = str(agents[0]) if agents else ""
+
+            raw_deps = data.get("dependencies")
+            deps = [str(d).strip() for d in raw_deps if str(d).strip()] if isinstance(raw_deps, list) else []
+
+            # ponytail: compact deliverable spec extraction
+            deliv = data.get("deliverable") or (data.get("deliverables") or [None])[0]
+            deliv_path = deliv.get("path") if isinstance(deliv, dict) else None
+            deliv_type = deliv.get("type") if isinstance(deliv, dict) else None
+
+            try:
+                rev = int(data.get("revision", 1))
+            except (ValueError, TypeError):
+                rev = 1
+
+            # If already exists from higher-precedence bucket (e.g. COMPLETED vs ACTIVE), COMPLETED wins
+            if wo_id in graph.nodes:
+                existing = graph.nodes[wo_id]
+                if existing.bucket == "COMPLETED" and b != "COMPLETED":
+                    continue
+                if b != "COMPLETED" and existing.bucket == "ACTIVE" and b == "CANCELLED":
+                    continue
+
+            graph.nodes[wo_id] = WorkOrderNode(
+                wo_id=wo_id,
+                bucket=b,
+                status=status,
+                title=title,
+                role=role,
+                assigned_agents=agents,
+                dependencies=deps,
+                dependents=[],
+                deliverable_path=deliv_path,
+                deliverable_type=deliv_type,
+                revision=rev,
+                data=data,
+                path=f,
+            )
+
+        # Build dependents (out-edges)
+        for wo_id, node in graph.nodes.items():
+            for dep_id in node.dependencies:
+                if dep_id in graph.nodes and wo_id not in graph.nodes[dep_id].dependents:
+                    graph.nodes[dep_id].dependents.append(wo_id)
+
+        _GRAPH_CACHE[ws_key] = (sig_tuple, graph)
+        return graph.clone()
+
+    def ready_nodes(self) -> list[str]:
+        """Return active/blocked work orders whose dependencies are all completed."""
+        # ponytail: single-pass generator filtering ready nodes
+        return [
+            wo_id for wo_id, node in sorted(self.nodes.items())
+            if node.bucket in ("ACTIVE", "BLOCKED") and not node.is_terminal
+            and all(self.nodes.get(d) and self.nodes[d].is_completed for d in node.dependencies)
+        ]
+
+    def find_superseder(self, cancelled_id: str) -> str | None:
+        """Find the superseding work order if declared or discoverable."""
+        node = self.nodes.get(cancelled_id)
+        if not node:
+            return None
+        cand = str(node.data.get("superseded_by") or "").strip().upper()
+        if cand and cand in self.nodes:
+            return cand
+        reason = str(node.data.get("cancellation_reason") or node.data.get("error") or "")
+        m = re.search(r'(?:superseded|replaced)\s+by\s+(?:completed\s+)?(WO-\d+)', reason, re.I)
+        return m.group(1).upper() if m and m.group(1).upper() in self.nodes else None
+
+    def would_create_cycle(self, src: str, candidate: str) -> bool:
+        """Check if adding edge src -> candidate creates a cycle in current dependencies."""
+        if src == candidate:
+            return True
+        visited = set()
+        q = [candidate]
+        while q:
+            curr = q.pop(0)
+            if curr == src:
+                return True
+            if curr in visited:
+                continue
+            visited.add(curr)
+            curr_node = self.nodes.get(curr)
+            if curr_node:
+                for d in curr_node.dependencies:
+                    if d not in visited:
+                        q.append(d)
+        return False
+
+    def heal(self) -> list[str]:
+        """Self-heal the graph:
+        1. Prune missing or cancelled dependencies from active/blocked nodes.
+        2. Rewire superseded dependencies to their replacements.
+        3. Eliminate self-dependencies and detected cycles.
+        4. Persist healed YAML files atomically.
+        5. Synchronize .sync/work-orders/INDEX.yaml if it exists.
+
+        Returns list of healed work order IDs.
+        """
+        healed_ids: list[str] = []
+
+        for wo_id, node in sorted(self.nodes.items()):
+            if node.bucket not in ("ACTIVE", "BLOCKED") or node.is_terminal:
+                continue
+
+            changed = False
+
+            # Sanitize amendments to strictly conform to work-order.schema.json
+            ALLOWED_AMENDMENT_KEYS = {"revision", "agent", "date", "reason", "changed_fields"}
+            if "amendments" in node.data and isinstance(node.data["amendments"], list):
+                for a in node.data["amendments"]:
+                    if isinstance(a, dict):
+                        if "timestamp" in a and "date" not in a:
+                            a["date"] = str(a.pop("timestamp"))[:10]
+                            changed = True
+                        for k in list(a.keys()):
+                            if k not in ALLOWED_AMENDMENT_KEYS:
+                                a.pop(k, None)
+                                changed = True
+
+            new_deps: list[str] = []
+            deps_changed = False
+            node_agents = [a.lower() for a in node.assigned_agents]
+            is_gitops = any(a in ("local-llm", "gitops") for a in node_agents)
+
+            for dep_id in node.dependencies:
+                dep_id = dep_id.strip()
+                if not dep_id:
+                    deps_changed = True
+                    continue
+
+                # 1. Self dependency
+                if dep_id == wo_id:
+                    deps_changed = True
+                    continue
+
+                # 2. Check if dependency exists in graph
+                dep_node = self.nodes.get(dep_id)
+                if not dep_node:
+                    # Missing entirely from all buckets -> unauthored reference,
+                    # not a cancelled node. Leave it for readiness gate to flag DEPENDENCY_MISSING.
+                    if dep_id not in new_deps:
+                        new_deps.append(dep_id)
+                    continue
+
+                # 3. Check if dependency is cancelled or superseded
+                if dep_node.is_cancelled:
+                    superseder = self.find_superseder(dep_id)
+                    if superseder and superseder != wo_id and superseder in self.nodes:
+                        # Rewire to superseder if not cyclical
+                        if not self.would_create_cycle(wo_id, superseder):
+                            if superseder not in new_deps:
+                                new_deps.append(superseder)
+                            deps_changed = True
+                            continue
+                    # No valid superseder -> prune cancelled dependency
+                    deps_changed = True
+                    continue
+
+                # 4. Inverted GitOps dependency: worker cannot depend on GitOps
+                dep_agents = [a.lower() for a in dep_node.assigned_agents]
+                is_dep_gitops = any(a in ("local-llm", "gitops") for a in dep_agents)
+                if not is_gitops and is_dep_gitops:
+                    deps_changed = True
+                    continue
+
+                if dep_id not in new_deps:
+                    new_deps.append(dep_id)
+                else:
+                    deps_changed = True
+
+            if deps_changed:
+                node.dependencies = new_deps
+                node.data["dependencies"] = new_deps
+                # Increment revision if healing modified work order dependencies
+                rev = node.revision
+                try:
+                    rev = int(node.data.get("revision", rev)) + 1
+                except (ValueError, TypeError):
+                    rev = rev + 1
+                node.revision = rev
+                node.data["revision"] = rev
+                amendments = node.data.setdefault("amendments", [])
+                if isinstance(amendments, list):
+                    amendments.append({
+                        "revision": rev,
+                        "reason": "Self-heal work order graph: pruned dead/cancelled dependencies",
+                        "date": utc_now()[:10],
+                    })
+                changed = True
+
+            if changed:
+                durable_write_yaml(node.path, node.data)
+                healed_ids.append(wo_id)
+
+        # ponytail: skip disk and index updates if graph is already clean
+        if not healed_ids:
+            return []
+
+        # Re-link dependents
+        for wo_id, node in self.nodes.items():
+            node.dependents = []
+        for wo_id, node in self.nodes.items():
+            for dep_id in node.dependencies:
+                if dep_id in self.nodes:
+                    if wo_id not in self.nodes[dep_id].dependents:
+                        self.nodes[dep_id].dependents.append(wo_id)
+
+        # Synchronize INDEX.yaml if it exists
+        index_path = self.root / ".sync" / "work-orders" / "INDEX.yaml"
+        if index_path.is_file():
+            try:
+                index_data = yaml.safe_load(index_path.read_text(encoding="utf-8"))
+                if isinstance(index_data, dict) and isinstance(index_data.get("orders"), list):
+                    for order in index_data["orders"]:
+                        if not isinstance(order, dict):
+                            continue
+                        o_id = str(order.get("id", ""))
+                        if o_id in self.nodes:
+                            n = self.nodes[o_id]
+                            order["status"] = n.status
+                            order["dependencies"] = list(n.dependencies)
+                    sync_work_order_index_counts(self.root, index_data)
+                    index_data["last_updated"] = utc_now()
+                    durable_write_yaml(index_path, index_data)
+            except Exception:
+                pass
+
+        if healed_ids:
+            WorkOrderGraph.invalidate_cache(self.root)
+
+        return healed_ids
+
+    def to_ascii_tree(self) -> str:
+        """Render an ASCII DAG hierarchy representation for agent turn prompts."""
+        lines = ["Work Order DAG:"]
+        sorted_nodes = sorted(
+            self.nodes.values(),
+            key=lambda n: (_parse_wo_index(n.wo_id) or 0, n.wo_id),
+        )
+        for idx, node in enumerate(sorted_nodes):
+            is_last = (idx == len(sorted_nodes) - 1)
+            prefix = "└── " if is_last else "├── "
+            deliv_info = f", deliv: {node.deliverable_path}" if node.deliverable_path else ""
+            agent_info = f", agent: {node.role}" if node.role else ""
+            status_tag = f"[{node.status}]".ljust(12)
+            lines.append(f"{prefix}{status_tag} {node.wo_id}: {node.title}{agent_info}{deliv_info}")
+            if node.dependencies:
+                dep_prefix = "    └── " if is_last else "│   └── "
+                lines.append(f"{dep_prefix}depends on: {', '.join(node.dependencies)}")
+        return "\n".join(lines)
+
+
+def heal_work_order_graph(root: Path | str) -> list[str]:
+    """Load, self-heal, and synchronize the work order graph for a workspace."""
+    ws = Path(root).resolve()
+    graph = WorkOrderGraph.load(ws)
+    return graph.heal()
+
+
 def cancel_work_order(
     root: Path,
     wo_id: str,
@@ -901,6 +1325,14 @@ def cancel_work_order(
         actor=actor,
         session_id=session_id,
     )
+
+    # Self-heal graph: prune cancelled wo_id from any dependent nodes
+    try:
+        WorkOrderGraph.invalidate_cache(root)
+        heal_work_order_graph(root)
+    except Exception:
+        pass
+
     return ref.path
 
 
@@ -955,31 +1387,449 @@ def cleanup_cancelled_operation(
     return result
 
 
+def block_work_order_timeout(
+    root: Path,
+    wo_id: str,
+    reason: str = "Turn timed out",
+    actor: str = "supervisor",
+    session_id: str | None = None,
+    op_id: str | None = None,
+) -> Path | None:
+    """Transition an active work order to timeout-tagged BLOCKED without cancelling or pruning dependencies."""
+    ref = load_work_order(root, wo_id)
+    if not ref:
+        return None
+    if str(ref.data.get("status", "")).upper() == "COMPLETED" or ref.path.parent.name == "COMPLETED":
+        return None
+    now_str = utc_now()
+    tagged_reason = reason if "BLOCKED_TIMEOUT" in str(reason).upper() else f"BLOCKED_TIMEOUT: {reason}"
+    data = dict(ref.data)
+    data["status"] = "BLOCKED"
+    data["blocked_reason"] = tagged_reason
+    data.pop("cancellation_reason", None)
+    data["updated"] = now_str
+    durable_write_yaml(ref.path, data)
+
+    index_path = Path(root) / ".sync" / "work-orders" / "INDEX.yaml"
+    if index_path.is_file():
+        try:
+            index_data = yaml.safe_load(index_path.read_text(encoding="utf-8"))
+            if isinstance(index_data, dict) and isinstance(index_data.get("orders"), list):
+                updated_any = False
+                for order in index_data["orders"]:
+                    if isinstance(order, dict) and order.get("id") == wo_id:
+                        order["status"] = "BLOCKED"
+                        updated_any = True
+                if updated_any:
+                    index_data["last_updated"] = now_str
+                    durable_write_yaml(index_path, index_data)
+        except Exception:
+            pass
+
+    append_audit(
+        root,
+        {
+            "action": "block_work_order_timeout",
+            "work_order": wo_id,
+            "status": "BLOCKED",
+            "reason": tagged_reason,
+            "op_id": op_id,
+        },
+        actor=actor,
+        session_id=session_id,
+    )
+    try:
+        WorkOrderGraph.invalidate_cache(root)
+    except Exception:
+        pass
+    return ref.path
+
+
+def normalize_deliverable_path(raw: Any) -> str:
+    """Normalize a deliverable path safely (resolving ./.. and applying host case rules)."""
+    text = str(raw or "").replace("\\", "/").strip()
+    if not text:
+        return ""
+    if text.startswith("/"):
+        text = text.lstrip("/")
+    norm = posixpath.normpath(text)
+    if norm in ("", "."):
+        return ""
+    return os.path.normcase(norm).replace("\\", "/")
+
+
+def deliverable_paths_overlap(left: Any, right: Any) -> bool:
+    """Return whether two deliverables share a file or directory subtree."""
+    a = normalize_deliverable_path(left)
+    b = normalize_deliverable_path(right)
+    return bool(a and b and (a == b or a.startswith(f"{b}/") or b.startswith(f"{a}/")))
+
+
+def _normalized_deliverables_for_data(data: dict[str, Any]) -> tuple[str, ...]:
+    paths: list[str] = []
+    deliv = data.get("deliverable")
+    if isinstance(deliv, dict) and deliv.get("path"):
+        p = normalize_deliverable_path(deliv["path"])
+        if p:
+            paths.append(p)
+    elif isinstance(deliv, str) and deliv.strip():
+        p = normalize_deliverable_path(deliv)
+        if p:
+            paths.append(p)
+    for extra in data.get("deliverables") or ():
+        raw_p = extra.get("path") if isinstance(extra, dict) else extra
+        if raw_p:
+            p = normalize_deliverable_path(raw_p)
+            if p and p not in paths:
+                paths.append(p)
+    return tuple(paths)
+
+
+@dataclass(frozen=True)
+class CanonicalWorkOrderRegistry:
+    """Canonical bucket snapshot enforcing single-owner identity across all buckets."""
+
+    records: dict[str, WorkOrderRef]
+    duplicates: dict[str, tuple[str, ...]]
+    bucket_counts: dict[str, int]
+    deliverable_owners: dict[str, tuple[str, ...]]
+    contracts: frozenset[str]
+    mismatches: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def all_ids(self) -> frozenset[str]:
+        return frozenset(self.records.keys())
+
+    @property
+    def active_ids(self) -> tuple[str, ...]:
+        return tuple(wid for wid, ref in self.records.items() if ref.bucket == "ACTIVE")
+
+    @property
+    def blocked_ids(self) -> tuple[str, ...]:
+        return tuple(wid for wid, ref in self.records.items() if ref.bucket == "BLOCKED")
+
+    @property
+    def completed_ids(self) -> tuple[str, ...]:
+        return tuple(wid for wid, ref in self.records.items() if ref.bucket == "COMPLETED")
+
+    @property
+    def cancelled_ids(self) -> tuple[str, ...]:
+        return tuple(wid for wid, ref in self.records.items() if ref.bucket == "CANCELLED")
+
+    def has_canonical_record(self, wo_id: str) -> bool:
+        return wo_id in self.records
+
+    def status_of(self, wo_id: str) -> str | None:
+        ref = self.records.get(wo_id)
+        return ref.bucket if ref is not None else None
+
+    def is_terminal(self, wo_id: str) -> bool:
+        return self.status_of(wo_id) in ("COMPLETED", "CANCELLED")
+
+    def is_dispatchable(self, wo_id: str) -> bool:
+        return (
+            self.status_of(wo_id) == "ACTIVE"
+            and wo_id in self.contracts
+            and wo_id not in self.duplicates
+            and wo_id not in self.mismatches
+        )
+
+
+def scan_canonical_work_orders(root: Path | str) -> CanonicalWorkOrderRegistry:
+    """Scan all four canonical buckets and contracts cleanly without masking duplicates."""
+    ws = Path(root)
+    wo_root = ws / ".sync" / "work-orders"
+    seen_paths: dict[str, list[tuple[str, Path, WorkOrderRef | None]]] = {}
+    bucket_counts = {b: 0 for b in ALL_WORK_ORDER_BUCKETS}
+    deliverable_map: dict[str, list[str]] = {}
+    mismatch_map: dict[str, list[str]] = {}
+
+    for bucket in ALL_WORK_ORDER_BUCKETS:
+        b_dir = wo_root / bucket
+        if not b_dir.is_dir():
+            continue
+        for wo_file in sorted(b_dir.glob("*.yaml")):
+            stem_id = wo_file.stem
+            wo_id = stem_id
+            bucket_counts[bucket] += 1
+            ref: WorkOrderRef | None = None
+            mismatched = False
+            try:
+                raw = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    raw_id_val = str(raw.get("id") or "").strip()
+                    if raw_id_val and raw_id_val != stem_id:
+                        mismatched = True
+                        mismatch_map.setdefault(stem_id, []).append(
+                            f"{bucket}:{wo_file} declares id={raw_id_val!r} != filename={stem_id!r}"
+                        )
+                    else:
+                        wo_id = raw_id_val or stem_id
+                        revision = raw.get("revision", 1)
+                        if not isinstance(revision, int) or revision < 1:
+                            revision = 1
+                        deps = tuple(str(d) for d in (raw.get("dependencies") or []) if d)
+                        ref = WorkOrderRef(
+                            wo_id=wo_id,
+                            bucket=bucket,
+                            revision=revision,
+                            dependencies=deps,
+                            data=dict(raw),
+                            path=wo_file,
+                        )
+                        if bucket in ("ACTIVE", "BLOCKED", "COMPLETED"):
+                            for dp in _normalized_deliverables_for_data(raw):
+                                deliverable_map.setdefault(dp, [])
+                                if wo_id not in deliverable_map[dp]:
+                                    deliverable_map[dp].append(wo_id)
+            except Exception as exc:
+                logger.warning("Failed to parse work order %s in %s: %s", wo_file, bucket, exc)
+            if not mismatched:
+                seen_paths.setdefault(wo_id, []).append((bucket, wo_file, ref))
+
+    records: dict[str, WorkOrderRef] = {}
+    duplicates: dict[str, tuple[str, ...]] = {}
+    for wo_id, entries in sorted(seen_paths.items()):
+        if len(entries) > 1:
+            duplicates[wo_id] = tuple(f"{b}:{p}" for b, p, _ in entries)
+        first_ref = next((r for _, _, r in entries if r is not None), None)
+        if first_ref is not None:
+            records[wo_id] = first_ref
+
+    contracts_dir = ws / ".sync" / "contracts"
+    contracts = frozenset(p.stem for p in contracts_dir.glob("*.yaml")) if contracts_dir.is_dir() else frozenset()
+
+    return CanonicalWorkOrderRegistry(
+        records=records,
+        duplicates=duplicates,
+        bucket_counts=bucket_counts,
+        deliverable_owners={k: tuple(v) for k, v in deliverable_map.items()},
+        contracts=contracts,
+        mismatches={k: tuple(v) for k, v in mismatch_map.items()},
+    )
+
+
+def sync_work_order_index_counts(root: Path | str, index_data: dict[str, Any]) -> dict[str, int]:
+    """Keep INDEX totals aligned with canonical bucket membership, including PENDING orders in ACTIVE."""
+    counts = scan_canonical_work_orders(root).bucket_counts
+    for field, bucket in (
+        ("total_active", "ACTIVE"),
+        ("total_blocked", "BLOCKED"),
+        ("total_completed", "COMPLETED"),
+        ("total_cancelled", "CANCELLED"),
+    ):
+        index_data[field] = counts[bucket]
+    return counts
+
+
+def reconcile_run_state_work_orders(ws: Path | str, state: Any) -> dict[str, Any]:
+    """Deterministically reconcile RunState IDs against canonical buckets before dispatch/recovery."""
+    root = Path(ws)
+    reg = scan_canonical_work_orders(root)
+    conflicts: list[str] = []
+    removed_orphans: list[str] = []
+    terminal_synced: list[str] = []
+
+    for dup_id, paths in sorted(reg.duplicates.items()):
+        conflicts.append(f"Duplicate work order {dup_id} across buckets: {', '.join(paths)}")
+    for stem_id, msgs in sorted(reg.mismatches.items()):
+        for msg in msgs:
+            conflicts.append(f"Work order filename/ID mismatch ({stem_id}): {msg}")
+
+    # Map which canonical ACTIVE/BLOCKED work orders depend on each ID
+    active_dependents: dict[str, list[str]] = {}
+    for wid, ref in reg.records.items():
+        if ref.bucket in ("ACTIVE", "BLOCKED"):
+            for dep in ref.dependencies:
+                active_dependents.setdefault(dep, []).append(wid)
+
+    worker_wo_ids = list(getattr(state, "worker_wo_ids", []) or [])
+    completed_wo_ids = list(getattr(state, "completed_wo_ids", []) or [])
+    blocked_wo_ids = list(getattr(state, "blocked_wo_ids", []) or [])
+    failed_wo_ids = list(getattr(state, "failed_wo_ids", []) or [])
+    superseded_wo_ids = list(getattr(state, "superseded_wo_ids", []) or [])
+    worker_blockers = getattr(state, "worker_blockers", None) or {}
+    dep_waits = getattr(state, "dependency_waits", None) or {}
+    qa_review_ops = getattr(state, "qa_review_operations", None) or {}
+    recovery_wo_id = getattr(state, "recovery_wo_id", None)
+    executing_wo_id = getattr(state, "executing_wo_id", None)
+
+    ownership_conflicts: list[str] = []
+    live_worker_ids = [
+        str(wid) for wid in worker_wo_ids
+        if str(wid) not in set(superseded_wo_ids)
+        and reg.status_of(str(wid)) in ("ACTIVE", "BLOCKED")
+        and str(wid) in reg.records
+    ]
+
+    def _depends_on(source_id: str, target_id: str) -> bool:
+        pending = list(reg.records[source_id].dependencies)
+        visited: set[str] = set()
+        while pending:
+            dep_id = pending.pop()
+            if dep_id == target_id:
+                return True
+            if dep_id not in visited:
+                visited.add(dep_id)
+                dep_ref = reg.records.get(dep_id)
+                if dep_ref is not None:
+                    pending.extend(dep_ref.dependencies)
+        return False
+
+    for index, left_id in enumerate(live_worker_ids):
+        left = reg.records[left_id]
+        left_paths = _normalized_deliverables_for_data(left.data)
+        for right_id in live_worker_ids[index + 1:]:
+            if _depends_on(left_id, right_id) or _depends_on(right_id, left_id):
+                continue
+            right = reg.records[right_id]
+            for left_path in left_paths:
+                for right_path in _normalized_deliverables_for_data(right.data):
+                    if deliverable_paths_overlap(left_path, right_path):
+                        msg = (
+                            f"Overlapping active deliverable ownership: {left_id} owns '{left_path}' and "
+                            f"{right_id} owns '{right_path}' without dependency ordering"
+                        )
+                        ownership_conflicts.append(msg)
+                        conflicts.append(msg)
+
+    known_state_ids = list(
+        dict.fromkeys(
+            [str(w) for w in worker_wo_ids + blocked_wo_ids + failed_wo_ids]
+            + [str(w) for w in completed_wo_ids]
+            + ([str(getattr(state, "gitops_wo_id", None))] if getattr(state, "gitops_wo_id", None) else [])
+            + ([str(recovery_wo_id)] if recovery_wo_id else [])
+            + ([str(executing_wo_id)] if executing_wo_id else [])
+            + [str(w) for w in worker_blockers.keys()]
+            + [str(w) for w in qa_review_ops.keys()]
+        )
+    )
+
+    has_wo_store = bool(
+        reg.records
+        or reg.duplicates
+        or reg.mismatches
+        or reg.contracts
+        or (root / ".sync" / "runtime" / "authoring-batches.json").is_file()
+    )
+    for wid in known_state_ids:
+        status = reg.status_of(wid)
+        if status == "COMPLETED":
+            if wid not in completed_wo_ids:
+                completed_wo_ids.append(wid)
+            for lst in (worker_wo_ids, blocked_wo_ids, failed_wo_ids):
+                while wid in lst:
+                    lst.remove(wid)
+            worker_blockers.pop(wid, None)
+            dep_waits.pop(wid, None)
+            qa_review_ops.pop(wid, None)
+            if recovery_wo_id == wid:
+                recovery_wo_id = None
+            if executing_wo_id == wid:
+                executing_wo_id = None
+            terminal_synced.append(f"{wid}:COMPLETED")
+        elif status == "CANCELLED":
+            if wid not in superseded_wo_ids:
+                superseded_wo_ids.append(wid)
+            for lst in (worker_wo_ids, blocked_wo_ids, failed_wo_ids):
+                while wid in lst:
+                    lst.remove(wid)
+            worker_blockers.pop(wid, None)
+            dep_waits.pop(wid, None)
+            qa_review_ops.pop(wid, None)
+            if recovery_wo_id == wid:
+                recovery_wo_id = None
+            if executing_wo_id == wid:
+                executing_wo_id = None
+            terminal_synced.append(f"{wid}:CANCELLED")
+        elif has_wo_store and status is None and (
+            wid in completed_wo_ids
+            or wid == getattr(state, "gitops_wo_id", None)
+            or wid not in reg.contracts
+        ):
+            # Synthesized integration/plan-deviation/bootstrap tokens remain owned by review flow unless missing regular WO
+            if str(wid).startswith(("PLAN_DEV_", "WO-000")):
+                continue
+            if wid in completed_wo_ids or wid == getattr(state, "gitops_wo_id", None):
+                conflicts.append(
+                    f"Terminal work order {wid} is recorded in RunState but has no canonical work-order record"
+                )
+                continue
+            deps_on_orphan = active_dependents.get(wid, [])
+            if deps_on_orphan:
+                conflicts.append(
+                    f"Phantom work order {wid} has no canonical file/contract but is referenced by active orders: {', '.join(deps_on_orphan)}"
+                )
+            else:
+                for lst in (worker_wo_ids, blocked_wo_ids, failed_wo_ids):
+                    while wid in lst:
+                        lst.remove(wid)
+                worker_blockers.pop(wid, None)
+                dep_waits.pop(wid, None)
+                qa_review_ops.pop(wid, None)
+                if recovery_wo_id == wid:
+                    recovery_wo_id = None
+                if executing_wo_id == wid:
+                    executing_wo_id = None
+                removed_orphans.append(wid)
+                append_audit(
+                    root,
+                    {"action": "reconcile_orphan_wo", "work_order": wid, "reason": "no canonical bucket file or contract"},
+                    actor="supervisor",
+                )
+
+    state.worker_wo_ids = worker_wo_ids
+    state.completed_wo_ids = completed_wo_ids
+    state.blocked_wo_ids = blocked_wo_ids
+    state.failed_wo_ids = failed_wo_ids
+    state.superseded_wo_ids = superseded_wo_ids
+    state.recovery_wo_id = recovery_wo_id
+    state.executing_wo_id = executing_wo_id
+    return {
+        "registry": reg,
+        "conflicts": conflicts,
+        "ownership_conflicts": ownership_conflicts,
+        "removed_orphans": removed_orphans,
+        "terminal_synced": terminal_synced,
+    }
+
+
 __all__ = [
+    "ALL_WORK_ORDER_BUCKETS",
     "AUDIT_REL",
+    "CanonicalWorkOrderRegistry",
     "CODE_AFFECTING_FIELDS",
     "Dependent",
     "JOURNAL_REL",
     "WORK_ORDER_BUCKETS",
+    "WorkOrderGraph",
+    "WorkOrderNode",
     "WorkOrderRef",
     "append_audit",
+    "block_work_order_timeout",
     "blocking_operation_for",
     "cancel_work_order",
     "cleanup_cancelled_operation",
     "contract_revision",
     "dependency_graph",
+    "deliverable_paths_overlap",
     "finalize_operation",
+    "heal_work_order_graph",
     "journal_dir",
     "load_all_work_orders",
     "load_operations",
     "load_work_order",
     "mark_dependents_stale",
     "new_operation_id",
+    "normalize_deliverable_path",
     "prune_journal",
     "read_audit",
     "record_pending",
     "REVALIDATION_SAFE_FIELDS",
     "reconcile_operations",
+    "reconcile_run_state_work_orders",
+    "scan_canonical_work_orders",
+    "sync_work_order_index_counts",
     "sha256_bytes",
     "sha256_file",
     "sha256_text",

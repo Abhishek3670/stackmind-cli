@@ -75,8 +75,8 @@ def incremental_update(
             written_paths=full_result.written_paths,
             unchanged_paths=full_result.unchanged_paths,
             deleted_paths=(),
-            dirty_paths=tuple(sorted(_current_python_paths(project_path))),
-            affected_paths=tuple(sorted(_current_python_paths(project_path))),
+            dirty_paths=tuple(sorted(_current_source_paths(project_path))),
+            affected_paths=tuple(sorted(_current_source_paths(project_path))),
         )
 
     old_ir = read_ir(project_path)
@@ -494,6 +494,14 @@ def _write_if_changed(path: Path, document: dict) -> bool:
         if temporary.exists():
             temporary.unlink()
     return True
+
+
+def _current_source_paths(project_path: Path) -> tuple[str, ...]:
+    from .parse import discover_source_files
+
+    return tuple(
+        sorted(path.relative_to(project_path).as_posix() for path in discover_source_files(project_path))
+    )
 
 
 def _current_python_paths(project_path: Path) -> tuple[str, ...]:

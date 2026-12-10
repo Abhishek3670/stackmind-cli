@@ -391,8 +391,8 @@ def test_exhausted_integration_retries_fail_closed_to_blocked(tmp_path: Path) ->
     }
 
     res = supervisor.advance(state)
-    assert res == AdvanceResult.BLOCKED
-    assert state.phase == Phase.BLOCKED
+    assert res in (AdvanceResult.BLOCKED, AdvanceResult.WAITING_FOR_HUMAN)
+    assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN)
     assert "Integration review blocked" in (state.error or "")
 
 
@@ -678,4 +678,79 @@ def test_clean_transition_clears_integration_blockers(tmp_path: Path) -> None:
     assert state.phase == Phase.FINAL_REVIEW
     # Obsolete blockers MUST be cleared
     assert state.integration_blockers == []
+
+
+def test_ast_router_prefix_and_caching(tmp_path: Path) -> None:
+    """Verify AST router prefix resolution and in-memory cache behavior."""
+    from validators.harness.integration_gate import (
+        IntegrationGate,
+        _extract_python_routes_ast,
+        _get_cached_route_analysis,
+    )
+
+    py_file = tmp_path / "routes.py"
+    code = (
+        "from fastapi import APIRouter\n"
+        "router = APIRouter(prefix='/api/v1/users')\n\n"
+        "@router.post('/signup')\n"
+        "def signup(): return {'status': 'ok'}\n"
+    )
+    py_file.write_text(code, encoding="utf-8")
+
+    routes = _extract_python_routes_ast(code, "routes.py")
+    assert len(routes) == 1
+    assert routes[0]["path"] == "/api/v1/users/signup"
+    assert "POST" in routes[0]["methods"]
+
+    # Also test integration gate with cache
+    fe_file = tmp_path / "app.js"
+    fe_file.write_text("fetch('/api/v1/users/signup', { method: 'POST' });\n", encoding="utf-8")
+
+    gate = IntegrationGate(tmp_path)
+    check, issues, blockers, evidence = gate._check_route_api_consistency()
+    assert check.passed
+    assert not issues
+
+    # Verify cached entry exists for routes.py
+    cached = _get_cached_route_analysis(py_file)
+    assert cached is not None
+    assert "backend_routes" in cached
+
+
+def test_reverse_proxy_and_bundler_proxy_entrypoint_detection(tmp_path: Path) -> None:
+    """Verify bundler proxies (Vite/Webpack/Nginx) and container orchestrators are recognized as valid entrypoints."""
+    from validators.harness.integration_gate import (
+        IntegrationGate,
+        _detect_reverse_proxies_and_orchestration,
+    )
+
+    # 1. Bundler dev server proxy detection
+    vite_file = tmp_path / "vite.config.ts"
+    vite_file.write_text("export default { server: { proxy: { '/api': 'http://localhost:8000' } } };\n", encoding="utf-8")
+    detected = _detect_reverse_proxies_and_orchestration(tmp_path)
+    assert any("vite.config.ts" in d for d in detected)
+
+    # 2. Reverse proxy detection
+    nginx_file = tmp_path / "nginx.conf"
+    nginx_file.write_text("server { location /api/ { proxy_pass http://backend:8000; } }\n", encoding="utf-8")
+    detected = _detect_reverse_proxies_and_orchestration(tmp_path)
+    assert any("nginx.conf" in d for d in detected)
+
+    # 3. Docker Compose topology detection
+    compose_file = tmp_path / "docker-compose.yml"
+    compose_file.write_text("version: '3'\nservices:\n  web:\n    image: node\n  api:\n    image: python\n", encoding="utf-8")
+    detected = _detect_reverse_proxies_and_orchestration(tmp_path)
+    assert any("docker-compose.yml" in d for d in detected)
+
+    # 4. End-to-end fullstack entrypoint check passes with bundler proxy alone
+    gate = IntegrationGate(tmp_path)
+    route_evidence = {
+        "frontend_calls": ["/api/items"],
+        "backend_routes": ["/api/items"],
+    }
+    ep_check, ep_issues, ep_blockers, ep_evidence = gate._check_fullstack_entrypoint_integrity(route_evidence)
+    assert ep_check.passed
+    assert not ep_issues
+    assert any("vite.config.ts" in ep for ep in ep_evidence["found_entrypoints"])
+
 

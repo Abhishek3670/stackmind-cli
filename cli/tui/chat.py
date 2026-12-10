@@ -46,22 +46,26 @@ def _compute_transcript_hash(messages: list[ChatMessage]) -> str:
         str(len(messages)),  # Detect additions/removals
     ]
     for msg in messages:
-        # Include full content (no truncation) to avoid collisions
-        # Use hashlib.md5 for each message to handle arbitrarily long content
-        msg_content = getattr(msg, "content", "")
-        msg_role = getattr(msg, "role", "")
-        msg_actions = str(getattr(msg, "actions", None))
-        msg_actions_expanded = str(getattr(getattr(msg, "actions", None), "expanded", False))
-        msg_thinking = getattr(msg, "thinking", None) or ""
-        msg_thinking_expanded = str(getattr(msg, "thinking_expanded", False))
-        msg_model = getattr(msg, "model", None) or ""
+        # Cache per-message hash on the object to avoid re-hashing static historical messages
+        msg_hash = getattr(msg, "_cached_hash", None)
+        if msg_hash is None:
+            msg_content = getattr(msg, "content", "")
+            msg_role = getattr(msg, "role", "")
+            msg_actions = str(getattr(msg, "actions", None))
+            msg_actions_expanded = str(getattr(getattr(msg, "actions", None), "expanded", False))
+            msg_thinking = getattr(msg, "thinking", None) or ""
+            msg_thinking_expanded = str(getattr(msg, "thinking_expanded", False))
+            msg_model = getattr(msg, "model", None) or ""
 
-        # Hash individual message to handle long content efficiently
-        msg_hash = hashlib.md5(
-            "{}|{}|{}|{}|{}|{}|{}".format(
-                msg_role, msg_content, msg_actions, msg_actions_expanded, msg_thinking, msg_thinking_expanded, msg_model
-            ).encode("utf-8")
-        ).hexdigest()
+            msg_hash = hashlib.md5(
+                "{}|{}|{}|{}|{}|{}|{}".format(
+                    msg_role, msg_content, msg_actions, msg_actions_expanded, msg_thinking, msg_thinking_expanded, msg_model
+                ).encode("utf-8")
+            ).hexdigest()
+            try:
+                msg._cached_hash = msg_hash
+            except Exception:
+                pass
         key_parts.append(msg_hash)
 
     return hashlib.md5("|".join(key_parts).encode("utf-8")).hexdigest()

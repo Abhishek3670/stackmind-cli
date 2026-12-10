@@ -103,14 +103,34 @@ def discover_python_files(root: Path) -> list[Path]:
     return sorted(files, key=lambda item: _rel_path(root, item))
 
 
+def discover_source_files(root: Path) -> list[Path]:
+    """Return all supported source files (Python + polyglot languages) in deterministic order."""
+    from .polyglot_parse import POLYGLOT_EXTENSIONS
+
+    excluded = {".git", ".sync", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "venv", ".venv", "env", ".env", "node_modules", ".tox", "site-packages", ".pytest-tmp", "dist", "build"}
+    supported = {".py", *POLYGLOT_EXTENSIONS.keys()}
+    files = [
+        p for p in root.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in supported
+        and not any(part in excluded for part in p.relative_to(root).parts)
+    ]
+    return sorted(files, key=lambda item: _rel_path(root, item))
+
+
 def parse_project(root: Path) -> list[ParsedFile]:
-    """Parse all Python files under a project root."""
+    """Parse all supported source files (Python, JS/TS, Go, Rust, Java, C/C++, HTML, CSS) under a project root."""
     root = root.resolve()
-    return [parse_file(path, root) for path in discover_python_files(root)]
+    return [parse_file(path, root) for path in discover_source_files(root)]
 
 
 def parse_file(path: Path, root: Path) -> ParsedFile:
-    """Parse one Python file, emitting diagnostics instead of raising syntax errors."""
+    """Parse one source file (Python or polyglot), emitting diagnostics instead of raising syntax errors."""
+    from .polyglot_parse import is_polyglot_source, parse_polyglot_file
+
+    if is_polyglot_source(path):
+        return parse_polyglot_file(path, root)
+
     rel_path = _rel_path(root, path)
     module_name = _module_name(rel_path)
     try:

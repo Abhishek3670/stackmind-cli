@@ -1,4 +1,4 @@
-"""Tests for contract scope precedence: specific allow rules overriding broad deny rules.
+"""Tests for contract scope precedence and role-owned governance channels.
 
 Guarantees that broad denials like `.sync/**` cannot block explicitly authorized
 governance channels (.sync/inbox/claude/**, .sync/decisions/**) at any layer:
@@ -15,7 +15,7 @@ import yaml
 from validators.kernel.contract import AgentContract, ContractEvaluator
 
 
-def test_contract_evaluator_specific_allow_overrides_broad_deny():
+def test_contract_evaluator_qa_cannot_write_legacy_verdict_channel():
     evaluator = ContractEvaluator()
     contract = AgentContract(
         agent_id="gemma",
@@ -25,10 +25,15 @@ def test_contract_evaluator_specific_allow_overrides_broad_deny():
         write_mode="read-write",
     )
 
-    # 1. Explicitly allowed protocol channel write succeeds despite broad .sync/** deny
+    # QA verdicts use the supervisor-owned submit tool even when a legacy
+    # contract explicitly grants the old inbox path.
     ok, msg = evaluator.authorize(contract, "write_file", ".sync/inbox/claude/WO-004-qa-verdict.md")
-    assert ok is True
-    assert msg == "authorized"
+    assert ok is False
+    assert "supervisor-owned" in msg
+
+    ok, msg = evaluator.authorize(contract, "write_file", "workspace/inbox/claude/WO-004-qa-verdict.md")
+    assert ok is False
+    assert "supervisor-owned" in msg
 
     # 2. General workspace deliverable in allow succeeds
     ok, msg = evaluator.authorize(contract, "write_file", "index.html")
@@ -206,4 +211,38 @@ def test_architecture_agent_read_only_workspace_research():
     ok, msg = evaluator.authorize(contract, "read_file", ".sync/inbox/claude/message.md")
     assert ok is True
     assert msg == "authorized"
+
+
+def test_contract_evaluator_allows_source_tokens_reads_while_denying_secret_paths():
+    evaluator = ContractEvaluator()
+    worker = AgentContract(
+        agent_id="codex",
+        work_order="WO-021",
+        allow=("calc/engine/constants.py", "tests/**"),
+        deny=(".git/**",),
+        write_mode="read-write",
+    )
+    qa = AgentContract(
+        agent_id="gemma",
+        work_order="WO-000",
+        allow=("tests/**", ".sync/reviews/qa/**"),
+        deny=(".git/**", ".sync/runtime/**"),
+        write_mode="read-write",
+    )
+
+    for contract in (worker, qa):
+        for source_path in ("calc/engine/tokens.py", "calc/engine/tokenizer.py"):
+            ok, msg = evaluator.authorize(contract, "read_file", source_path)
+            assert ok is True, f"{contract.agent_id} should read {source_path}: {msg}"
+
+        for secret_path in (
+            ".sync/runtime/daemon/.daemon_token",
+            "auth_token.json",
+            "tokens.json",
+            ".env",
+            "config/server.key",
+        ):
+            ok, msg = evaluator.authorize(contract, "read_file", secret_path)
+            assert ok is False, f"{contract.agent_id} must not read {secret_path}"
+            assert "denied" in msg
 

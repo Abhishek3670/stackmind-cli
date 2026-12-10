@@ -56,6 +56,12 @@ ARCHITECT_WRITABLE_FILES: frozenset[str] = frozenset({
     "PLAN.md",
     "ARCHITECTURE.md",
     "DESIGN.md",
+    "README.md",
+    "README",
+    "CHANGELOG.md",
+    "CHANGELOG",
+    "VERSION.md",
+    "VERSION",
     ".sync/playbook/ARCHITECTURE.md",
     ".sync/playbook/DESIGN.md",
     ".sync/playbook/PLAN.md",
@@ -68,8 +74,21 @@ def is_architect_role(role_or_agent: str) -> bool:
     return any(key in norm for key in ARCHITECT_ROLE_KEYS)
 
 
+def is_immutable_completed_wo_path(target: str) -> bool:
+    """True when *target* points inside .sync/work-orders/COMPLETED/."""
+    norm = str(target or "").replace("\\", "/").strip().lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm.lower().startswith("work-orders/"):
+        norm = f".sync/{norm}"
+    lower = norm.lower()
+    return lower == ".sync/work-orders/completed" or lower.startswith(".sync/work-orders/completed/")
+
+
 def is_architect_writable_path(target: str) -> bool:
     """True when an architecture role is allowed to write this path directly."""
+    if is_immutable_completed_wo_path(target):
+        return False
     norm = str(target or "").replace("\\", "/").strip().lstrip("/")
     if norm.startswith("./"):
         norm = norm[2:]
@@ -163,7 +182,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
         ops = base_set | {
             OperationType.WRITE_FILE.value,  # Governance artifacts only
             OperationType.BATCH_WRITE_FILES.value,  # Atomic multi-artifact authoring
-            OperationType.RUN_COMMAND.value,  # Read-only inspect and execution
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.RUN_TESTS.value,  # Verify fixes against test suites
             OperationType.RUN_LINT.value,  # Verify linting
             OperationType.VERIFY_DELIVERABLE.value,  # Verify deliverable state
@@ -196,6 +215,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.EDIT_FILE.value,
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.MOVE_FILE.value,
             OperationType.DELETE_FILE.value,
             OperationType.FORMAT_FILE.value,
@@ -231,6 +251,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.EDIT_FILE.value,
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.MOVE_FILE.value,
             OperationType.DELETE_FILE.value,
             OperationType.FORMAT_FILE.value,
@@ -275,6 +296,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
         ops = base_set | {
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.RUN_COMMAND.value,
             OperationType.PROCESS_START.value,
             OperationType.PROCESS_STATUS.value,
@@ -319,6 +341,7 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.EDIT_FILE.value,  # Version/changelog metadata only
             OperationType.WRITE_FILE.value,
             OperationType.BATCH_WRITE_FILES.value,   # Version/changelog metadata only
+            OperationType.MAKE_DIRECTORY.value,
             OperationType.MOVE_FILE.value,
             OperationType.DELETE_FILE.value,
             OperationType.FORMAT_FILE.value,

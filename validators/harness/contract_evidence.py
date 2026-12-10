@@ -22,6 +22,8 @@ from validators.knowledge.contract import (
     module_matches,
 )
 from validators.knowledge.api import KnowledgeAPI
+from validators.harness.contract_hash import _contract_file_sha256
+from validators.harness.contract_loader import load_harness_contract
 
 
 # Stable failure codes for governed post-execution blocks. These codes travel

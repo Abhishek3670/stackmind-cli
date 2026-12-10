@@ -6,8 +6,10 @@ import fnmatch
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath
+from typing import Iterator
 
 
 HEAVY_IGNORE_DIRS = frozenset({
@@ -47,6 +49,58 @@ HEAVY_BINARY_EXTENSIONS = frozenset({
     # Heavy data frames
     ".parquet", ".arrow", ".feather",
 })
+
+
+def safe_rmtree(path: Path | str, *, ignore_errors: bool = False) -> None:
+    """Recursively remove a directory tree without traversing NTFS junctions or symlinks (Python >=3.10)."""
+    from .turn_snapshot import is_reparse_point
+
+    target = Path(path)
+    if not os.path.lexists(target):
+        return
+    if is_reparse_point(target):
+        try:
+            try:
+                os.rmdir(target)
+            except OSError:
+                os.unlink(target)
+        except OSError:
+            if not ignore_errors:
+                raise
+        return
+
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        for d in list(dirnames):
+            dp = os.path.join(dirpath, d)
+            if is_reparse_point(dp):
+                dirnames.remove(d)
+                try:
+                    os.rmdir(dp)
+                except OSError:
+                    try:
+                        os.unlink(dp)
+                    except OSError:
+                        if not ignore_errors:
+                            raise
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            if is_reparse_point(fp):
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    if not ignore_errors:
+                        raise
+    shutil.rmtree(target, ignore_errors=ignore_errors)
+
+
+@contextmanager
+def safe_temp_dir(prefix: str = "stackmind-stage-") -> Iterator[str]:
+    """Create a temporary directory cleaned up via junction-safe safe_rmtree."""
+    tmp_dir = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield tmp_dir
+    finally:
+        safe_rmtree(tmp_dir, ignore_errors=True)
 
 
 def is_dataset_dir(p: Path) -> bool:

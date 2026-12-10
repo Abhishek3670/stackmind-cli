@@ -63,17 +63,23 @@ def collect_peer_deliverables(workspace: Path | str, own_wo_id: str | None) -> l
     peers: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
 
-    def _add_deliv(wo_stem: str, d_entry: Any) -> None:
-        if isinstance(d_entry, dict):
-            pv = _norm(d_entry.get("path"))
-            if pv and (wo_stem, pv) not in seen_pairs:
-                peers.append((wo_stem, pv))
-                seen_pairs.add((wo_stem, pv))
-        elif isinstance(d_entry, str) and d_entry.strip():
-            pv = _norm(d_entry.strip())
-            if pv and (wo_stem, pv) not in seen_pairs:
-                peers.append((wo_stem, pv))
-                seen_pairs.add((wo_stem, pv))
+    def _extract_delivs(data: dict[str, Any]) -> list[str]:
+        found: list[str] = []
+        for d_entry in [data.get("deliverable"), *(data.get("deliverables") or [])]:
+            if isinstance(d_entry, dict):
+                pv = _norm(d_entry.get("path"))
+            elif isinstance(d_entry, str) and d_entry.strip():
+                pv = _norm(d_entry.strip())
+            else:
+                pv = ""
+            if pv and pv not in found:
+                found.append(pv)
+        return found
+
+    def _add_deliv(wo_stem: str, pv: str) -> None:
+        if pv and (wo_stem, pv) not in seen_pairs:
+            peers.append((wo_stem, pv))
+            seen_pairs.add((wo_stem, pv))
 
     # Read INDEX.yaml if available to determine definitive work order statuses
     index_status: dict[str, str] = {}
@@ -90,12 +96,13 @@ def collect_peer_deliverables(workspace: Path | str, own_wo_id: str | None) -> l
 
     # Scan ACTIVE work orders (completed work orders do not lock deliverables from future tasks)
     wo_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    active_records: list[tuple[str, dict[str, Any]]] = []
+    deps_by_wo: dict[str, set[str]] = {}
+    own_delivs: list[str] = []
     if wo_dir.is_dir():
         for wo_file in sorted(wo_dir.glob("*.yaml")):
             wo_stem = wo_file.stem
-            if wo_stem == own_wo_id or wo_stem in _PLANNING_WO_IDS:
-                continue
-            if index_status.get(wo_stem) in ("CANCELLED", "SUPERSEDED", "COMPLETED"):
+            if wo_stem in _PLANNING_WO_IDS:
                 continue
             try:
                 data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
@@ -103,12 +110,68 @@ def collect_peer_deliverables(workspace: Path | str, own_wo_id: str | None) -> l
                 continue
             if not isinstance(data, dict):
                 continue
+            deps = data.get("dependencies") or []
+            if isinstance(deps, list):
+                deps_by_wo[wo_stem] = {str(d).strip() for d in deps if str(d).strip()}
+            if own_wo_id and wo_stem == own_wo_id:
+                own_delivs = _extract_delivs(data)
+                continue
+            if index_status.get(wo_stem) in ("CANCELLED", "SUPERSEDED", "COMPLETED"):
+                continue
             status = str(data.get("status", "")).upper()
             if status in ("CANCELLED", "SUPERSEDED", "COMPLETED"):
                 continue
-            _add_deliv(wo_stem, data.get("deliverable"))
-            for extra in (data.get("deliverables") or []):
-                _add_deliv(wo_stem, extra)
+            active_records.append((wo_stem, data))
+
+    own_contract_allows: set[str] = set()
+    if own_wo_id:
+        if not own_delivs:
+            for sub in ("BLOCKED", "COMPLETED"):
+                cand = ws / ".sync" / "work-orders" / sub / f"{own_wo_id}.yaml"
+                if cand.is_file():
+                    try:
+                        cdata = yaml.safe_load(cand.read_text(encoding="utf-8"))
+                        if isinstance(cdata, dict):
+                            own_delivs = _extract_delivs(cdata)
+                    except Exception:
+                        pass
+                    break
+        contract_file = ws / ".sync" / "contracts" / f"{own_wo_id}.yaml"
+        if contract_file.is_file():
+            try:
+                c_yaml = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
+                raw_allow = ((c_yaml or {}).get("scope") or {}).get("allow") or []
+                for entry in raw_allow:
+                    if isinstance(entry, dict):
+                        p = _norm(entry.get("module") or entry.get("path") or entry.get("target"))
+                        if p and not _is_glob(p):
+                            own_contract_allows.add(p)
+            except Exception:
+                pass
+
+    def _depends_on(source_id: str, target_id: str) -> bool:
+        pending = list(deps_by_wo.get(source_id, ()))
+        visited: set[str] = set()
+        while pending:
+            curr = pending.pop()
+            if curr == target_id:
+                return True
+            if curr not in visited:
+                visited.add(curr)
+                pending.extend(deps_by_wo.get(curr, ()))
+        return False
+
+    for wo_stem, data in active_records:
+        is_downstream = bool(own_wo_id and _depends_on(wo_stem, own_wo_id))
+        for pv in _extract_delivs(data):
+            # Downstream dependents cannot run until own_wo_id finishes; do not
+            # lock scaffolding paths that fall inside own_wo_id's directory or contract.
+            if is_downstream and (
+                any(pv == op or pv.startswith(f"{op}/") for op in own_delivs)
+                or pv in own_contract_allows
+            ):
+                continue
+            _add_deliv(wo_stem, pv)
 
     return peers
 
@@ -448,9 +511,9 @@ def render_team_status(
         "  * If dependencies are circular, inverted (e.g. worker depending on GitOps), or referencing missing tasks, :resume will immediately re-stall.",
         "  * YOU HAVE FULL AUTHORITY TO DIRECTLY REPAIR WORK ORDERS in .sync/work-orders/ACTIVE/ and .sync/work-orders/INDEX.yaml using write_file.",
         "  * Fix the invalid dependencies, update the YAML, explain what was unblocked, and THEN instruct the operator to run :resume.",
-        "When blockers occur or specialist agents are blocked, YOU ARE EMPOWERED TO DIRECTLY",
-        "AUTHOR RESOLUTION FIXES using write_file or apply_patch to repair deliverables,",
-        "reconfigure work orders, align integration hooks, or fix broken tests and unblock the run.",
+        "When blockers occur, repair governance artifacts and work-order dependencies within your Architect authority.",
+        "Delegate application-code, QA-test, and release-file repairs to the specialist that owns those deliverables;",
+        "do not directly edit specialist-owned product files or tests.",
         "================================================================================",
     ])
 
@@ -507,7 +570,7 @@ def compile_worker_task_contract(
                 elif worker_role in ("frontend", "ui") or worker_agent == "gemini":
                     replacement_deliv = "index.html"
                 elif worker_role in ("qa", "test") or worker_agent == "gemma":
-                    replacement_deliv = "tests/test_qa_verification.py"
+                    replacement_deliv = "tests/test_qa_verification.js" if (Path(workspace) / "package.json").is_file() else "tests/test_qa_verification.py"
                 elif worker_role in ("gitops", "release") or worker_agent == "local-llm":
                     replacement_deliv = "VERSION.md"
             deliverable = replacement_deliv or ""
@@ -568,6 +631,11 @@ def compile_worker_task_contract(
         except Exception:
             pass
 
+    existing_deliv = bool(
+        deliverable
+        and (Path(workspace) / deliverable).is_file()
+        and (Path(workspace) / deliverable).stat().st_size > 0
+    )
     result: dict[str, Any] = {
         "work_order": {
             "id": getattr(task, "work_order_id", None),
@@ -578,7 +646,12 @@ def compile_worker_task_contract(
         "your_deliverable": {
             "path": deliverable or None,
             "must_exist_after_your_turn": bool(deliverable),
-            "content": "complete final file content, written in one write_file call",
+            "already_exists_on_disk": existing_deliv,
+            "content": (
+                "complete final file content; inspect first with read_file and only modify if changes are needed, otherwise verify with run_tests or a verification command (no blind rewrite)"
+                if existing_deliv
+                else "complete final file content, written in one write_file call"
+            ),
         },
         "read_only_files": peer_files,
         "read_only_prefixes": peer_prefixes,
@@ -716,9 +789,9 @@ def render_worker_system(contract: dict[str, Any]) -> str:
     os_line = (
         f" Host OS: {host_os}. "
         + (
-            "Unix commands (ls, cat, touch) are not native Windows binaries. "
-            "Use StackMind built-in tools (list_directory, glob, grep, query_graph, read_file, write_file) or native Windows executables (pytest, python, git). "
-            "Always inspect directory structure using 'list_directory' or 'glob' to verify actual file locations before calling 'read_file'."
+            "Unix commands (ls, cat, touch) are not Windows binaries. "
+            "Use StackMind tools (list_directory, glob, grep, read_file, write_file). "
+            "Inspect paths with 'list_directory' or 'glob' before 'read_file'."
             if sys.platform == "win32" else ""
         )
     )
@@ -760,7 +833,7 @@ def render_worker_system(contract: dict[str, Any]) -> str:
         f"2. Call `write_file(path='{deliverable}', content='...')` to author your deliverable as complete final content.\n"
         f"3. Verify integration: IDs, classes, and functions your deliverable references must exist in the "
         f"other workspace files, and references other files make into your deliverable must resolve. If your "
-        f"contract scope allows, fix a mismatched companion file; NEVER write files listed under read_only_files.\n"
+        f"contract scope allows, fix a mismatched companion file only when it is explicitly owned by this work order; NEVER write files listed under read_only_files or another agent's deliverables.\n"
         f"4. Only once the deliverable exists and integrates with the workspace, output your final JSON decision "
         f"conforming to the contract below.\n"
         f"CRITICAL: Do NOT output the final JSON decision without calling `write_file` for your deliverable "
@@ -794,8 +867,8 @@ def render_worker_system(contract: dict[str, Any]) -> str:
             + str(contract["architect_playbook_instructions"]) + "\n"
         )
     return (
-        "You are a governed StackMind worker. Use tools for all file I/O; code "
-        "execution is unavailable and the harness verifies your turn after you finish."
+        "You are a governed StackMind worker. Use tools for all file I/O and run code only through verification tools authorized by your role and contract. "
+        "The harness independently verifies your turn after you finish."
         f"{target_line}{ro_line}{env_line}{amendment_rule}{evidence_rule}{critical_rule}{skills_rule}{arch_playbook_rule} Follow the TASK CONTRACT JSON exactly: write your "
         "deliverable with write_file at its exact path, stay inside the file budget, "
         "and do not create files the contract does not ask for. Context provided below "

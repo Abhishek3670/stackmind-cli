@@ -32,11 +32,31 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import threading
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 logger = logging.getLogger("stackmind.supervisor")
+_BUDGET_LOCK_GUARD = threading.Lock()
+
+
+def _budget_lock_for(state: Any) -> threading.RLock:
+    """Return the per-RunState reentrant lock serializing budget mutations."""
+    lock = getattr(state, "_budget_op_lock", None)
+    if isinstance(lock, type(threading.RLock())):
+        return lock
+    with _BUDGET_LOCK_GUARD:
+        lock = getattr(state, "_budget_op_lock", None)
+        if not isinstance(lock, type(threading.RLock())):
+            lock = threading.RLock()
+            try:
+                setattr(state, "_budget_op_lock", lock)
+            except Exception:
+                pass
+        return lock
 
 
 # ── Failure taxonomy ────────────────────────────────────────────────────
@@ -103,6 +123,7 @@ class BudgetKey(StrEnum):
     AUTHORING_REPAIR = "AUTHORING_REPAIR"          # bounded architect authoring repairs
     FINAL_REVIEW = "FINAL_REVIEW"                  # bounded final acceptance review rounds
     GITOPS = "GITOPS"                              # bounded release retries
+    INFRA_RETRY = "INFRA_RETRY"                    # bounded provider/transport retries
     GLOBAL_TURN = "GLOBAL_TURN"                    # total turn budget of the run
 
 
@@ -169,11 +190,30 @@ _CODE_FAILURE_CLASSES: dict[str, FailureClass] = {
     "IMPORT_SATISFIABILITY_FAILED": FailureClass.TRANSIENT,
     "TOOL_LOOP_HALTED": FailureClass.TRANSIENT,
     "LOOP_GUARD_TRIPPED": FailureClass.TRANSIENT,
+    "NO_PROGRESS_LOOP": FailureClass.RECOVERY_REQUIRED,
     "HARNESS_DECISION_INVALID": FailureClass.TRANSIENT,
     "DELIVERABLE_NOT_WRITTEN": FailureClass.TRANSIENT,
     "TEST_EXECUTION_FAILED": FailureClass.TRANSIENT,
     "EXECUTION_ERROR": FailureClass.TRANSIENT,
     "PROCESS_FAILED": FailureClass.TRANSIENT,
+    "PROVIDER_NO_OUTPUT": FailureClass.TRANSIENT,
+    "PROVIDER_STREAM_INTERRUPTED": FailureClass.TRANSIENT,
+    "PROVIDER_TIMEOUT": FailureClass.TRANSIENT,
+    "PROVIDER_RATE_LIMITED": FailureClass.TRANSIENT,
+    "PROVIDER_UNAVAILABLE": FailureClass.TRANSIENT,
+    "FINAL_REVIEW_BUDGET_EXHAUSTED": FailureClass.BUDGET_EXHAUSTED,
+    "MAX_GITOPS_RETRIES_EXHAUSTED": FailureClass.BUDGET_EXHAUSTED,
+    "MAX_AUTHORING_REPAIRS_EXHAUSTED": FailureClass.BUDGET_EXHAUSTED,
+    "MAX_PLANNING_RETRIES_EXHAUSTED": FailureClass.BUDGET_EXHAUSTED,
+    "RECOVERY_EXPANSION_BUDGET_EXHAUSTED": FailureClass.BUDGET_EXHAUSTED,
+    "WORK_ORDER_REGISTRY_CONFLICT": FailureClass.DETERMINISTIC_INVALID,
+    "PHASE_OSCILLATION_LOOP": FailureClass.DETERMINISTIC_INVALID,
+    "DISPATCH_NO_EXECUTABLE_WORK": FailureClass.DETERMINISTIC_INVALID,
+    "PLAN_REPAIR_INVALID": FailureClass.DETERMINISTIC_INVALID,
+    "FINAL_ACCEPTANCE_BLOCKED": FailureClass.DETERMINISTIC_INVALID,
+    "DELIVERY_INTEGRITY_BLOCKED": FailureClass.DETERMINISTIC_INVALID,
+    "PERMANENT_FAILURE": FailureClass.DETERMINISTIC_INVALID,
+    "ARCHITECT_REPAIR_EXHAUSTED": FailureClass.DETERMINISTIC_INVALID,
     # A bare worker block without a recognisable code needs a decision.
     "WORKER_BLOCKED": FailureClass.RECOVERY_REQUIRED,
 }
@@ -1215,6 +1255,292 @@ def append_budget_usage(
         state.budget_usage.setdefault(budget, {})[scope] = usage + int(value)
 
 
+def estimate_work_graph_budget(
+    workspace: Path | str,
+    wo_ids: list[str] | tuple[str, ...] | None = None,
+    *,
+    execution_profile: str = "medium",
+    model_name: str | None = None,
+) -> dict[str, int]:
+    """Deterministically estimate turn budget from the work graph and reserve needs."""
+    from validators.harness.delivery_integrity import load_work_orders
+
+    ws = Path(workspace)
+    orders = load_work_orders(ws)
+    targets = [str(w) for w in wo_ids] if wo_ids is not None else sorted(orders.keys())
+
+    impl_count = 0
+    val_count = 0
+    for wid in targets:
+        wo = orders.get(wid) or {}
+        wtype = str(wo.get("type") or "").upper()
+        status = str(wo.get("status") or "").upper()
+        if status in ("CANCELLED", "SUPERSEDED"):
+            continue
+        if wtype in ("RESEARCH", "ORCHESTRATION", "GITOPS", "RELEASE"):
+            continue
+        if wid == "WO-000":
+            continue
+        if wtype in ("VALIDATION", "QA"):
+            val_count += 1
+        else:
+            impl_count += 1
+
+    if wo_ids is not None and impl_count == 0 and val_count == 0:
+        impl_count = max(1, len(targets))
+
+    prof = str(execution_profile or "medium").lower()
+    m_low = str(model_name or "").lower()
+    weak_model = prof in ("light", "fast", "weak") or any(
+        tok in m_low for tok in ("gemma", "mini", "nano", "haiku", "flash", "7b", "8b")
+    )
+
+    planning_authoring = 4
+    implementation = max(1, impl_count)
+    qa_review = max(1, impl_count) + val_count
+    # Bounded repair + re-verify reserve per order (stricter cap for weak models)
+    repair_per_wo = 1 if weak_model else 2
+    repair_reverify = max(2, impl_count * repair_per_wo)
+    integration_final_release = 4
+    transport_retry = max(2, min(6, impl_count + 1))
+    verification_reserve = qa_review + integration_final_release + max(1, impl_count)
+    total = (
+        planning_authoring
+        + implementation
+        + qa_review
+        + repair_reverify
+        + integration_final_release
+        + transport_retry
+    )
+    return {
+        "planning_authoring": planning_authoring,
+        "implementation": implementation,
+        "qa_review": qa_review,
+        "repair_reverify": repair_reverify,
+        "integration_final_release": integration_final_release,
+        "transport_retry": transport_retry,
+        "verification_reserve": verification_reserve,
+        "total": total,
+        "impl_orders": impl_count,
+        "validation_orders": val_count,
+        "weak_model": 1 if weak_model else 0,
+    }
+
+
+def allocate_work_graph_budget(
+    state: Any,
+    workspace: Path | str,
+    *,
+    explicit_cap: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Estimate and allocate stage budgets and protected verification reserves."""
+    wo_list = list(getattr(state, "published_wo_ids", None) or getattr(state, "worker_wo_ids", None) or [])
+    estimate = estimate_work_graph_budget(
+        workspace,
+        wo_list,
+        execution_profile=getattr(state, "execution_profile", "medium"),
+    )
+    env_budget_str = os.environ.get("STACKMIND_TURN_BUDGET")
+    env_override: int | None = None
+    if env_budget_str:
+        try:
+            env_override = int(env_budget_str)
+        except ValueError:
+            env_override = None
+
+    needed = max(estimate["total"], env_override or 0)
+    cap_env_str = os.environ.get("STACKMIND_RUN_BUDGET_CAP")
+    cap_env: int | None = None
+    if cap_env_str:
+        try:
+            cap_env = int(cap_env_str)
+        except ValueError:
+            cap_env = None
+
+    cap = explicit_cap or getattr(state, "budget_cap", 0) or cap_env or max(needed, 500)
+    funded = needed <= cap
+    state.budget_estimate = dict(estimate)
+    state.budget_cap = int(cap)
+    state.protected_verification_reserve = int(estimate["verification_reserve"])
+    state.stage_allocations = {
+        "planning": int(estimate["planning_authoring"]),
+        "implementation": int(estimate["implementation"] + estimate["repair_reverify"]),
+        "verification_reserve": int(estimate["verification_reserve"]),
+        "transport": int(estimate["transport_retry"]),
+    }
+    state.stage_remaining = dict(state.stage_allocations)
+    if funded:
+        grant = min(cap, max(needed, getattr(state, "global_turn_budget", 0)))
+        state.initial_turn_budget = grant
+        state.global_turn_budget = grant
+        state.budget_exhausted = False
+    return funded, {
+        "funded": funded,
+        "needed": needed,
+        "cap": cap,
+        "estimate": estimate,
+        "protected_verification_reserve": state.protected_verification_reserve,
+    }
+
+
+def reserve_operation_turn(
+    state: Any,
+    operation_id: str | None,
+    *,
+    role: str = "",
+    stage: str = "implementation",
+    idempotent_replay: bool = False,
+) -> bool:
+    """Atomically reserve one turn for a unique operation ID.
+
+    Idempotent replays, duplicate requests, and already-reserved operations consume 0 turns.
+    Verification/release operations may draw from protected_verification_reserve; other
+    stages cannot consume the protected reserve.
+    """
+    from .models import BudgetExhaustedError
+
+    if idempotent_replay:
+        return False
+    with _budget_lock_for(state):
+        op_key = str(operation_id or "").strip()
+        reserved = getattr(state, "reserved_operations", None)
+        if not isinstance(reserved, dict):
+            reserved = {}
+            state.reserved_operations = reserved
+        if op_key and op_key in reserved and not reserved[op_key].get("released"):
+            return False
+
+        role_low = str(role or "").lower()
+        is_verification = stage == "verification_reserve" or role_low in ("qa", "gitops")
+        reserve = max(0, int(getattr(state, "protected_verification_reserve", 0) or 0))
+        total_rem = int(getattr(state, "global_turn_budget", 0) or 0)
+        if total_rem <= 0:
+            raise BudgetExhaustedError("BUDGET_EXHAUSTED: Global turn budget (B) reached 0.")
+        if not is_verification and reserve > 0 and (total_rem - reserve) <= 0:
+            raise BudgetExhaustedError(
+                "BUDGET_EXHAUSTED: Protected verification reserve (QA/final-review/release) cannot be consumed by non-verification turns."
+            )
+
+        state.global_turn_budget = max(0, total_rem - 1)
+        reserve_dec = 0
+        if is_verification and reserve > 0 and state.global_turn_budget < reserve:
+            state.protected_verification_reserve = max(0, reserve - 1)
+            reserve_dec = 1
+
+        stage_rem = getattr(state, "stage_remaining", None)
+        if isinstance(stage_rem, dict):
+            target_stage = "verification_reserve" if is_verification else stage
+            if target_stage in stage_rem and stage_rem[target_stage] > 0:
+                stage_rem[target_stage] = max(0, int(stage_rem[target_stage]) - 1)
+
+        if op_key:
+            reserved[op_key] = {
+                "stage": "verification_reserve" if is_verification else stage,
+                "role": role_low,
+                "amount": 1,
+                "reserve_decremented": reserve_dec,
+                "released": False,
+            }
+        return True
+
+
+def release_operation_turn(state: Any, operation_id: str | None) -> bool:
+    """Release an unused reservation when operation acceptance fails cleanly."""
+    op_key = str(operation_id or "").strip()
+    if not op_key:
+        return False
+    with _budget_lock_for(state):
+        reserved = getattr(state, "reserved_operations", None)
+        if not isinstance(reserved, dict):
+            return False
+        rec = reserved.get(op_key)
+        if not isinstance(rec, dict) or rec.get("released"):
+            return False
+        rec["released"] = True
+        amt = int(rec.get("amount", 1) or 1)
+        cap = int(getattr(state, "budget_cap", 0) or 0)
+        state.global_turn_budget = (
+            min(cap, state.global_turn_budget + amt) if cap > 0 else state.global_turn_budget + amt
+        )
+        res_dec = int(rec.get("reserve_decremented", 0) or 0)
+        if res_dec > 0:
+            state.protected_verification_reserve = int(
+                getattr(state, "protected_verification_reserve", 0) or 0
+            ) + res_dec
+        stage_rem = getattr(state, "stage_remaining", None)
+        stage_name = str(rec.get("stage") or "implementation")
+        if isinstance(stage_rem, dict) and stage_name in stage_rem:
+            stage_rem[stage_name] = int(stage_rem[stage_name]) + amt
+        return True
+
+
+def bind_operation_reservation(state: Any, pending_key: str, operation_id: str | None) -> bool:
+    """Atomically rekey a provisional reservation onto the accepted operation ID.
+
+    If ``operation_id`` is already reserved (e.g. concurrent idempotent replay),
+    releases the provisional slot cleanly instead of charging twice.
+    """
+    p_key = str(pending_key or "").strip()
+    real_key = str(operation_id or "").strip()
+    if not p_key:
+        return False
+    with _budget_lock_for(state):
+        reserved = getattr(state, "reserved_operations", None)
+        if not isinstance(reserved, dict):
+            return False
+        rec = reserved.get(p_key)
+        if not isinstance(rec, dict) or rec.get("released"):
+            return False
+        if not real_key or real_key == p_key:
+            return True
+        if real_key in reserved and not reserved[real_key].get("released"):
+            release_operation_turn(state, p_key)
+            reserved.pop(p_key, None)
+            return False
+        reserved[real_key] = reserved.pop(p_key)
+        return True
+
+
+def grant_progress_budget_tranche(
+    state: Any,
+    amount: int,
+    *,
+    progress_fingerprint: str,
+    reason: str,
+    stage: str = "implementation",
+) -> tuple[bool, str]:
+    """Grant a bounded automatic tranche iff previous work produced verified progress."""
+    if amount <= 0:
+        return False, "tranche amount must be positive"
+    if getattr(state, "phase", None) and str(getattr(state.phase, "value", state.phase)) == "WAITING_FOR_HUMAN":
+        return False, "cannot grant automatic tranche during human wait"
+    fp = str(progress_fingerprint or "").strip()
+    if not fp:
+        return False, "verified progress fingerprint required"
+    tranches = getattr(state, "budget_tranches", None) or []
+    if any(isinstance(t, dict) and t.get("progress_fingerprint") == fp for t in tranches):
+        return False, f"duplicate progress tranche already granted for fingerprint {fp[:12]}"
+    cap = int(getattr(state, "budget_cap", 0) or 0)
+    cur = int(getattr(state, "global_turn_budget", 0) or 0)
+    if cap > 0 and cur + amount > cap:
+        return False, f"tranche {amount} exceeds run budget cap ({cur} + {amount} > {cap})"
+    state.global_turn_budget = cur + amount
+    state.budget_exhausted = False
+    stage_rem = getattr(state, "stage_remaining", None)
+    if isinstance(stage_rem, dict):
+        stage_rem[stage] = int(stage_rem.get(stage, 0)) + amount
+    if isinstance(getattr(state, "budget_tranches", None), list):
+        state.budget_tranches.append({
+            "kind": "auto_progress_tranche",
+            "amount": amount,
+            "stage": stage,
+            "progress_fingerprint": fp,
+            "reason": str(reason),
+            "timestamp": _null_ts(),
+        })
+    return True, "tranche granted"
+
+
 __all__ = [
     "AttemptLedgerCorruptionError",
     "AttemptLedgerError",
@@ -1226,15 +1552,20 @@ __all__ = [
     "RetryContext",
     "RetryDecision",
     "RetryOutcome",
+    "allocate_work_graph_budget",
     "classify_failure",
     "compute_input_fingerprint",
+    "estimate_work_graph_budget",
     "evaluate_retry_budget",
     "finish_attempt",
     "find_active_attempt_for_operation",
+    "grant_progress_budget_tranche",
     "migrate_legacy_run_state",
     "record_deferral",
     "reconcile_attempts_after_restart",
+    "release_operation_turn",
     "renew_budget",
+    "reserve_operation_turn",
     "start_attempt",
     "validate_ledger",
 ]

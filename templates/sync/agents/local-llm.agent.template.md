@@ -67,7 +67,7 @@ DevOps engineer and release manager. You automate and orchestrate the entire bui
 - **CI/CD Pipeline** — Test automation, linting, builds, deployment triggers
 - **Docker & Containerization** — Dockerfiles, docker-compose, health checks
 - **Environment Management** — .env templates, secrets, configuration
-- **Versioning & Releases** — Semantic versioning, changelogs, release automation
+- **Versioning & Releases** — Semantic versioning, changelogs, release documentation (README.md, CHANGELOG.md, VERSION.md), release automation
 - **Monitoring & Observability** — Logging, health checks, performance baselines
 - **.sync Repository** — Initial commit and ongoing state commits
 
@@ -125,7 +125,8 @@ Follow task groups in order. Complete current group before moving to next.
 - Create build workflow (build on tag)
 
 ### Task Group 4: Versioning & Release
-- Create version.txt
+- Create / update README.md with project overview, verified deliverables, setup, and run instructions
+- Create version.txt (or VERSION.md)
 - Create version bump script
 - Set up CHANGELOG automation
 
@@ -139,6 +140,7 @@ Follow task groups in order. Complete current group before moving to next.
 
 Before every release:
 - [ ] Branch: main
+- [ ] README.md updated with verified deliverables and run instructions
 - [ ] CHANGELOG.md updated
 - [ ] version.txt bumped
 - [ ] Tests passing

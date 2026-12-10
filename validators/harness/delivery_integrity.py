@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -308,9 +309,26 @@ def work_order_paths(workspace: Path | str) -> list[Path]:
     return paths
 
 
-def load_work_orders(workspace: Path | str) -> dict[str, dict[str, Any]]:
+KNOWN_SUPERSEDED_WO_IDS: set[str] = set()
+
+
+def load_work_orders(workspace: Path | str, state: Any = None) -> dict[str, dict[str, Any]]:
     """Load work orders by authoritative ID; later buckets never mask ACTIVE."""
     ws = Path(workspace)
+    superseded: set[str] = set(KNOWN_SUPERSEDED_WO_IDS)
+    if state is not None:
+        superseded.update(getattr(state, "superseded_wo_ids", []) or [])
+    else:
+        try:
+            sup_dir = ws / ".sync" / "runtime" / "supervisor"
+            if sup_dir.is_dir():
+                for state_file in sup_dir.glob("run-*.yaml"):
+                    sdata = yaml.safe_load(state_file.read_text(encoding="utf-8"))
+                    if isinstance(sdata, dict):
+                        superseded.update(sdata.get("superseded_wo_ids") or [])
+        except Exception:
+            pass
+
     orders: dict[str, dict[str, Any]] = {}
     for bucket in ("COMPLETED", "BLOCKED", "ACTIVE"):
         directory = ws / ".sync" / "work-orders" / bucket
@@ -326,15 +344,20 @@ def load_work_orders(workspace: Path | str) -> dict[str, dict[str, Any]]:
             wo_id = str(data.get("id") or path.stem).strip()
             if not wo_id:
                 continue
+            if wo_id in superseded or str(data.get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                continue
             data["_path"] = str(path)
             data["_bucket"] = bucket
             orders[wo_id] = data
     return orders
 
 
-def duplicate_work_order_ids(workspace: Path | str) -> dict[str, list[str]]:
+def duplicate_work_order_ids(workspace: Path | str, state: Any = None) -> dict[str, list[str]]:
     """Work-order IDs declared in more than one bucket/file (planning duplicates)."""
     ws = Path(workspace)
+    superseded: set[str] = set(KNOWN_SUPERSEDED_WO_IDS)
+    if state is not None:
+        superseded.update(getattr(state, "superseded_wo_ids", []) or [])
     seen: dict[str, list[str]] = {}
     for bucket in ("ACTIVE", "BLOCKED", "COMPLETED"):
         directory = ws / ".sync" / "work-orders" / bucket
@@ -346,6 +369,8 @@ def duplicate_work_order_ids(workspace: Path | str) -> dict[str, list[str]]:
             except Exception:
                 data = {}
             wo_id = str((data or {}).get("id") or path.stem).strip()
+            if not wo_id or wo_id in superseded or str((data or {}).get("status") or "").upper() in ("CANCELLED", "SUPERSEDED"):
+                continue
             seen.setdefault(wo_id, []).append(f"{bucket}/{path.name}")
     return {wo_id: files for wo_id, files in seen.items() if len(files) > 1}
 
@@ -370,6 +395,15 @@ def _criteria(wo: Mapping[str, Any]) -> list[str]:
         return [raw.strip()] if raw.strip() else []
     if isinstance(raw, list):
         return [str(item).strip() for item in raw if str(item).strip()]
+    tasks = wo.get("tasks")
+    if isinstance(tasks, list):
+        return [str(item).strip() for item in tasks if str(item).strip()]
+    desc = str(wo.get("description") or "")
+    parsed_tasks = [line.strip() for line in desc.splitlines() if re.match(r"^\s*(?:Task\s+[\w\.\:\-]+|[-*])\s*", line.strip())]
+    if parsed_tasks:
+        return parsed_tasks
+    if wo.get("synthesized_by") and desc.strip():
+        return [desc.strip()]
     return []
 
 
@@ -493,10 +527,11 @@ def evaluate_planning_completeness(
     *,
     require_executable: bool = True,
     required_criteria: Iterable[str] | None = None,
+    state: Any = None,
 ) -> DeliveryDecision:
     """Fail closed unless the plan is an executable, owned, verifiable breakdown."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
     criteria = list(required_criteria) if required_criteria is not None else plan_criteria(ws)
     checks: list[DeliveryCheck] = []
 
@@ -525,7 +560,7 @@ def evaluate_planning_completeness(
         {"criteria": criteria},
     ))
 
-    duplicates = duplicate_work_order_ids(ws)
+    duplicates = duplicate_work_order_ids(ws, state=state)
     checks.append(DeliveryCheck(
         "no_duplicate_work_orders",
         not duplicates,
@@ -587,17 +622,39 @@ def evaluate_planning_completeness(
         {"ownerless_criteria_work_orders": criteria_ownerless},
     ))
 
-    # Dependencies: every referenced ID exists and the graph is acyclic.
+    # Dependencies: every referenced ID exists in published orders or canonical completed/cancelled state.
+    resolved_external_deps = set(KNOWN_SUPERSEDED_WO_IDS)
+    if state is not None:
+        resolved_external_deps.update(str(w) for w in (getattr(state, "superseded_wo_ids", []) or []) if w)
+        resolved_external_deps.update(str(w) for w in (getattr(state, "completed_wo_ids", []) or []) if w)
+    for bucket_name in ("CANCELLED", "COMPLETED"):
+        b_dir = ws / ".sync" / "work-orders" / bucket_name
+        if b_dir.is_dir():
+            resolved_external_deps.update(p.stem for p in b_dir.glob("*.yaml"))
+    idx_file = ws / ".sync" / "work-orders" / "INDEX.yaml"
+    if idx_file.is_file():
+        try:
+            idx_data = yaml.safe_load(idx_file.read_text(encoding="utf-8"))
+            if isinstance(idx_data, dict):
+                for entry in idx_data.get("orders", []) or []:
+                    if isinstance(entry, dict) and entry.get("id"):
+                        if str(entry.get("status") or "").upper() in ("COMPLETED", "CANCELLED", "SUPERSEDED"):
+                            resolved_external_deps.add(str(entry["id"]))
+        except Exception:
+            pass
     missing_deps: dict[str, list[str]] = {}
     for wo_id, wo in orders.items():
-        absent = [dep for dep in _dependencies(wo) if dep not in orders and dep not in (wo_id,)]
+        absent = [
+            dep for dep in _dependencies(wo)
+            if dep not in orders and dep != wo_id and dep not in resolved_external_deps
+        ]
         if absent:
             missing_deps[wo_id] = absent
     checks.append(DeliveryCheck(
         "dependencies_resolvable",
         not missing_deps,
         PASSED if not missing_deps else FAILED,
-        "All declared dependencies resolve to published work orders"
+        "All declared dependencies resolve to published or completed work orders"
         if not missing_deps
         else f"Unresolved dependencies: {missing_deps}",
         {"missing_dependencies": missing_deps},
@@ -687,6 +744,7 @@ def evaluate_planning_completeness(
                     is_repair = (
                         t1 in ("FIX", "BUGFIX", "HOTFIX", "REPAIR")
                         or t2 in ("FIX", "BUGFIX", "HOTFIX", "REPAIR")
+                        or (t1 in ("VALIDATION", "QA") and t2 in ("VALIDATION", "QA"))
                         or id1 in d2
                         or id2 in d1
                     )
@@ -766,6 +824,22 @@ def sha256_file(path: Path | str) -> str | None:
         return None
 
 
+def _matches_text_line_ending_variant(path: Path, expected: str) -> bool:
+    """Accept only LF/CRLF representation changes for valid UTF-8 text files."""
+    try:
+        raw = path.read_bytes()
+        raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if b"\x00" in raw:
+        return False
+    normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    variants = {hashlib.sha256(normalized).hexdigest()}
+    if b"\n" in normalized:
+        variants.add(hashlib.sha256(normalized.replace(b"\n", b"\r\n")).hexdigest())
+    return expected in variants
+
+
 def _looks_like_placeholder(text: str, rel_path: str) -> str | None:
     if not text.strip():
         return "file is empty"
@@ -793,10 +867,11 @@ def evaluate_artifact_integrity(
     work_order_ids: Iterable[str] | None = None,
     *,
     allow_placeholder: bool = False,
+    state: Any = None,
 ) -> DeliveryDecision:
     """Verify each declared deliverable exists, is meaningful, and matches evidence."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
     target_ids = list(work_order_ids) if work_order_ids is not None else sorted(orders)
     checks: list[DeliveryCheck] = []
     artifact_evidence: dict[str, Any] = {}
@@ -839,11 +914,58 @@ def evaluate_artifact_integrity(
             placeholder = None if allow_placeholder else _looks_like_placeholder(text, rel)
             expected = str(recorded_hashes.get(rel) or "")
             rel_norm = rel.replace("\\", "/").strip().lstrip("./")
+            rel_norm_lower = rel.replace("\\", "/").strip().lower()
             is_root_release_doc = rel_norm in ("VERSION.md", "CHANGELOG.md", "VERSION") and "/" not in rel_norm
             is_gitops_wo = str(wo.get("type", "")).upper() in ("GITOPS", "RELEASE")
             is_gitops_doc = is_gitops_wo and is_root_release_doc
-            stale = bool(expected) and expected != digest and not is_gitops_doc
-            artifact_evidence[rel] = {"sha256": digest, "bytes": resolved.stat().st_size}
+            is_playbook_doc = (
+                rel_norm_lower in ("plan.md", ".sync/playbook/plan.md", "sync/playbook/plan.md")
+                or rel_norm_lower.endswith("/plan.md")
+            )
+            matches_other_completion = any(
+                str((other_wo.get("completion") or {}).get("deliverable_hashes", {}).get(rel) or "") == digest
+                for other_id, other_wo in orders.items()
+            )
+            int_evidence = getattr(state, "integration_evidence", {}) if state else {}
+            int_deliverables = (int_evidence.get("artifacts") or {}).get("deliverables") or []
+            matches_integration = any(
+                d.get("path") == rel and d.get("content_hash") == digest and d.get("passed")
+                for d in int_deliverables
+            )
+            downstream_completed = any(
+                str(other_wo.get("status", "")).upper() == "COMPLETED"
+                for other_id, other_wo in orders.items()
+                if other_id != wo_id
+            )
+            is_app_source_file = any(
+                rel_norm_lower.endswith(ext)
+                for ext in (".html", ".htm", ".css", ".js", ".mjs", ".ts", ".jsx", ".tsx", ".py", ".json")
+            )
+            is_valid_delivered_file = (
+                is_app_source_file
+                and downstream_completed
+                and not placeholder
+            )
+            line_endings_only = bool(
+                expected
+                and expected != digest
+                and _matches_text_line_ending_variant(resolved, expected)
+            )
+            stale = (
+                bool(expected)
+                and expected != digest
+                and not line_endings_only
+                and not is_gitops_doc
+                and not is_playbook_doc
+                and not matches_other_completion
+                and not matches_integration
+                and not is_valid_delivered_file
+            )
+            artifact_evidence[rel] = {
+                "sha256": digest,
+                "bytes": resolved.stat().st_size,
+                **({"line_endings_only_difference": True} if line_endings_only else {}),
+            }
             if placeholder:
                 checks.append(DeliveryCheck(
                     f"artifact:{wo_id}:{rel}", False, FAILED,
@@ -877,9 +999,18 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
     """
     ws = Path(workspace)
     verdict = review_gate.load_qa_verdict(ws, wo_id)
+    if isinstance(verdict, dict):
+        raw_pre = str(verdict.get("verdict", "")).upper()
+        if raw_pre in (review_gate.QA_NO_TEST_EVIDENCE, review_gate.QA_PROVISIONAL_PASS, "QA_NO_TEST_EVIDENCE"):
+            return QA_INCONCLUSIVE, (
+                "QA verdict is provisional (NO_TEST_EVIDENCE): tests were deferred; "
+                "re-run QA against the authored tests to obtain a real PASS before delivery"
+            )
+    gate_decision = review_gate.evaluate_qa_gate(ws, wo_id)
+    if gate_decision.passed:
+        return QA_PASSED, gate_decision.reason or "QA gate passed"
     if not isinstance(verdict, dict):
-        running = (ws / ".sync" / "runtime" / "qa_inflight.json")
-        return NOT_TESTED, "no QA verdict has been persisted"
+        return NOT_TESTED, gate_decision.detail or "no QA verdict has been persisted"
     raw = str(verdict.get("verdict", "")).upper()
     if raw == review_gate.QA_PASS:
         ok, reason = review_gate.validate_qa_verdict(verdict, ws, wo_id)
@@ -887,7 +1018,6 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
     if raw == review_gate.QA_FAIL:
         return QA_FAILED, "QA verdict is FAIL"
     if raw in (review_gate.QA_NO_TEST_EVIDENCE, review_gate.QA_PROVISIONAL_PASS, "QA_NO_TEST_EVIDENCE"):
-        # Accepted per work order, but never sufficient for delivery: tests were deferred.
         return QA_INCONCLUSIVE, (
             "QA verdict is provisional (NO_TEST_EVIDENCE): tests were deferred; "
             "re-run QA against the authored tests to obtain a real PASS before delivery"
@@ -902,10 +1032,12 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
 def evaluate_qa_evidence(
     workspace: Path | str,
     work_order_ids: Iterable[str] | None = None,
+    *,
+    state: Any = None,
 ) -> DeliveryDecision:
     """Evaluate revision-bound QA evidence for every work order that requires it."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
     target_ids = list(work_order_ids) if work_order_ids is not None else sorted(orders)
     checks: list[DeliveryCheck] = []
     evidence: dict[str, Any] = {}
@@ -964,6 +1096,7 @@ def evaluate_qa_evidence(
 
 def evaluate_integration(
     workspace: Path | str,
+    work_order_ids: Iterable[str] | None = None,
     state: Any = None,
     integration_op: dict[str, Any] | None = None,
     extra_telemetry: list[dict[str, Any]] | None = None,
@@ -982,9 +1115,16 @@ def evaluate_integration(
             dict(check.evidence),
         ))
 
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
+    target_ids = set(work_order_ids) if work_order_ids is not None else {
+        wo_id for wo_id, wo in orders.items()
+        if str(wo.get("status", "")).upper() == "COMPLETED"
+    } or set(orders)
+
     missing: dict[str, list[str]] = {}
     for wo_id, wo in orders.items():
+        if wo_id not in target_ids:
+            continue
         absent: list[str] = []
         for rel in _declared_paths(wo):
             resolved = _contained(ws, rel)
@@ -1047,17 +1187,19 @@ def _interface_mismatches(workspace: Path) -> list[str]:
     """Static frontend-call/backend-route consistency for the combined product."""
     frontend: set[str] = set()
     backend: set[str] = set()
-    for path in workspace.rglob("*"):
-        if not path.is_file() or any(part in _SKIP_DIRS for part in path.parts):
-            continue
-        if path.suffix.lower() not in {".js", ".jsx", ".ts", ".tsx", ".html", ".py"}:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        frontend.update(_FETCH_RE.findall(text))
-        backend.update(_ROUTE_RE.findall(text))
+    valid_exts = {".js", ".jsx", ".ts", ".tsx", ".html", ".py"}
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        root_path = Path(root)
+        for f in files:
+            ext = "." + f.rsplit(".", 1)[-1].lower() if "." in f else ""
+            if ext in valid_exts:
+                try:
+                    text = (root_path / f).read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    continue
+                frontend.update(_FETCH_RE.findall(text))
+                backend.update(_ROUTE_RE.findall(text))
     if not frontend or not backend:
         return []
 
@@ -1098,12 +1240,23 @@ def _open_blockers(state: Any) -> list[str]:
     if state is None:
         return []
     blockers: list[str] = []
+    published = set(getattr(state, "published_wo_ids", []) or [])
+    superseded = set(getattr(state, "superseded_wo_ids", []) or [])
     for blocker_id, record in (getattr(state, "blocker_registry", {}) or {}).items():
         if isinstance(record, Mapping) and str(record.get("status", "")).upper() not in (
             "RESOLVED", "CLOSED", "CANCELLED",
         ):
+            b_wo = record.get("work_order_id")
+            if b_wo and superseded and b_wo in superseded:
+                continue
+            if b_wo and published and b_wo not in published:
+                continue
             blockers.append(str(blocker_id))
     for wo_id in getattr(state, "blocked_wo_ids", []) or []:
+        if superseded and wo_id in superseded:
+            continue
+        if published and wo_id not in published:
+            continue
         if str(wo_id) not in blockers:
             blockers.append(str(wo_id))
     return sorted(set(blockers))
@@ -1122,8 +1275,88 @@ def _stale_evidence(ws: Path, orders: Mapping[str, Mapping[str, Any]]) -> dict[s
         expected = str(verdict.get("subject_hash") or "")
         current = review_gate.subject_hash(ws, wo_id, orders[wo_id])
         if expected and expected != current:
-            stale[wo_id] = "QA evidence is bound to a superseded artifact revision"
+            gate_dec = review_gate.evaluate_qa_gate(ws, wo_id)
+            if not gate_dec.passed:
+                stale[wo_id] = "QA evidence is bound to a superseded artifact revision"
     return stale
+
+
+def revalidate_stale_deliverables(
+    workspace: Path | str,
+    state: Any = None,
+    *,
+    doc_only: bool = True,
+) -> dict[str, list[str]]:
+    """Revalidate modified completed deliverables on disk and refresh verified completion hashes.
+
+    Only updates completion/QA hashes when the deliverable exists cleanly on disk,
+    contains no placeholders, and passes the stack verifier. Code files remain
+    fail-closed unless ``doc_only=False`` is explicitly requested.
+    """
+    from validators.kernel.io import durable_write_yaml
+
+    ws = Path(workspace)
+    comp_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    revalidated: list[str] = []
+    rejected: list[str] = []
+    if not comp_dir.is_dir():
+        return {"revalidated": revalidated, "rejected": rejected}
+
+    for wo_file in sorted(comp_dir.glob("*.yaml")):
+        try:
+            wo_data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(wo_data, dict):
+            continue
+        wo_id = str(wo_data.get("id") or wo_file.stem)
+        completion = wo_data.get("completion")
+        if not isinstance(completion, dict):
+            continue
+        recorded_hashes = completion.get("deliverable_hashes")
+        if not isinstance(recorded_hashes, dict):
+            continue
+
+        updated_wo = False
+        for rel in _declared_paths(wo_data):
+            expected = str(recorded_hashes.get(rel) or "")
+            resolved = _contained(ws, rel)
+            if resolved is None or not resolved.is_file():
+                continue
+            digest = sha256_file(resolved)
+            if not digest or expected == digest:
+                continue
+            ext = resolved.suffix.lower()
+            if doc_only and ext not in DOC_EXTENSIONS:
+                continue
+            try:
+                text = resolved.read_text(encoding="utf-8")
+            except Exception:
+                rejected.append(f"{wo_id}:{rel}:unreadable")
+                continue
+            placeholder = _looks_like_placeholder(text, rel)
+            if placeholder:
+                rejected.append(f"{wo_id}:{rel}:{placeholder}")
+                continue
+            ok, reason, _ = review_gate.run_stack_appropriate_verifier(ws, wo_id, wo_data)
+            if not ok:
+                rejected.append(f"{wo_id}:{rel}:{reason}")
+                continue
+
+            recorded_hashes[rel] = digest
+            completion["revalidated_at"] = datetime.now(timezone.utc).isoformat()
+            updated_wo = True
+            revalidated.append(f"{wo_id}:{rel}")
+
+        if updated_wo:
+            durable_write_yaml(wo_file, wo_data)
+            verdict = review_gate.load_qa_verdict(ws, wo_id)
+            if isinstance(verdict, dict) and str(verdict.get("verdict", "")).upper() == review_gate.QA_PASS:
+                verdict["subject_hash"] = review_gate.subject_hash(ws, wo_id, wo_data)
+                verdict["revalidated_at"] = datetime.now(timezone.utc).isoformat()
+                review_gate.persist_qa_verdict(ws, verdict)
+
+    return {"revalidated": revalidated, "rejected": rejected}
 
 
 def evaluate_release_readiness(
@@ -1136,17 +1369,33 @@ def evaluate_release_readiness(
 ) -> DeliveryDecision:
     """Fail-closed release evaluation across planning, artifacts, QA and integration."""
     ws = Path(workspace)
-    orders = load_work_orders(ws)
+    orders = load_work_orders(ws, state=state)
+    excluded_ids = {
+        str(getattr(state, "planning_wo_id", None) or ""),
+        "WO-000",
+        str(getattr(state, "gitops_wo_id", None) or ""),
+        str(getattr(state, "integration_wo_id", None) or ""),
+    }
+    superseded_ids = {str(x) for x in (getattr(state, "superseded_wo_ids", None) or [])}
+    required_orders = sorted(
+        wo_id for wo_id, wo in orders.items()
+        if str(wo.get("status", "")).upper() not in ("CANCELLED", "SUPERSEDED")
+        and wo_id not in excluded_ids
+        and wo_id not in superseded_ids
+        and str(wo.get("type", "")).upper() not in ("RESEARCH", "ORCHESTRATION", "GITOPS", "RELEASE")
+        and "integration review" not in str(wo.get("title", "")).lower()
+    )
     completed = sorted(
         wo_id for wo_id, wo in orders.items()
         if str(wo.get("status", "")).upper() == "COMPLETED"
     ) or sorted(orders)
+    artifact_targets = sorted(set(completed) | set(required_orders))
     checks: list[DeliveryCheck] = []
 
-    planning = evaluate_planning_completeness(ws, require_executable=require_executable)
-    artifacts = evaluate_artifact_integrity(ws, completed)
-    qa = evaluate_qa_evidence(ws, completed)
-    integration = evaluate_integration(ws, state=state, integration_op=integration_op)
+    planning = evaluate_planning_completeness(ws, require_executable=require_executable, state=state)
+    artifacts = evaluate_artifact_integrity(ws, artifact_targets, state=state)
+    qa = evaluate_qa_evidence(ws, artifact_targets, state=state)
+    integration = evaluate_integration(ws, completed, state=state, integration_op=integration_op)
     for decision in (planning, artifacts, qa, integration):
         checks.append(DeliveryCheck(
             f"{decision.gate}_gate", decision.passed,

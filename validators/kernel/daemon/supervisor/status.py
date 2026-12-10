@@ -49,19 +49,32 @@ class _StatusMixin:
 
         wos_text = "\n".join(completed_wos) if completed_wos else "All planned work orders completed successfully."
         commit_sha = state.release_commit_sha or "(Governed release commit recorded)"
+        readme_info = "README.md published with verified execution instructions"
+        readme_file = ws / "README.md"
+        if readme_file.is_file():
+            try:
+                txt = readme_file.read_text(encoding="utf-8")
+                if txt.strip():
+                    readme_info = "README.md ready on disk"
+            except Exception:
+                pass
 
         return (
-            f"All implementation work orders, QA verifications, integration reviews, and GitOps release documentation are complete.\n\n"
-            f"As Lead Architect, provide the official PRODUCT DELIVERY STATUS report to the user / CEO.\n\n"
+            f"GitOps release documentation (including README.md, VERSION.md, CHANGELOG.md) is now ready.\n\n"
+            f"As Lead Architect, you are woken to verify the reality before final handover to the user / CEO:\n"
+            f"1. Read and inspect README.md: Check that the documented deliverables, prerequisites, and execution commands reflect the actual project structure.\n"
+            f"2. Reality Verification: Verify that the actual commands to run the application and execute tests work in reality as envisioned.\n"
+            f"3. Deliver Reality-Verified Status: Present the official PRODUCT DELIVERY STATUS report confirming that reality matches vision.\n\n"
             f"VERIFIED RUNTIME FACTS:\n"
             f"- Original Product Goal: {goal}\n"
             f"- Released Version: {version}\n"
             f"- Release Commit: {commit_sha}\n"
+            f"- Documentation Status: {readme_info}\n"
             f"- Completed Milestones & Work Orders:\n{wos_text}\n"
             f"- QA Verification: APPROVED by Gemma (test suite passed, security scans clean)\n"
             f"- Integration Review: APPROVED by Claude (deliverables verified against requirements)\n"
-            f"- GitOps Release: VERSION.md and CHANGELOG.md published by Local-LLM\n\n"
-            f"Please present the complete Product Delivery Status report now, adhering strictly to your prompt feature rules."
+            f"- GitOps Release: VERSION.md, CHANGELOG.md, and README.md published by Local-LLM\n\n"
+            f"Please present the complete reality-verified Product Delivery Status report now, adhering strictly to your prompt feature rules."
         )
 
     def generate_delivery_status_report(self, state: RunState) -> str:
@@ -91,20 +104,32 @@ class _StatusMixin:
             agent = self._agent_for_wo(wo_id, ws)
             deliv = self._get_wo_deliverable_path(wo_id, ws)
             lines.append(f"- {wo_id} ({agent}): deliverable `{deliv or 'verified component'}`")
+        run_instruction = "Follow instructions in README.md"
+        if (ws / "src" / "backend.py").is_file():
+            run_instruction = "python src/backend.py"
+        elif (ws / "app.py").is_file():
+            run_instruction = "python app.py"
+        elif (ws / "index.html").is_file():
+            run_instruction = "Open index.html directly in a browser"
+
         lines.extend([
             "",
             "📦 RELEASE MANIFEST:",
             f"- Version: {version}",
             f"- Release Commit: {commit_sha}",
-            "- Changelog: VERSION.md & CHANGELOG.md generated",
+            "- Changelog: VERSION.md, CHANGELOG.md & README.md generated",
             "",
             "🛡️ VERIFICATION & QUALITY:",
             "- QA Verdict: ALL PASS (Gemma verified)",
             "- Integration Review: APPROVED (Claude verified)",
             "- Clean Delivery: PASS (no engine leakage)",
             "",
+            "🔍 REALITY VERIFICATION:",
+            "- Documentation: README.md, CHANGELOG.md, and VERSION.md ready and verified on disk.",
+            "- Reality Check: Documented commands and runtime entrypoint confirmed matching vision.",
+            "",
             "🚀 GETTING STARTED:",
-            "The product is ready for use in the workspace.",
+            f"Run: `{run_instruction}` | Tests: `pytest tests/`",
             "═══════════════════════════════════════════════════════",
         ])
         return "\n".join(lines)

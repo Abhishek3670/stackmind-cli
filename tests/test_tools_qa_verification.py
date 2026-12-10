@@ -225,6 +225,7 @@ def test_submit_qa_verdict_persists_schema_conforming_json(tmp_path):
     # Validate against strict schema
     valid, errors = validate_qa_verdict(doc, tmp_path, "WO-010")
     assert valid is True, f"Validation errors: {errors}"
+    assert ".sync/reviews/qa/WO-010.json" in gemma_gw.written_files
 
 
 def test_submit_qa_verdict_role_enforcement(tmp_path):
@@ -257,5 +258,117 @@ def test_compute_file_hash(tmp_path):
     # Non-existent file
     res_missing = gemma_gw.compute_file_hash("nonexistent.txt")
     assert res_missing["exists"] is False
+
+
+def test_extract_unstructured_fallback_qa_history_handling(tmp_path):
+    """Verify _extract_unstructured_fallback handles QA review tasks without NameError on history."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from validators.harness.runner.completion import _CompletionMixin
+    from validators.harness.runner.models import HarnessTask, LLMRequest
+
+    class DummyMixin(_CompletionMixin):
+        def __init__(self, project_path):
+            self.project_path = project_path
+
+    mixin = DummyMixin(tmp_path)
+    task = HarnessTask(
+        identifier="WO-006",
+        title="Mandatory QA review for work order WO-006",
+        kind="validation",
+        work_order_id="WO-006",
+        work_order_type="QA",
+        path=tmp_path / ".sync" / "work-orders" / "ACTIVE" / "WO-006.yaml",
+        body="Verify deliverables",
+        query="",
+    )
+    req = LLMRequest(
+        agent="gemma",
+        session_count=1,
+        task=task,
+        context=MagicMock(),
+        retrieval=MagicMock(),
+    )
+
+    # 1. history=None (must not raise NameError)
+    payload, written = mixin._extract_unstructured_fallback(
+        request=req,
+        raw_text="Finished checking tests.",
+        tool_runtime=None,
+        written_files=[],
+        history=None,
+    )
+    assert payload["status"] in ("completed", "blocked")
+
+    # 2. history with submit_qa_verdict tool call
+    tc = SimpleNamespace(
+        name="submit_qa_verdict",
+        arguments={"wo_id": "WO-006", "verdict": "PASS"},
+    )
+    msg = SimpleNamespace(role="assistant", tool_calls=[tc])
+    payload2, written2 = mixin._extract_unstructured_fallback(
+        request=req,
+        raw_text="All tests pass.",
+        tool_runtime=None,
+        written_files=[],
+        history=[msg],
+    )
+    assert payload2["status"] == "completed"
+    assert ".sync/reviews/qa/WO-006.json" in written2
+
+
+def test_qa_test_side_effects_excluded_from_scope_gate(tmp_path):
+    """Verify test side effects (like data/cards.json) are not treated as QA scope violations."""
+    from validators.harness.contract_gate import verify_post_execution, _is_ephemeral_test_file
+    from validators.harness.runner.models import HarnessTask, HarnessDecision
+
+    # 1. Ephemeral path check
+    assert _is_ephemeral_test_file(".pytest_cache/v/cache") is True
+    assert _is_ephemeral_test_file("__pycache__/foo.cpython-312.pyc") is True
+    assert _is_ephemeral_test_file("coverage/lcov.info") is True
+
+    # 2. Setup QA contract allowing only .sync/reviews/**
+    contract_dir = tmp_path / ".sync" / "contracts"
+    contract_dir.mkdir(parents=True, exist_ok=True)
+    contract_yaml = """
+schema_version: 1
+work_order_id: WO-026
+agent: gemma
+write_mode: read-write
+scope:
+  allow:
+    - .sync/reviews/**
+budget:
+  max_files_touched: 5
+"""
+    (contract_dir / "WO-026.yaml").write_text(contract_yaml, encoding="utf-8")
+
+    task = HarnessTask(
+        identifier="WO-026",
+        title="Mandatory QA review for work order WO-026",
+        kind="validation",
+        work_order_id="WO-026",
+        work_order_type="QA",
+        path=tmp_path / ".sync" / "work-orders" / "ACTIVE" / "WO-026.yaml",
+        body="Verify deliverables",
+        query="",
+    )
+    decision = HarnessDecision(
+        status="completed",
+        summary="QA passed",
+        report_markdown="QA passed",
+        blockers=(),
+        release_target=None,
+        retrieval_queries=(),
+        uncertainty=None,
+        modified_files=[".sync/reviews/qa/WO-026.json"],
+    )
+
+    # QA's observed files may include process side effects like data/cards.json
+    # verify_post_execution must safely ignore undeclared non-review files during QA validation
+    observed_with_side_effects = (".sync/reviews/qa/WO-026.json", "data/cards.json")
+    verify_post_execution(tmp_path, "gemma", task, decision, observed_files=observed_with_side_effects)
+
+
 
 

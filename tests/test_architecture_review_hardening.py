@@ -397,3 +397,126 @@ def test_qa_infra_retries_capped_at_max(tmp_path: Path) -> None:
     assert "infrastructure" in (state.error or "").lower()
 
 
+def test_qa_validation_work_order_not_misclassified_as_gitops(tmp_path: Path) -> None:
+    """A QA/VALIDATION work order with 'Release Readiness' in title must not be classified as GitOps."""
+    from validators.harness.authoring_role import is_gitops_work_order
+
+    wo_data = {
+        "id": "WO-002",
+        "type": "VALIDATION",
+        "title": "QA & Release Readiness",
+        "assigned_agents": ["gemma"],
+        "deliverable": {"type": "code", "path": "tests/test_qa_release_readiness.py"},
+    }
+    assert is_gitops_work_order(wo_data) is False
+
+    supervisor, _, state = _make_state(tmp_path, ["WO-001", "WO-002"])
+    state.gitops_wo_id = None
+    wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    wo_dir.mkdir(parents=True, exist_ok=True)
+    (wo_dir / "WO-002.yaml").write_text(yaml.safe_dump(wo_data), encoding="utf-8")
+
+    gitops_id = supervisor._find_gitops_wo(tmp_path, state)
+    assert gitops_id is None
+
+
+def test_reconciled_work_order_with_tasks_in_desc_passes_planning_gate(tmp_path: Path) -> None:
+    """Work orders synthesized without explicit acceptance_criteria list fall back to description tasks."""
+    from validators.harness.delivery_integrity import evaluate_planning_completeness
+
+    playbook_dir = tmp_path / ".sync" / "playbook"
+    playbook_dir.mkdir(parents=True, exist_ok=True)
+    (playbook_dir / "PLAN.md").write_text(
+        "# Plan\n\n## Acceptance Criteria\n- Task 1: form validation\n", encoding="utf-8"
+    )
+
+    wo_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
+    wo_dir.mkdir(parents=True, exist_ok=True)
+    (wo_dir / "WO-008.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-008",
+            "type": "FEATURE",
+            "title": "Form Validation",
+            "status": "COMPLETED",
+            "description": "Task 1: form validation\nTask 2: error states\n",
+            "deliverable": {"type": "code", "path": "src/backend.py"},
+            "assigned_agents": ["codex"],
+            "dependencies": [],
+            "synthesized_by": "reconcile",
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / ".sync" / "contracts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".sync" / "contracts" / "WO-008.yaml").write_text("contract: 1", encoding="utf-8")
+
+    decision = evaluate_planning_completeness(tmp_path, require_executable=False)
+    assert not any("acceptance criteria" in issue.lower() for issue in decision.issues)
+
+
+def test_multi_milestone_deliverable_augmentation_not_flagged_as_stale(tmp_path: Path) -> None:
+    """When a file is augmented by a later completed work order, earlier WO hash must not be flagged stale."""
+    import hashlib
+    from validators.harness.delivery_integrity import evaluate_artifact_integrity
+
+    wo_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
+    wo_dir.mkdir(parents=True, exist_ok=True)
+
+    # Initial file from WO-001
+    (tmp_path / "index.html").write_text("<html><body>v2 with extra sections</body></html>", encoding="utf-8")
+    h2 = hashlib.sha256((tmp_path / "index.html").read_bytes()).hexdigest()
+
+    (wo_dir / "WO-001.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-001",
+            "type": "FEATURE",
+            "status": "COMPLETED",
+            "deliverable": {"type": "code", "path": "index.html"},
+            "completion": {"deliverable_hashes": {"index.html": "old_hash_v1"}},
+        }),
+        encoding="utf-8",
+    )
+    (wo_dir / "WO-004.yaml").write_text(
+        yaml.safe_dump({
+            "id": "WO-004",
+            "type": "FEATURE",
+            "status": "COMPLETED",
+            "deliverable": {"type": "code", "path": "index.html"},
+            "completion": {"deliverable_hashes": {"index.html": h2}},
+        }),
+        encoding="utf-8",
+    )
+
+    decision = evaluate_artifact_integrity(tmp_path, ["WO-001", "WO-004"])
+    assert decision.passed is True
+    assert not any("stale" in issue.lower() for issue in decision.issues)
+
+
+def test_unpublished_work_order_blocker_does_not_block_release_readiness(tmp_path: Path) -> None:
+    """Blockers on un-published work orders from older runs must not block release."""
+    from validators.harness.delivery_integrity import _open_blockers
+    from validators.kernel.daemon.supervisor.models import RunState
+
+    state = RunState(
+        run_id="run-123",
+        product_goal="test",
+        session_id="s-123",
+        workspace=str(tmp_path),
+        published_wo_ids=["WO-001", "WO-004"],
+        blocker_registry={
+            "blk-WO-002-0001": {
+                "blocker_id": "blk-WO-002-0001",
+                "work_order_id": "WO-002",
+                "status": "OPEN",
+            },
+            "blk-WO-001-0001": {
+                "blocker_id": "blk-WO-001-0001",
+                "work_order_id": "WO-001",
+                "status": "RESOLVED",
+            },
+        },
+    )
+    open_blks = _open_blockers(state)
+    assert open_blks == []
+
+
+

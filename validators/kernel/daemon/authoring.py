@@ -7,11 +7,17 @@ both tool-using cloud models and conversational local models (Ollama, vLLM).
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import yaml
+
+logger = logging.getLogger("stackmind.authoring")
 
 from validators.harness.authoring_gate import AuthoringGate
 from validators.harness.plan import parse_plan, PlanStructure, TechStack, PlanValidationError, parse_tech_stack, PlanMilestone
@@ -259,12 +265,14 @@ def extract_deliverable_spec(
                 or (stack and stack.frontend_framework in ("react", "vue", "svelte"))
                 or any(kw in combined_lower for kw in ("jest", "mocha", "vitest", "playwright", "cypress"))
             )
+            slug = _slugify(milestone_title)
+            stem = slug if slug.startswith("test_") else f"test_{slug}"
             if is_js_qa:
-                test_path = f"tests/test_{_slugify(milestone_title)}.test.js"
+                test_path = f"tests/{stem}.test.js"
             elif stack and stack.backend_language == "go":
-                test_path = f"tests/{_slugify(milestone_title)}_test.go"
+                test_path = f"tests/{slug.removeprefix('test_')}_test.go"
             else:
-                test_path = f"tests/test_{_slugify(milestone_title)}.py"
+                test_path = f"tests/{stem}.py"
 
         return {
             "type": "code",
@@ -430,7 +438,7 @@ def determine_assigned_agent(
         return "gemini", "frontend"
 
     # GitOps checks
-    if re.search(r"\b(?:release|git|deploy|packaging|version|gitops|changelog)\b", combined):
+    if re.search(r"\b(?:release|git|deploy|packaging|version|gitops|changelog|readme)\b", combined):
         return "local-llm", "gitops"
 
     # Implementation / backend logic belongs to Codex (even if tasks include unit tests)
@@ -538,16 +546,17 @@ def derive_implementation_estimate(
         and not any(_is_test_path(f) for f in expected)
     ):
         stem = Path(deliv_norm).stem
+        test_stem = stem if stem.startswith("test_") else f"test_{stem}"
         ext = Path(deliv_norm).suffix.lower()
         if ext in (".js", ".jsx", ".ts", ".tsx", ".mjs") or (stack and stack.backend_language in ("javascript", "typescript")):
             test_ext = ".test.ts" if (ext in (".ts", ".tsx") or (stack and stack.backend_language == "typescript")) else ".test.js"
-            expected.append(f"tests/test_{stem}{test_ext}")
+            expected.append(f"tests/{test_stem}{test_ext}")
         elif ext == ".go" or (stack and stack.backend_language == "go"):
             expected.append(f"tests/{stem}_test.go")
         elif ext == ".rs" or (stack and stack.backend_language == "rust"):
-            expected.append(f"tests/test_{stem}.rs")
+            expected.append(f"tests/{test_stem}.rs")
         else:
-            expected.append(f"tests/test_{stem}.py")
+            expected.append(f"tests/{test_stem}.py")
 
     return {
         "expected_files": expected,
@@ -692,8 +701,6 @@ def build_child_contract(
         ])
     elif role_norm in ("qa", "gemma"):
         allow_rules.extend([
-            # QA verdict channel: gemma delivers verdicts to the Architect
-            {"module": ".sync/inbox/claude/**"},
             {"module": "tests/**"},
             {"module": "test/**"},
             {"module": "src/**"},
@@ -782,8 +789,6 @@ def build_child_contract(
         if other_agent == agent_id:
             continue
         # Exclude permitted protocol routing channels
-        if role_norm in ("qa", "gemma") and other_agent in ("claude", "codex", "gemini"):
-            continue
         if role_norm in ("backend", "frontend", "codex", "gemini") and other_agent in ("gemma", "claude"):
             continue
         if role_norm in ("architecture", "claude"):
@@ -859,23 +864,28 @@ def validate_work_orders_ownership(wos: list[dict[str, Any]]) -> tuple[bool, lis
     def are_serialized(wo_a: str, wo_b: str) -> bool:
         return _is_descendant(wo_b, wo_a) or _is_descendant(wo_a, wo_b)
 
-    file_to_wos: dict[str, list[str]] = {}
-    for wo in wos:
-        wo_id = str(wo.get("id") or "")
-        paths = extract_declared_deliverable_paths(wo)
-        for p in paths:
-            file_to_wos.setdefault(p, []).append(wo_id)
+    from validators.kernel.work_order_ops import deliverable_paths_overlap, normalize_deliverable_path
 
-    for file_path, claiming_wos in sorted(file_to_wos.items()):
-        if len(claiming_wos) > 1:
-            for i in range(len(claiming_wos)):
-                for j in range(i + 1, len(claiming_wos)):
-                    wo_a = claiming_wos[i]
-                    wo_b = claiming_wos[j]
-                    if not are_serialized(wo_a, wo_b):
+    wo_paths = {
+        str(wo.get("id") or ""): sorted({
+            normalize_deliverable_path(path)
+            for path in extract_declared_deliverable_paths(wo)
+            if normalize_deliverable_path(path)
+        })
+        for wo in wos
+    }
+    for i, wo_a in enumerate(wos):
+        id_a = str(wo_a.get("id") or "")
+        for wo_b in wos[i + 1:]:
+            id_b = str(wo_b.get("id") or "")
+            if id_a == id_b or are_serialized(id_a, id_b):
+                continue
+            for path_a in wo_paths.get(id_a, []):
+                for path_b in wo_paths.get(id_b, []):
+                    if deliverable_paths_overlap(path_a, path_b):
                         errors.append(
-                            f"Overlapping file ownership detected for '{file_path}': "
-                            f"work orders '{wo_a}' and '{wo_b}' claim the same deliverable concurrently "
+                            f"Overlapping file ownership detected for '{path_a}' and '{path_b}': "
+                            f"work orders '{id_a}' and '{id_b}' claim overlapping deliverables "
                             f"without dependency ordering"
                         )
 
@@ -1085,6 +1095,255 @@ def get_next_work_order_int(workspace: Path | str) -> int:
     return max_id + 1
 
 
+def _normalize_wo_batch_signature(
+    proposed_wos: list[dict[str, Any]],
+    normalize_path_fn: Any,
+    *,
+    include_priority: bool = True,
+    map_slot_ids: bool = True,
+) -> list[dict[str, Any]]:
+    """Build a canonical fingerprint over execution/verification fields, excluding unstable IDs."""
+    slot_map = (
+        {
+            str(w.get("id")).strip(): f"__slot_{idx}"
+            for idx, w in enumerate(proposed_wos)
+            if isinstance(w, dict) and w.get("id")
+        }
+        if map_slot_ids
+        else {}
+    )
+    skip_keys = {"id", "created", "updated", "status"}
+    if not include_priority:
+        # Markdown auto-decomposition assigns P0 only when start_idx == 1, which flips on retry.
+        skip_keys.add("priority")
+    signature: list[dict[str, Any]] = []
+    for w in proposed_wos:
+        if not isinstance(w, dict):
+            signature.append({"raw": str(w)})
+            continue
+        item: dict[str, Any] = {}
+        for k, v in sorted(w.items()):
+            if k in skip_keys:
+                continue
+            if k == "dependencies":
+                item[k] = [slot_map.get(str(d).strip(), str(d).strip()) for d in (v or []) if str(d).strip()]
+            elif k == "deliverable":
+                if isinstance(v, dict):
+                    item[k] = {
+                        **v,
+                        **({"path": normalize_path_fn(v["path"])} if v.get("path") else {}),
+                    }
+                else:
+                    item[k] = normalize_path_fn(v) if v else v
+            elif k == "deliverables":
+                norm_list = []
+                for extra in (v or []):
+                    if isinstance(extra, dict):
+                        norm_list.append({
+                            **extra,
+                            **({"path": normalize_path_fn(extra["path"])} if extra.get("path") else {}),
+                        })
+                    else:
+                        norm_list.append(normalize_path_fn(extra) if extra else extra)
+                item[k] = norm_list
+            else:
+                item[k] = v
+        signature.append(item)
+    return signature
+
+
+def _wo_record_digest(rec: dict[str, Any], normalize_path_fn: Any) -> str:
+    """Compute canonical content digest of a single committed work-order record."""
+    norm = _normalize_wo_batch_signature(
+        [rec], normalize_path_fn, include_priority=True, map_slot_ids=False,
+    )[0]
+    return hashlib.sha256(json.dumps(norm, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+
+
+def _build_synthesized_artifacts_for_wo(
+    ws: Path,
+    wo: dict[str, Any],
+    tech_stack: TechStack | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    """Derive canonical work-order and contract records deterministically from a proposal item."""
+    wo_id = str(wo.get("id"))
+    assigned = wo.get("assigned_agents", ["codex"])
+    has_explicit_assigned = bool(wo.get("assigned_agents"))
+    primary_agent = assigned[0] if assigned else "codex"
+    title = wo.get("title", f"Work order {wo_id}")
+    desc = wo.get("description", title)
+    deps = wo.get("dependencies", [])
+    prio = wo.get("priority", "P1")
+    deliv = wo.get("deliverable") or {}
+    if isinstance(deliv, str):
+        deliv = {"path": deliv}
+
+    if not has_explicit_assigned:
+        detected_agent, _detected_role = determine_assigned_agent(title, [desc], agent_hint=primary_agent)
+        if primary_agent == "codex" and detected_agent in ("gemini", "gemma", "local-llm"):
+            primary_agent = detected_agent
+
+    deliv_path = str(deliv.get("path") or "")
+    is_test_path = deliv_path.startswith("tests/") or "test" in Path(deliv_path).name
+    if primary_agent == "gemma" and deliv_path and not is_test_path:
+        if any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")):
+            primary_agent = "gemini"
+        else:
+            primary_agent = "codex"
+
+    if primary_agent in ("claude", "architecture"):
+        if is_test_path:
+            primary_agent = "gemma"
+        elif any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in deliv_path:
+            primary_agent = "gemini"
+        else:
+            primary_agent = "codex"
+
+    role = "backend"
+    if primary_agent == "gemini":
+        role = "frontend"
+    elif primary_agent == "gemma":
+        role = "qa"
+    elif primary_agent in ("local-llm", "gitops"):
+        role = "gitops"
+
+    if not deliv.get("path") or (primary_agent == "gemini" and str(deliv.get("path")).endswith(".txt")):
+        deliv = extract_deliverable_spec(title, [desc], role, stack=tech_stack, project_path=ws)
+
+    if deliv.get("type") == "blocked":
+        raise PlanValidationError(
+            f"Cannot synthesize work order {wo_id}: {deliv.get('error') or deliv.get('description')}"
+        )
+
+    combined_task_text = f"{title}\n{desc}"
+    task_candidates = extract_candidate_paths(combined_task_text)
+    if deliv.get("path"):
+        deliv_p = str(deliv["path"]).replace("\\", "/").strip().lstrip("/")
+        if deliv_p and deliv_p not in task_candidates:
+            task_candidates.append(deliv_p)
+    for extra in wo.get("deliverables") or []:
+        if isinstance(extra, dict) and extra.get("path"):
+            ep = str(extra["path"]).replace("\\", "/").strip().lstrip("/")
+            if ep and ep not in task_candidates:
+                task_candidates.append(ep)
+        elif isinstance(extra, str) and extra.strip():
+            ep = extra.replace("\\", "/").strip().lstrip("/")
+            if ep and ep not in task_candidates:
+                task_candidates.append(ep)
+
+    implementation_estimate = wo.get("implementation_estimate")
+    if not implementation_estimate:
+        implementation_estimate = derive_implementation_estimate(
+            title, desc, deliv.get("path"), task_candidates,
+            deliverable_type=deliv.get("type"),
+            stack=tech_stack,
+        )
+    else:
+        implementation_estimate = dict(implementation_estimate)
+    if primary_agent in ("local-llm", "gitops") and implementation_estimate:
+        for rel in ("VERSION.md", "CHANGELOG.md", "README.md"):
+            if rel not in implementation_estimate["expected_files"]:
+                implementation_estimate["expected_files"].append(rel)
+        implementation_estimate["max_files_touched"] = max(
+            3, len(implementation_estimate["expected_files"])
+        )
+
+    explicit_wo_skills = wo.get("skills") or []
+    resolved_skills = select_skills_for_task(
+        title=title,
+        description=desc,
+        agent_id=primary_agent,
+        role=role,
+        deliverable_path=deliv.get("path"),
+        explicit_skills=explicit_wo_skills,
+        project_path=ws,
+    )
+
+    contract_rec = build_child_contract(
+        wo_id=wo_id,
+        agent_id=primary_agent,
+        role=role,
+        deliverable_path=deliv.get("path"),
+        candidate_paths=task_candidates,
+        max_files_touched=(
+            implementation_estimate["max_files_touched"] if implementation_estimate else None
+        ),
+        skills=resolved_skills if resolved_skills else None,
+        title=title,
+        description=desc,
+    )
+    wo_rec = build_child_work_order(
+        wo_id=wo_id,
+        title=title,
+        description=desc,
+        assigned_agents=[primary_agent],
+        dependencies=deps,
+        priority=prio,
+        deliverable=deliv,
+        implementation_estimate=implementation_estimate,
+        milestone_id=wo.get("milestone_id"),
+        skills=resolved_skills if resolved_skills else None,
+        deliverables=wo.get("deliverables"),
+    )
+    wo_rec.setdefault("synthesized_by", str(wo.get("synthesized_by") or "bootstrap"))
+    contract_rec.setdefault("synthesized_by", "bootstrap")
+    return wo_rec, contract_rec, deliv, primary_agent
+
+
+def _legacy_records_match_proposed(
+    live_records: list[dict[str, Any]],
+    proposed_wos: list[dict[str, Any]],
+    ws: Path,
+    tech_stack: TechStack | None,
+    normalize_path_fn: Any,
+    *,
+    include_priority: bool = True,
+) -> bool:
+    """Verify legacy (pre-record_hashes) records match the full synthesized execution/verification signature."""
+    valid_wos = [w for w in proposed_wos if re.match(r"^WO-[0-9]{3}$", str(w.get("id") or ""))]
+    if len(live_records) != len(valid_wos):
+        return False
+    expected_records = [
+        _build_synthesized_artifacts_for_wo(ws, w, tech_stack)[0]
+        for w in valid_wos
+    ]
+    live_sig = _normalize_wo_batch_signature(
+        live_records,
+        normalize_path_fn,
+        include_priority=include_priority,
+    )
+    expected_sig = _normalize_wo_batch_signature(
+        expected_records,
+        normalize_path_fn,
+        include_priority=include_priority,
+    )
+    return live_sig == expected_sig
+
+
+def _commit_authoring_transaction(commit_plan: list[tuple[Path, str]]) -> None:
+    """Write work orders, contracts, INDEX.yaml, and authoring-batches.json with full rollback on failure."""
+    backups: list[tuple[Path, bytes | None]] = []
+    seen_targets: set[Path] = set()
+    try:
+        for target_path, content in commit_plan:
+            if target_path not in seen_targets:
+                seen_targets.add(target_path)
+                backups.append((target_path, target_path.read_bytes() if target_path.exists() else None))
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(content, encoding="utf-8")
+    except Exception:
+        for orig_path, orig_bytes in reversed(backups):
+            try:
+                if orig_bytes is None:
+                    if orig_path.exists():
+                        orig_path.unlink()
+                else:
+                    orig_path.write_bytes(orig_bytes)
+            except Exception as rb_exc:
+                logger.error("Failed to roll back authoring transaction artifact %s: %s", orig_path, rb_exc)
+        raise
+
+
 def synthesize_child_work_orders(
     workspace: Path | str,
     plan: dict[str, Any] | str,
@@ -1135,13 +1394,16 @@ def synthesize_child_work_orders(
     if tech_stack and tech_stack.is_ambiguous:
         raise PlanValidationError(f"Cannot synthesize child work orders from ambiguous technology stack: {tech_stack.ambiguity_reason}")
 
+    explicit_proposed = False
     if isinstance(plan, dict):
         # Check if pre-parsed work orders exist in plan metadata
         metadata = plan.get("metadata", {})
         if metadata.get("work_orders"):
             proposed_wos = list(metadata["work_orders"])
+            explicit_proposed = True
         elif plan.get("created_work_orders"):
             proposed_wos = list(plan["created_work_orders"])
+            explicit_proposed = True
         elif plan.get("content"):
             parsed = parse_plan(plan["content"], project_path=ws)
             proposed_wos = decompose_plan_milestones(parsed.milestones, start_idx, stack=tech_stack, project_path=ws)
@@ -1159,6 +1421,74 @@ def synthesize_child_work_orders(
 
     if not proposed_wos:
         raise ValueError("Cannot synthesize child work orders: no milestones or tasks could be parsed from plan")
+
+    max_plan_wos = int(os.environ.get("STACKMIND_MAX_PLAN_WOS", 20))
+    if len(proposed_wos) > max_plan_wos:
+        raise PlanValidationError(
+            f"Proposed plan expands to {len(proposed_wos)} work orders, exceeding fan-out limit {max_plan_wos}"
+        )
+
+    from validators.kernel.work_order_ops import (
+        _normalized_deliverables_for_data,
+        deliverable_paths_overlap,
+        normalize_deliverable_path,
+        scan_canonical_work_orders,
+    )
+
+    canon_reg = scan_canonical_work_orders(ws)
+    plan_sig_payload = _normalize_wo_batch_signature(
+        proposed_wos,
+        normalize_deliverable_path,
+        include_priority=explicit_proposed,
+    )
+    plan_key = hashlib.sha256(
+        json.dumps({"plan": plan_raw_text.strip(), "wos": plan_sig_payload}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    batches_file = ws / ".sync" / "runtime" / "authoring-batches.json"
+    batches_data: dict[str, Any] = {}
+    if batches_file.is_file():
+        try:
+            loaded_batches = json.loads(batches_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_batches, dict):
+                batches_data = loaded_batches
+        except Exception:
+            batches_data = {}
+    if plan_key in batches_data:
+        entry = batches_data[plan_key]
+        prev_ids = [str(x) for x in (entry.get("wo_ids") or [])]
+        expected_hashes = entry.get("record_hashes") or {}
+        if prev_ids and all(
+            canon_reg.has_canonical_record(wid) and canon_reg.status_of(wid) != "CANCELLED"
+            for wid in prev_ids
+        ):
+            live_records = [dict(canon_reg.records[wid].data) for wid in prev_ids]
+            if expected_hashes:
+                hashes_match = all(
+                    _wo_record_digest(rec, normalize_deliverable_path) == expected_hashes.get(wid)
+                    for wid, rec in zip(prev_ids, live_records)
+                )
+                if hashes_match:
+                    return live_records
+            elif _legacy_records_match_proposed(
+                live_records,
+                proposed_wos,
+                ws,
+                tech_stack,
+                normalize_deliverable_path,
+                include_priority=explicit_proposed,
+            ):
+                # Deterministically migrate legacy ledger entry in-place with committed record hashes.
+                entry["record_hashes"] = {
+                    wid: _wo_record_digest(rec, normalize_deliverable_path)
+                    for wid, rec in zip(prev_ids, live_records)
+                }
+                entry["migrated_at"] = _now()
+                _commit_authoring_transaction([(batches_file, json.dumps(batches_data, indent=2))])
+                return live_records
+            raise PlanValidationError(
+                f"Stale authoring batch conflict for plan key {plan_key}: "
+                f"work order(s) {', '.join(prev_ids)} no longer match committed batch definition"
+            )
 
     # Anti-collision check: detect genuine collisions against completed/blocked work orders
     # or active work orders belonging to unrelated milestones/tasks.
@@ -1213,135 +1543,19 @@ def synthesize_child_work_orders(
         )
 
     created_records: list[dict[str, Any]] = []
+    staged_writes: list[tuple[Path, str]] = []
+    seen_batch_deliverables: dict[str, str] = {}
+    validation_wo_count = 0
+    max_validation_wos = int(os.environ.get("STACKMIND_MAX_VALIDATION_WOS", 4))
 
-    # 2. Validate and write each Work Order and Contract
+    # 2. Validate and stage each Work Order and Contract before touching disk (transactional commit)
     for wo in proposed_wos:
         wo_id = str(wo.get("id"))
         if not re.match(r"^WO-[0-9]{3}$", wo_id):
             continue
 
-        assigned = wo.get("assigned_agents", ["codex"])
-        has_explicit_assigned = bool(wo.get("assigned_agents"))
-        primary_agent = assigned[0] if assigned else "codex"
-        title = wo.get("title", f"Work order {wo_id}")
-        desc = wo.get("description", title)
-        deps = wo.get("dependencies", [])
-        prio = wo.get("priority", "P1")
-        deliv = wo.get("deliverable") or {}
-        if isinstance(deliv, str):
-            deliv = {"path": deliv}
-
-        # Refine agent assignment only if not explicitly designated by the plan
-        if not has_explicit_assigned:
-            detected_agent, detected_role = determine_assigned_agent(title, [desc], agent_hint=primary_agent)
-            if primary_agent == "codex" and detected_agent in ("gemini", "gemma", "local-llm"):
-                primary_agent = detected_agent
-
-        # Safety rule: QA worker (gemma) CANNOT deliver non-test code (violates AuthoringReadiness)
-        deliv_path = str(deliv.get("path") or "")
-        is_test_path = deliv_path.startswith("tests/") or "test" in Path(deliv_path).name
-        if primary_agent == "gemma" and deliv_path and not is_test_path:
-            if any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")):
-                primary_agent = "gemini"
-            else:
-                primary_agent = "codex"
-
-        role = "backend"
-        if primary_agent == "gemini":
-            role = "frontend"
-        elif primary_agent == "gemma":
-            role = "qa"
-        elif primary_agent in ("local-llm", "gitops"):
-            role = "gitops"
-
-        # Ensure deliverable has explicit path matching role
-        if not deliv.get("path") or (primary_agent == "gemini" and str(deliv.get("path")).endswith(".txt")):
-            deliv = extract_deliverable_spec(title, [desc], role, stack=tech_stack, project_path=ws)
-
-        if deliv.get("type") == "blocked":
-            raise PlanValidationError(
-                f"Cannot synthesize work order {wo_id}: {deliv.get('error') or deliv.get('description')}"
-            )
-
-        # Extract candidate paths from title and description
-        combined_task_text = f"{title}\n{desc}"
-        task_candidates = extract_candidate_paths(combined_task_text)
-
-        # Ensure declared deliverable paths are in task_candidates
-        if deliv.get("path"):
-            deliv_p = str(deliv["path"]).replace("\\", "/").strip().lstrip("/")
-            if deliv_p and deliv_p not in task_candidates:
-                task_candidates.append(deliv_p)
-        for extra in wo.get("deliverables") or []:
-            if isinstance(extra, dict) and extra.get("path"):
-                ep = str(extra["path"]).replace("\\", "/").strip().lstrip("/")
-                if ep and ep not in task_candidates:
-                    task_candidates.append(ep)
-            elif isinstance(extra, str) and extra.strip():
-                ep = extra.replace("\\", "/").strip().lstrip("/")
-                if ep and ep not in task_candidates:
-                    task_candidates.append(ep)
-
-        # Plan-derived file budget: the contract covers exactly the files the
-        # task is expected to create/modify (including its D024 companion test)
-        # instead of a fixed limit.
-        implementation_estimate = wo.get("implementation_estimate")
-        if not implementation_estimate:
-            implementation_estimate = derive_implementation_estimate(
-                title, desc, deliv.get("path"), task_candidates,
-                deliverable_type=deliv.get("type"),
-                stack=tech_stack,
-            )
-        else:
-            implementation_estimate = dict(implementation_estimate)
-        if primary_agent in ("local-llm", "gitops") and implementation_estimate:
-            # The release flow always writes the release documentation pair.
-            for rel in ("VERSION.md", "CHANGELOG.md"):
-                if rel not in implementation_estimate["expected_files"]:
-                    implementation_estimate["expected_files"].append(rel)
-            implementation_estimate["max_files_touched"] = len(
-                implementation_estimate["expected_files"]
-            )
-
-        # Resolve skills: preserve Architect's explicit designation if provided,
-        # otherwise match intelligently based on role, deliverable, and keywords.
-        explicit_wo_skills = wo.get("skills") or []
-        resolved_skills = select_skills_for_task(
-            title=title,
-            description=desc,
-            agent_id=primary_agent,
-            role=role,
-            deliverable_path=deliv.get("path"),
-            explicit_skills=explicit_wo_skills,
-            project_path=ws,
-        )
-
-        contract_rec = build_child_contract(
-            wo_id=wo_id,
-            agent_id=primary_agent,
-            role=role,
-            deliverable_path=deliv.get("path"),
-            candidate_paths=task_candidates,
-            max_files_touched=(
-                implementation_estimate["max_files_touched"] if implementation_estimate else None
-            ),
-            skills=resolved_skills if resolved_skills else None,
-            title=title,
-            description=desc,
-        )
-
-        wo_rec = build_child_work_order(
-            wo_id=wo_id,
-            title=title,
-            description=desc,
-            assigned_agents=[primary_agent],
-            dependencies=deps,
-            priority=prio,
-            deliverable=deliv,
-            implementation_estimate=implementation_estimate,
-            milestone_id=wo.get("milestone_id"),
-            skills=resolved_skills if resolved_skills else None,
-            deliverables=wo.get("deliverables"),
+        wo_rec, contract_rec, deliv, _primary_agent = _build_synthesized_artifacts_for_wo(
+            ws, wo, tech_stack,
         )
 
         # If an active work order was already authored by the architect (e.g. via LLM batch write),
@@ -1359,15 +1573,46 @@ def synthesize_child_work_orders(
             except Exception:
                 pass
 
-        # Provenance marker: bootstrap-synthesized artifacts are scaffolding an
-        # authorized author may supersede via the authoring gate.
-        if "synthesized_by" not in wo_rec:
-            wo_rec["synthesized_by"] = "bootstrap"
-        if "synthesized_by" not in contract_rec:
-            contract_rec["synthesized_by"] = "bootstrap"
-
         wo_yaml = yaml.safe_dump(wo_rec, sort_keys=False)
         contract_yaml = yaml.safe_dump(contract_rec, sort_keys=False)
+
+        wo_type_upper = str(wo_rec.get("type") or wo.get("type") or "").upper()
+        is_val_wo = (
+            wo_type_upper in ("VALIDATION", "QA")
+            or str(wo.get("type") or "").upper() in ("VALIDATION", "QA")
+            or str(deliv.get("type") or "").lower() == "test"
+        )
+        if is_val_wo:
+            validation_wo_count += 1
+            if validation_wo_count > max_validation_wos:
+                raise PlanValidationError(
+                    f"Plan contains {validation_wo_count} validation work orders, exceeding limit {max_validation_wos}"
+                )
+        for norm_dp in _normalized_deliverables_for_data(wo_rec):
+            batch_owner = next(
+                (
+                    owner_id for existing_path, owner_id in seen_batch_deliverables.items()
+                    if owner_id != wo_id and deliverable_paths_overlap(norm_dp, existing_path)
+                ),
+                None,
+            )
+            if batch_owner:
+                raise PlanValidationError(
+                    f"Overlapping deliverable '{norm_dp}' claimed by both {batch_owner} and {wo_id}"
+                )
+            seen_batch_deliverables[norm_dp] = wo_id
+            existing_owners = [
+                oid
+                for existing_path, owners in canon_reg.deliverable_owners.items()
+                if deliverable_paths_overlap(norm_dp, existing_path)
+                for oid in owners
+                if oid != wo_id and oid != str(wo.get("supersedes") or wo.get("replaces") or "")
+            ]
+            if existing_owners and not wo.get("supersedes") and not wo.get("replaces"):
+                raise PlanValidationError(
+                    f"Deliverable '{norm_dp}' for {wo_id} is already owned by existing work order(s): "
+                    f"{', '.join(sorted(set(existing_owners)))}"
+                )
 
         rel_wo_path = f".sync/work-orders/ACTIVE/{wo_id}.yaml"
         rel_contract_path = f".sync/contracts/{wo_id}.yaml"
@@ -1381,12 +1626,11 @@ def synthesize_child_work_orders(
         if not contract_dec.passed:
             raise ValueError(f"Synthesized contract for '{wo_id}' failed authoring gate: {contract_dec.summary}")
 
-        # Write to disk
-        (active_dir / f"{wo_id}.yaml").write_text(wo_yaml, encoding="utf-8")
-        (contracts_dir / f"{wo_id}.yaml").write_text(contract_yaml, encoding="utf-8")
+        staged_writes.append((active_dir / f"{wo_id}.yaml", wo_yaml))
+        staged_writes.append((contracts_dir / f"{wo_id}.yaml", contract_yaml))
         created_records.append(wo_rec)
 
-    # 3. Update .sync/work-orders/INDEX.yaml
+    # 3. Prepare .sync/work-orders/INDEX.yaml and authoring-batches.json before committing anything
     index_path = ws / ".sync" / "work-orders" / "INDEX.yaml"
     index_data: dict[str, Any] = {"schema_version": 1, "next_id": len(created_records) + 1, "orders": []}
     if index_path.exists():
@@ -1429,9 +1673,27 @@ def synthesize_child_work_orders(
             if m:
                 max_id_num = max(max_id_num, int(m.group(1)))
     index_data["next_id"] = max_id_num + 1
+    active_after = set(canon_reg.active_ids) | {str(r["id"]) for r in created_records}
+    index_data["total_active"] = len(active_after)
+    index_data["total_completed"] = canon_reg.bucket_counts["COMPLETED"]
+    index_data["total_blocked"] = canon_reg.bucket_counts["BLOCKED"]
 
-    index_path.parent.mkdir(parents=True, exist_ok=True)
-    index_path.write_text(yaml.safe_dump(index_data, sort_keys=False), encoding="utf-8")
+    index_yaml = yaml.safe_dump(index_data, sort_keys=False)
+    batches_data[plan_key] = {
+        "wo_ids": [str(r["id"]) for r in created_records],
+        "plan_hash": hashlib.sha256((plan_raw_text or "").encode("utf-8")).hexdigest(),
+        "record_hashes": {
+            str(r["id"]): _wo_record_digest(r, normalize_deliverable_path)
+            for r in created_records
+        },
+        "committed_at": _now(),
+    }
+    batches_json = json.dumps(batches_data, indent=2)
+
+    # Commit work orders, contracts, INDEX.yaml, and authoring-batches.json as one recoverable transaction.
+    _commit_authoring_transaction(
+        [*staged_writes, (index_path, index_yaml), (batches_file, batches_json)]
+    )
 
     # 4. Update .sync/runtime/TREE.yaml
     tree_path = ws / ".sync" / "runtime" / "TREE.yaml"
@@ -1531,18 +1793,8 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     if isinstance(ord_entry, dict) and ord_entry.get("id") == wo_id:
                         ord_entry["status"] = new_status
                         ord_entry["updated"] = ts
-                index_data["total_active"] = sum(
-                    1 for o in index_data["orders"]
-                    if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-                )
-                index_data["total_completed"] = sum(
-                    1 for o in index_data["orders"]
-                    if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-                )
-                index_data["total_blocked"] = sum(
-                    1 for o in index_data["orders"]
-                    if isinstance(o, dict) and str(o.get("status", "")).upper() == "BLOCKED"
-                )
+                from validators.kernel.work_order_ops import sync_work_order_index_counts
+                sync_work_order_index_counts(ws, index_data)
                 durable_write_yaml(index_path, index_data)
         except Exception:
             pass
@@ -1684,9 +1936,15 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
             synth = str(wo_data.get("synthesized_by", "")).lower()
             wo_type = str(wo_data.get("type", "")).upper()
             is_delegated_or_repair = (
-                synth in ("architect_delegation", "recovery-repair", "recovery", "qa_defect", "repair")
-                or wo_type in ("FIX", "BUGFIX", "HOTFIX", "REFACTOR")
-                or any(kw in str(wo_data.get("title", "")).lower() for kw in ("repair ", "rework ", "defect "))
+                bool(wo_data.get("is_repair"))
+                or bool(wo_data.get("repair_target") or wo_data.get("parent_work_order") or wo_data.get("replaces"))
+                or synth in (
+                    "architect_delegation", "architect_repair", "architect_recovery",
+                    "recovery-repair", "recovery", "qa_defect", "repair",
+                    "integration_review", "final_review",
+                )
+                or wo_type in ("FIX", "BUGFIX", "HOTFIX", "REFACTOR", "REPAIR", "REWORK")
+                or any(kw in str(wo_data.get("title", "")).lower() for kw in ("repair ", "rework ", "defect ", "integration fix", "fix "))
             )
             wo_paths = _wo_deliverable_paths(wo_data)
 
@@ -1792,6 +2050,35 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
         except Exception:
             continue
 
+    def _merge_into_survivor(
+        target_file: Path,
+        target_data: dict[str, Any],
+        src_id: str,
+        src_data: dict[str, Any],
+    ) -> None:
+        """Fold a superseded sibling's description and acceptance criteria into its surviving creator."""
+        if not target_file.is_file() or str(target_data.get("status", "")).upper() == "COMPLETED":
+            return
+        src_title = str(src_data.get("title") or src_id).strip()
+        src_desc = str(src_data.get("description") or "").strip()
+        cur_desc = str(target_data.get("description") or "").rstrip()
+        marker = f"### Merged from {src_id}:"
+        changed = False
+        if marker not in cur_desc:
+            addition = f"{marker} {src_title}" + (f"\n{src_desc}" if src_desc else "")
+            target_data["description"] = f"{cur_desc}\n\n{addition}" if cur_desc else addition
+            changed = True
+        cur_ac = target_data.get("acceptance_criteria")
+        ac_list = list(cur_ac) if isinstance(cur_ac, list) else []
+        for ac in (src_data.get("acceptance_criteria") or []):
+            if ac and ac not in ac_list:
+                ac_list.append(ac)
+                changed = True
+        if ac_list:
+            target_data["acceptance_criteria"] = ac_list
+        if changed:
+            durable_write_yaml(target_file, target_data)
+
     # Pass 2: Milestone component and duplicate resolution (Rule 1b)
     # A milestone can contain multiple distinct component work orders (e.g. package.json,
     # styles.css, main.js). Group and deduplicate only work orders that claim the SAME
@@ -1818,6 +2105,8 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                 canonical = group[0]
                 surviving_entries.append(canonical)
                 for s_file, s_id, s_data, _ in group[1:]:
+                    if p_val:
+                        _merge_into_survivor(canonical[0], canonical[2], s_id, s_data)
                     _cancel_wo(s_file, s_data, s_id, f"Superseded by {canonical[1]} for milestone {m_key} ({t_key})")
                     superseded_map[s_id] = canonical[1]
             elif group:
@@ -1950,6 +2239,7 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     collided_with = other
                     break
             if collided_with is not None:
+                _merge_into_survivor(collided_with[0], collided_with[2], str(entry[1]), entry[2])
                 _cancel_wo(entry[0], entry[2], entry[1], f"Superseded by {collided_with[1]} (duplicate deliverable '{norm_p}')")
                 superseded_map[entry[1]] = collided_with[1]
                 continue
@@ -2145,14 +2435,25 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     wo_data["deliverable"] = deliv
                 cur_type = str(deliv.get("type", "")).lower()
                 cur_path = str(deliv.get("path", "")).strip().replace("\\", "/")
-                if cur_type != "code" or cur_path.endswith(".md") or not cur_path.endswith(".py"):
-                    desc = str(wo_data.get("description", ""))
-                    m_py = re.search(r"tests/[A-Za-z0-9_\-]+\.py", desc)
-                    test_script = m_py.group(0) if m_py else "tests/test_qa_verification.py"
+                _exec_test_exts = (".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".go", ".rs")
+                if cur_type != "code" or cur_path.endswith(".md") or not cur_path.endswith(_exec_test_exts):
+                    desc = f"{wo_data.get('title', '')}\n{wo_data.get('description', '')}"
+                    m_test = re.search(
+                        r"tests?/[A-Za-z0-9_\-./]+\.(?:py|js|ts|mjs|cjs|jsx|tsx|go|rs)",
+                        desc,
+                    )
+                    default_test = (
+                        "tests/test_qa_verification.js"
+                        if (ws / "package.json").is_file()
+                        else "tests/test_qa_verification.py"
+                    )
+                    test_script = m_test.group(0) if m_test else default_test
                     deliv["type"] = "code"
                     deliv["path"] = test_script
                     if not deliv.get("description"):
                         deliv["description"] = f"Automated QA test suite ({test_script})."
+                    deliv_path = test_script
+                    is_test_path = True
                     durable_write_yaml(wo_file, wo_data)
                     if wo_id not in reconciled_ids:
                         reconciled_ids.append(wo_id)
@@ -2181,6 +2482,11 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
             if is_test_path or is_qa_wo:
                 if effective_agent not in ("gemma", "qa"):
                     target_agent = "gemma"
+            elif effective_agent in ("claude", "architecture"):
+                if any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in deliv_path:
+                    target_agent = "gemini"
+                else:
+                    target_agent = "codex"
             elif effective_agent == "gemma" and deliv_path and not is_test_path:
                 if any(deliv_path.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")):
                     target_agent = "gemini"
@@ -2316,12 +2622,22 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                 for cp in clean_cands
             )
 
+        from validators.harness.authoring_readiness import (
+            load_superseded_wos,
+            superseded_milestone_is_covered,
+        )
+
+        surviving_ids_all = {str(w.get("id")) for w in existing_wos if w.get("id")} | {str(cid) for cid in completed_ids}
+        superseded_wos = load_superseded_wos(ws, surviving_ids_all)
+
         uncovered_milestones = [
             m for m in plan_milestones
             if not (
-                _is_architecture_or_meta_milestone(m)
+                not re.search(r"[A-Za-z0-9]", str(m.get("title") or ""))
+                or _is_architecture_or_meta_milestone(m)
                 or str(m.get("status") or "").strip().upper() == "COMPLETED"
                 or any(_wo_matches_milestone(w, m) for w in existing_wos)
+                or superseded_milestone_is_covered(m, superseded_wos)
                 or _milestone_deliverables_satisfied(m)
             )
         ]
@@ -2343,8 +2659,9 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     m_obj = PlanMilestone(
                         id=m.get("id", ""),
                         title=m_title,
+                        status=str(m.get("status") or "PENDING"),
                         tasks=[],
-                        agent_hint=m.get("agent"),
+                        agent=m.get("agent"),
                     )
 
                 start_idx = get_next_work_order_int(ws)
@@ -2389,6 +2706,17 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     w_prio = wo.get("priority", "P1")
                     w_deliv = wo.get("deliverable") or {}
 
+                    deliv_p = str(w_deliv.get("path") or "") if isinstance(w_deliv, dict) else str(w_deliv)
+                    is_test_p = deliv_p.startswith("tests/") or "test" in Path(deliv_p).name
+                    if primary_agent in ("claude", "architecture"):
+                        if is_test_p:
+                            primary_agent = "gemma"
+                        elif any(deliv_p.endswith(ext) for ext in (".html", ".css", ".js", ".jsx", ".tsx")) or "frontend" in deliv_p:
+                            primary_agent = "gemini"
+                        else:
+                            primary_agent = "codex"
+                        wo["assigned_agents"] = [primary_agent]
+
                     w_role = "backend"
                     if primary_agent == "gemini":
                         w_role = "frontend"
@@ -2409,10 +2737,10 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                         stack=tech_stack,
                     )
                     if primary_agent in ("local-llm", "gitops") and impl_est:
-                        for rel in ("VERSION.md", "CHANGELOG.md"):
+                        for rel in ("VERSION.md", "CHANGELOG.md", "README.md"):
                             if rel not in impl_est["expected_files"]:
                                 impl_est["expected_files"].append(rel)
-                        impl_est["max_files_touched"] = len(impl_est["expected_files"])
+                        impl_est["max_files_touched"] = max(3, len(impl_est["expected_files"]))
 
                     resolved_skills = select_skills_for_task(
                         title=w_title,
@@ -2498,6 +2826,15 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                         durable_write_yaml(ws / ".sync" / "runtime" / "TREE.yaml", tree_data)
                     except Exception:
                         pass
+    except Exception:
+        pass
+
+    try:
+        from validators.kernel.work_order_ops import heal_work_order_graph
+        healed = heal_work_order_graph(ws)
+        for h in healed:
+            if h not in reconciled_ids:
+                reconciled_ids.append(h)
     except Exception:
         pass
 

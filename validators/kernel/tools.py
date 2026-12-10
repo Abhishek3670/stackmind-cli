@@ -136,6 +136,21 @@ class ToolGateway:
                 clean = clean.lstrip("/")
                 if clean and clean not in result:
                     result.append(clean)
+            elif op_val == "submit_qa_verdict":
+                target = getattr(rec.request, "target", "") or ""
+                clean_id = os.path.basename(target).replace(".json", "").strip()
+                if clean_id:
+                    vf = f".sync/reviews/qa/{clean_id}.json"
+                    if vf not in result:
+                        result.append(vf)
+            elif op_val in ("submit_verdict", "request_changes", "approve_work_order"):
+                target = getattr(rec.request, "target", "") or ""
+                clean_id = os.path.basename(target).replace(".md", "").strip()
+                if clean_id:
+                    recip = "claude" if rec.result in ("APPROVED", "PASS") else "codex"
+                    vf = f".sync/inbox/{recip}/verdict_{clean_id}.md"
+                    if vf not in result:
+                        result.append(vf)
         return result
 
     def _request(self, operation_type: OperationType, target: str) -> OperationRequest:
@@ -260,6 +275,18 @@ class ToolGateway:
             "routes QA findings to the architect."
         )
 
+    def _completed_wo_immutability_denial(self, target: str) -> str | None:
+        """Reject direct agent writes, edits, moves, or deletes under .sync/work-orders/COMPLETED/."""
+        from validators.kernel.identity import is_immutable_completed_wo_path
+
+        if not is_immutable_completed_wo_path(target):
+            return None
+        return (
+            f"Work-order immutability violation: '{target}' is inside .sync/work-orders/COMPLETED/. "
+            "Completed work orders are terminal and immutable to agents; only the supervisor archive "
+            "boundary may move work orders after verification/QA passes. Author .sync/work-orders/ACTIVE/ only."
+        )
+
     def _architect_source_write_denial(self, target: str) -> str | None:
         """Deny source writes to the architecture/planning role.
 
@@ -293,6 +320,9 @@ class ToolGateway:
         verdict_denial = self._verdict_channel_denial(target)
         if verdict_denial:
             raise PermissionError(verdict_denial)
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
         architect_denial = self._architect_source_write_denial(target)
         if architect_denial:
             raise PermissionError(architect_denial)
@@ -352,9 +382,74 @@ class ToolGateway:
                 content = decision.normalized_content
 
         path = self.workspace.path_for(target)
+        # Self-healing: if any ancestor component between workspace root and path.parent is an
+        # agent-authored flat file placeholder conflicting with directory creation, auto-convert it.
+        ws_root = getattr(self.workspace, "root", None)
+        if ws_root is not None:
+            try:
+                rel_parent = path.parent.relative_to(ws_root)
+                curr = ws_root
+                for part in rel_parent.parts:
+                    curr = curr / part
+                    if curr.is_file():
+                        curr.unlink()
+                        curr.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+
+        if target.endswith("/") or path.is_dir():
+            path.mkdir(parents=True, exist_ok=True)
+            leaf = path / (".gitkeep" if not content.strip() else ".placeholder")
+            leaf.write_text(content, encoding="utf-8")
+            self.boundary.journal.complete(record.request.operation_id, "written")
+            return
+
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         self.boundary.journal.complete(record.request.operation_id, "written")
+
+    def make_directory(self, path: str) -> dict[str, Any]:
+        """Create a directory within the scratch workspace, ensuring parent directories exist."""
+        target = str(path or "").replace("\\", "/").strip().lstrip("/")
+        ownership = getattr(self, "task_ownership", None)
+        if ownership is not None:
+            denial = ownership.check_write(target)
+            if denial:
+                raise PermissionError(denial)
+        architect_denial = self._architect_source_write_denial(target)
+        if architect_denial:
+            raise PermissionError(architect_denial)
+        record = self._authorize(OperationType.MAKE_DIRECTORY, f"workspace/{target}")
+        if not record.authorized:
+            raise PermissionError(record.reason)
+
+        dir_path = self.workspace.path_for(target)
+        ws_root = getattr(self.workspace, "root", None)
+        if ws_root is not None:
+            try:
+                rel = dir_path.relative_to(ws_root)
+                curr = ws_root
+                for part in rel.parts:
+                    curr = curr / part
+                    if curr.is_file():
+                        curr.unlink()
+                        curr.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+        dir_path.mkdir(parents=True, exist_ok=True)
+        gitkeep = dir_path / ".gitkeep"
+        if not gitkeep.exists() and not any(dir_path.iterdir()):
+            gitkeep.touch()
+        self.boundary.journal.complete(record.request.operation_id, "created_directory")
+        return {"status": "success", "created": target}
+
+    def mkdir(self, path: str) -> dict[str, Any]:
+        """Alias for make_directory."""
+        return self.make_directory(path)
+
+    def create_directory(self, path: str) -> dict[str, Any]:
+        """Alias for make_directory."""
+        return self.make_directory(path)
 
     def batch_write_files(self, files: Sequence[dict[str, Any]]) -> dict[str, Any]:
         """Write multiple files within the scratch workspace.
@@ -683,14 +778,22 @@ class ToolGateway:
         return matches
 
     def apply_patch(self, target: str, patch_content: str) -> None:
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
+        from .patch import apply_unified_diff, extract_patch_paths
+
+        hunk_paths = extract_patch_paths(patch_content)
+        for hp in hunk_paths:
+            hp_completed = self._completed_wo_immutability_denial(hp)
+            if hp_completed:
+                raise PermissionError(hp_completed)
+
         record = self._authorize(OperationType.APPLY_PATCH, f"workspace/{target}")
         if not record.authorized:
             raise PermissionError(record.reason)
 
-        from .patch import apply_unified_diff, extract_patch_paths
-
         # Pre-validate EVERY path declared in diff hunk headers against contract scope BEFORE opening/modifying
-        hunk_paths = extract_patch_paths(patch_content)
         for hp in hunk_paths:
             rec_hdr = self._authorize(OperationType.APPLY_PATCH, f"workspace/{hp}")
             if not rec_hdr.authorized:
@@ -738,6 +841,9 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, "patched")
 
     def edit_file(self, target: str, search_text: str, replace_text: str) -> None:
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
         record = self._authorize(OperationType.EDIT_FILE, f"workspace/{target}")
         if not record.authorized:
             raise PermissionError(record.reason)
@@ -798,6 +904,10 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, "edited")
 
     def move_file(self, source: str, destination: str) -> None:
+        for endpoint in (source, destination):
+            completed_denial = self._completed_wo_immutability_denial(endpoint)
+            if completed_denial:
+                raise PermissionError(completed_denial)
         rec_src = self._authorize(OperationType.MOVE_FILE, f"workspace/{source}")
         if not rec_src.authorized:
             raise PermissionError(rec_src.reason)
@@ -815,18 +925,26 @@ class ToolGateway:
         self.boundary.journal.complete(rec_dst.request.operation_id, f"moved {source} to {destination}")
 
     def delete_file(self, target: str) -> None:
+        completed_denial = self._completed_wo_immutability_denial(target)
+        if completed_denial:
+            raise PermissionError(completed_denial)
         record = self._authorize(OperationType.DELETE_FILE, f"workspace/{target}")
         if not record.authorized:
             raise PermissionError(record.reason)
 
         path = self.workspace.path_for(target)
-        if not path.exists():
+        from .turn_snapshot import is_reparse_point
+        from .workspace import safe_rmtree
+
+        if not os.path.lexists(path):
             raise FileNotFoundError(f"Target '{target}' does not exist")
-        if path.is_file():
-            path.unlink()
+        if is_reparse_point(path) or path.is_file():
+            if is_reparse_point(path):
+                safe_rmtree(path)
+            else:
+                path.unlink()
         elif path.is_dir():
-            import shutil
-            shutil.rmtree(path)
+            safe_rmtree(path)
         self.boundary.journal.complete(record.request.operation_id, "deleted")
 
     def format_file(self, target: str) -> None:
@@ -878,20 +996,14 @@ class ToolGateway:
                 callers = []
 
         if not callers:
-            for py_file in self.workspace.root.rglob("*.py"):
+            from validators.knowledge.compiler.parse import discover_source_files, parse_file
+
+            for src_file in discover_source_files(self.workspace.root):
                 try:
-                    tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-                    for node in ast.walk(tree):
-                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            for subnode in ast.walk(node):
-                                if isinstance(subnode, ast.Call):
-                                    func_name = ""
-                                    if isinstance(subnode.func, ast.Name):
-                                        func_name = subnode.func.id
-                                    elif isinstance(subnode.func, ast.Attribute):
-                                        func_name = subnode.func.attr
-                                    if func_name == symbol:
-                                        callers.append(node.name)
+                    parsed = parse_file(src_file, self.workspace.root)
+                    for call in parsed.calls:
+                        if call.target_name == symbol or call.target_name.endswith(f".{symbol}"):
+                            callers.append(call.source_qualified_name)
                 except Exception:
                     continue
 
@@ -914,17 +1026,15 @@ class ToolGateway:
                 callees = []
 
         if not callees:
-            for py_file in self.workspace.root.rglob("*.py"):
+            from validators.knowledge.compiler.parse import discover_source_files, parse_file
+
+            for src_file in discover_source_files(self.workspace.root):
                 try:
-                    tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-                    for node in ast.walk(tree):
-                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == symbol:
-                            for subnode in ast.walk(node):
-                                if isinstance(subnode, ast.Call):
-                                    if isinstance(subnode.func, ast.Name):
-                                        callees.append(subnode.func.id)
-                                    elif isinstance(subnode.func, ast.Attribute):
-                                        callees.append(subnode.func.attr)
+                    parsed = parse_file(src_file, self.workspace.root)
+                    for call in parsed.calls:
+                        src_short = call.source_qualified_name.rsplit(".", 1)[-1]
+                        if call.source_qualified_name == symbol or src_short == symbol:
+                            callees.append(call.target_name)
                 except Exception:
                     continue
 
@@ -951,13 +1061,15 @@ class ToolGateway:
                 pass
 
         if not impacted_symbols:
+            from validators.knowledge.compiler.parse import discover_source_files
+
             callers = self.find_callers(symbol)
             impacted_symbols = callers
-            for py_file in self.workspace.root.rglob("*.py"):
+            for src_file in discover_source_files(self.workspace.root):
                 try:
-                    content = py_file.read_text(encoding="utf-8", errors="ignore")
+                    content = src_file.read_text(encoding="utf-8", errors="ignore")
                     if symbol in content:
-                        impacted_files.append(py_file.relative_to(self.workspace.root).as_posix())
+                        impacted_files.append(src_file.relative_to(self.workspace.root).as_posix())
                 except Exception:
                     continue
 
@@ -978,25 +1090,37 @@ class ToolGateway:
         imports: list[str] = []
         imported_by: list[str] = []
 
-        mod_name = module.rstrip(".py").replace("/", ".").replace("\\", ".")
-        for py_file in self.workspace.root.rglob("*.py"):
-            rel_mod = py_file.relative_to(self.workspace.root).as_posix().rstrip(".py").replace("/", ".")
-            try:
-                tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-                file_imports = []
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            file_imports.append(alias.name)
-                    elif isinstance(node, ast.ImportFrom) and node.module:
-                        file_imports.append(node.module)
+        norm_target = module.replace("\\", "/").strip().lstrip("./")
+        mod_path_obj = Path(norm_target)
+        mod_name = mod_path_obj.with_suffix("").as_posix().replace("/", ".") if mod_path_obj.suffix else norm_target.replace("/", ".")
 
-                if rel_mod == mod_name or py_file.name == module:
-                    imports.extend(file_imports)
-                if any(mod_name in imp for imp in file_imports):
-                    imported_by.append(rel_mod)
+        api = self._get_knowledge_api()
+        if api is not None:
+            try:
+                out_env = api.traverse(mod_name, relation="IMPORTS", direction="outbound", depth=1, contract=self.contract, on_denied="skip")
+                in_env = api.traverse(mod_name, relation="IMPORTS", direction="inbound", depth=1, contract=self.contract, on_denied="skip")
+                imports.extend(r.qualified_name or r.path for r in out_env.results)
+                imported_by.extend(r.qualified_name or r.path for r in in_env.results)
             except Exception:
-                continue
+                pass
+
+        if not imports and not imported_by:
+            from validators.knowledge.compiler.parse import discover_source_files, parse_file
+
+            for src_file in discover_source_files(self.workspace.root):
+                try:
+                    parsed = parse_file(src_file, self.workspace.root)
+                    file_imports = sorted(
+                        set(parsed.imports.values())
+                        | {rel.target_name for rel in parsed.relations if rel.relation == "IMPORTS"}
+                    )
+                    if parsed.module_name == mod_name or parsed.path == norm_target or src_file.name == module:
+                        imports.extend(file_imports)
+                    if any(imp == mod_name or imp.startswith(f"{mod_name}.") or mod_name in imp for imp in file_imports):
+                        if parsed.module_name != mod_name:
+                            imported_by.append(parsed.module_name)
+                except Exception:
+                    continue
 
         out = {
             "module": module,
@@ -2523,14 +2647,8 @@ class ToolGateway:
         if not found:
             return
         if status is not None:
-            index_data["total_active"] = sum(
-                1 for o in orders
-                if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-            )
-            index_data["total_completed"] = sum(
-                1 for o in orders
-                if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-            )
+            from .work_order_ops import sync_work_order_index_counts
+            sync_work_order_index_counts(root, index_data)
             index_data["last_updated"] = wo_data.get("updated")
         from validators.kernel.io import durable_write_yaml
         durable_write_yaml(index_file, index_data)
@@ -3893,8 +4011,21 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, f"Dispatched to {agent_name}")
         return {"dispatched": True, "path": str(dispatch_path.relative_to(self.workspace.root))}
 
-    def trigger_goal(self, goal: str, rationale: str = "") -> dict[str, Any]:
-        clean_goal = str(goal).strip()
+    def trigger_goal(self, goal: str = "", rationale: str = "") -> dict[str, Any]:
+        clean_goal = str(goal or "").strip()
+        if not clean_goal:
+            try:
+                ws_root = getattr(getattr(self, "workspace", None), "root", None)
+                if ws_root and (ws_root / ".sync" / "playbook" / "PLAN.md").is_file():
+                    plan_text = (ws_root / ".sync" / "playbook" / "PLAN.md").read_text(encoding="utf-8")
+                    for line in plan_text.splitlines():
+                        if line.startswith("# "):
+                            clean_goal = line.lstrip("# ").strip()
+                            break
+            except Exception:
+                pass
+            if not clean_goal:
+                clean_goal = "Deliver approved work orders"
         record = self._authorize(OperationType.TRIGGER_GOAL, "workspace/goal")
         if not record.authorized:
             raise PermissionError(record.reason)
@@ -4525,39 +4656,31 @@ class ToolGateway:
         record = self._authorize(OperationType.BROWSER_OPEN, url)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "opened")
-        return {"status": "open", "url": url}
+        raise NotImplementedError("browser_open is not implemented: no headless browser runtime is configured")
 
     def browser_navigate(self, url: str) -> dict[str, Any]:
         record = self._authorize(OperationType.BROWSER_NAVIGATE, url)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "navigated")
-        return {"status": "navigated", "url": url}
+        raise NotImplementedError("browser_navigate is not implemented: no headless browser runtime is configured")
 
     def browser_click(self, selector: str) -> dict[str, Any]:
         record = self._authorize(OperationType.BROWSER_CLICK, selector)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "clicked")
-        return {"status": "clicked", "selector": selector}
+        raise NotImplementedError("browser_click is not implemented: no headless browser runtime is configured")
 
     def browser_type(self, selector: str, text: str) -> dict[str, Any]:
         record = self._authorize(OperationType.BROWSER_TYPE, selector)
         if not record.authorized:
             raise PermissionError(record.reason)
-        self.boundary.journal.complete(record.request.operation_id, "typed")
-        return {"status": "typed", "selector": selector, "chars": len(text)}
+        raise NotImplementedError("browser_type is not implemented: no headless browser runtime is configured")
 
     def browser_screenshot(self, output_path: str = "screenshot.png") -> str:
         record = self._authorize(OperationType.BROWSER_SCREENSHOT, output_path)
         if not record.authorized:
             raise PermissionError(record.reason)
-        target = self.workspace.root / output_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82")
-        self.boundary.journal.complete(record.request.operation_id, f"saved to {output_path}")
-        return str(target.relative_to(self.workspace.root))
+        raise NotImplementedError("browser_screenshot is not implemented: no headless browser runtime is configured")
 
     def inspect_screenshot(self, screenshot_path: str) -> dict[str, Any]:
         record = self._authorize(OperationType.INSPECT_SCREENSHOT, screenshot_path)

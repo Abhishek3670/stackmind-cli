@@ -293,8 +293,11 @@ def _candidate_names(call: ParsedCall, parsed: ParsedFile, source_symbol: Symbol
     candidates = [target]
 
     if "." not in target:
+        if source_symbol.qualified_name and "." in source_symbol.qualified_name:
+            class_name = source_symbol.qualified_name.rsplit(".", 1)[0]
+            candidates.append(f"{class_name}.{target}")
         candidates.append(f"{parsed.module_name}.{target}")
-    if target.startswith("self.") and source_symbol.qualified_name:
+    if target.startswith(("self.", "this.")) and source_symbol.qualified_name:
         class_name = source_symbol.qualified_name.rsplit(".", 1)[0]
         candidates.append(f"{class_name}.{target.split('.', 1)[1]}")
 

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 import click
@@ -41,6 +42,7 @@ from cli.tui.commands import (
     _show_status,
     _stream_turn_execution,
     dispatch_delivery_command,
+    drain_pending_user_queue,
     get_help_str,
     get_status_str,
     reconnect_and_sync,
@@ -276,6 +278,10 @@ class _ActiveOperationDetected(Exception):
     def __init__(self, operation_id: str) -> None:
         self.operation_id = operation_id
         super().__init__(operation_id)
+
+
+class _PendingQueueReady(Exception):
+    """Internal control-flow exception raised when the daemon is idle and queued prompts await retry."""
 
 
 @click.command("tui")
@@ -514,7 +520,7 @@ def tui(
                         session,
                         pending_input,
                         state,
-                        client_timeout=effective_timeout,
+                        client_timeout=getattr(state, "client_timeout", client_timeout),
                         live_manager=live_ws,
                     )
                     if should_exit:
@@ -938,8 +944,10 @@ def tui(
                         return
                     nonlocal last_idle_poll_time, last_disk_sync_time
                     now = time.monotonic()
-                    # ponytail: poll at 0.35s instead of 0.15s to eliminate keystroke contention
-                    if now - last_idle_poll_time < 0.35:
+                    # ponytail: while user is actively typing, back off polling to eliminate input lag
+                    has_typed_buffer = bool(editor is not None and hasattr(editor, "buffer") and editor.buffer)
+                    idle_interval = 0.8 if has_typed_buffer else 0.4
+                    if now - last_idle_poll_time < idle_interval:
                         return
                     last_idle_poll_time = now
                     try:
@@ -960,7 +968,7 @@ def tui(
                                 did_update = True
                         if did_update:
                             _handle_height_change(editor)
-                        if client is not None:
+                        if client is not None and not has_typed_buffer:
                             try:
                                 fresh_sess = client.get_session(sid)
                                 if isinstance(fresh_sess, Mapping):
@@ -988,11 +996,19 @@ def tui(
                                             if editor is not None and hasattr(editor, "buffer"):
                                                 preserve_composer_buffer(state, "".join(editor.buffer))
                                             raise _ActiveOperationDetected(active_op_cand)
-                            except _ActiveOperationDetected:
+                                    elif (
+                                        not session.get("active_operation")
+                                        and getattr(state, "pending_user_queue", None)
+                                        and (now - getattr(state, "_last_queue_drain_attempt_at", 0.0)) >= 2.0
+                                    ):
+                                        if editor is not None and hasattr(editor, "buffer"):
+                                            preserve_composer_buffer(state, "".join(editor.buffer))
+                                        raise _PendingQueueReady()
+                            except (_ActiveOperationDetected, _PendingQueueReady):
                                 raise
                             except Exception:
                                 pass
-                    except _ActiveOperationDetected:
+                    except (_ActiveOperationDetected, _PendingQueueReady):
                         raise
                     except Exception:
                         pass
@@ -1110,6 +1126,7 @@ def tui(
                     visible_lines = getattr(state, "visible_conversation_lines", [])
                     if not visible_lines:
                         # Fallback: compute from state messages
+                        from rich.text import Text
                         from cli.tui.chat import render_chat_transcript_str
                         from cli.tui.layout import slice_conversation_viewport
                         active_scroll = getattr(state, "conversation_scroll", None)
@@ -1265,6 +1282,33 @@ def tui(
                     if live_ws is not None:
                         live_ws.stop()
                     break
+                if not session.get("active_operation") and getattr(state, "pending_user_queue", None):
+                    session, should_exit = drain_pending_user_queue(
+                        adapter,
+                        client,
+                        session,
+                        state,
+                        client_timeout=state.client_timeout,
+                        live_manager=live_ws,
+                    )
+                    if should_exit:
+                        if live_ws is not None:
+                            live_ws.stop()
+                        break
+                continue
+            except _PendingQueueReady:
+                session, should_exit = drain_pending_user_queue(
+                    adapter,
+                    client,
+                    session,
+                    state,
+                    client_timeout=state.client_timeout,
+                    live_manager=live_ws,
+                )
+                if should_exit:
+                    if live_ws is not None:
+                        live_ws.stop()
+                    break
                 continue
             except (EOFError, KeyboardInterrupt):
                 if live_ws is not None:
@@ -1292,6 +1336,26 @@ def tui(
                     if live_ws is not None:
                         live_ws.stop()
                     break
+                if not session.get("active_operation") and getattr(state, "pending_user_queue", None) and (
+                    time.monotonic() - getattr(state, "_last_queue_drain_attempt_at", 0.0)
+                ) >= 0.5:
+                    prev_len = len(state.pending_user_queue)
+                    session, should_exit = drain_pending_user_queue(
+                        adapter,
+                        client,
+                        session,
+                        state,
+                        client_timeout=state.client_timeout,
+                        live_manager=live_ws,
+                    )
+                    if should_exit:
+                        if live_ws is not None:
+                            live_ws.stop()
+                        break
+                    if len(state.pending_user_queue) == prev_len:
+                        state.composer_alert = state.composer_alert or (
+                            f"Retained queued prompt (1/{prev_len}): dispatch pending"
+                        )
             except KeyboardInterrupt:
                 if not is_tty:
                     click.echo()

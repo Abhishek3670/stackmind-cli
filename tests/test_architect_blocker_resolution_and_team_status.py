@@ -98,7 +98,7 @@ def test_render_team_status_shows_agents_and_blockers(tmp_path: Path):
 
     # 4. Lead Architect directive
     assert "LEAD ARCHITECT DIRECTIVE:" in status_text
-    assert "AUTHOR RESOLUTION FIXES using write_file or apply_patch" in status_text
+    assert "Delegate application-code, QA-test, and release-file repairs" in status_text
 
 
 def test_architect_identity_and_gateway_tools():
@@ -106,12 +106,14 @@ def test_architect_identity_and_gateway_tools():
     policy = get_role_policy("claude")
     assert policy.permits(OperationType.WRITE_FILE.value)
     assert policy.permits(OperationType.BATCH_WRITE_FILES.value)
+    assert not policy.permits(OperationType.RUN_COMMAND.value)
     assert policy.permits(OperationType.RUN_TESTS.value)
     assert policy.permits(OperationType.VERIFY_DELIVERABLE.value)
 
     tools = get_curated_tools_for_phase("claude")
     tool_names = {t.name for t in tools}
     assert "write_file" in tool_names
+    assert "run_command" not in tool_names
     assert "run_tests" in tool_names
     assert "verify_deliverable" in tool_names
 

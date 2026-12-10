@@ -7,6 +7,7 @@ and agent role mappings into settings.json.
 
 from __future__ import annotations
 
+import ctypes
 import getpass
 import io
 import os
@@ -252,6 +253,14 @@ def render_stackmind_settings_str(
         Text("Governance response timeout threshold", style="dim #94a3b8"),
     )
 
+    provider_to = int(getattr(settings, "provider_turn_timeout", 0) or 0)
+    provider_to_str = f"[{provider_to}s]" if provider_to > 0 else "[UNLIMITED]"
+    table.add_row(
+        Text("Provider Turn Deadline", style="bold white"),
+        Text(provider_to_str, style="bold #f59e0b" if provider_to else "dim #94a3b8"),
+        Text("Set with :config provider-timeout <seconds|unlimited>", style="dim #94a3b8"),
+    )
+
     # 3. Decision Engine
     laya_m = getattr(settings, "laya_mode", "active").upper()
     table.add_row(
@@ -330,17 +339,41 @@ def _read_field_input(
             return None
 
     out = stream or sys.stdout
+
+    has_console = False
+    if os.name == "nt":
+        try:
+            from cli.tui.keyboard import _win32_reader
+
+            h = _win32_reader._get_input_handle() if _win32_reader is not None else None
+            if h and h not in (0, -1):
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                cmode = ctypes.c_uint32()
+                if kernel32.GetConsoleMode(h, ctypes.byref(cmode)):
+                    has_console = True
+        except Exception:
+            has_console = False
+        if not has_console:
+            try:
+                import msvcrt
+
+                has_console = True
+            except Exception:
+                pass
+
     is_tty = False
     try:
         is_tty = sys.stdin.isatty() and hasattr(out, "isatty") and out.isatty()
     except Exception:
         pass
 
+    is_interactive = has_console or is_tty
+
     disable_mouse_reporting(out)
     time.sleep(0.02)
     drain_console_input()
 
-    if not is_tty:
+    if not is_interactive:
         try:
             if prompt_text:
                 out.write(f"\n\x1b[1;36m{prompt_text}\x1b[0m")
@@ -359,18 +392,58 @@ def _read_field_input(
             if should_re_enable:
                 enable_mouse_reporting(out)
 
+    old_modes: list[tuple[Any, int]] = []
+    if os.name == "nt":
+        try:
+            from cli.tui.keyboard import _win32_reader
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handles = []
+            h_std = kernel32.GetStdHandle(-10)
+            if h_std and h_std not in (0, -1):
+                handles.append(h_std)
+            h_reader = getattr(_win32_reader, "handle", None) if _win32_reader is not None else None
+            if h_reader and h_reader not in (0, -1) and h_reader not in handles:
+                handles.append(h_reader)
+            for h in handles:
+                m = ctypes.c_uint32()
+                if kernel32.GetConsoleMode(h, ctypes.byref(m)):
+                    old_modes.append((h, m.value))
+                    # Raw input mode for interactive prompt:
+                    # Clear ECHO (0x0004), LINE_INPUT (0x0002), PROCESSED_INPUT (0x0001).
+                    # KEEP MOUSE_INPUT (0x0010) so ConPTY converts mouse events into MOUSE_EVENT_RECORD
+                    # instead of echoing raw escape sequences as text!
+                    # Enable VIRTUAL_TERMINAL_INPUT (0x0200) and EXTENDED_FLAGS (0x0080).
+                    raw_mode = (m.value | 0x0010 | 0x0008 | 0x0080 | 0x0200) & ~0x0006
+                    kernel32.SetConsoleMode(h, raw_mode)
+        except Exception:
+            pass
+
+    old_termios = None
+    if os.name != "nt" and sys.stdin.isatty():
+        try:
+            import termios
+            import tty
+
+            old_termios = termios.tcgetattr(sys.stdin.fileno())
+            tty.setraw(sys.stdin.fileno())
+        except Exception:
+            pass
+
     buffer: list[str] = []
 
     def _clean_buffer() -> None:
         nonlocal buffer
         buf_str = "".join(buffer)
         if any(marker in buf_str for marker in ("<", "[", "^", "\x1b", ";")):
+            buf_str = re.sub(r"(?:\x1b|\^\[)*\[*<\d+;\d+;\d+[Mm]?", "", buf_str)
             buf_str = re.sub(r"(?:\x1b|\^\[)*\[*<.*", "", buf_str)
             buf_str = re.sub(r"\^.*", "", buf_str)
             buf_str = re.sub(r"\[<.*", "", buf_str)
             buf_str = re.sub(r"<.*", "", buf_str)
             buf_str = re.sub(r"\x1b.*", "", buf_str)
             buf_str = re.sub(r";\d+.*", "", buf_str)
+            buf_str = re.sub(r"^\d+;\d+[Mm]?", "", buf_str)
             buf_str = re.sub(r"\x1b\[[0-9;]*[a-zA-Z~]", "", buf_str)
             buffer = list(buf_str)
 
@@ -390,7 +463,7 @@ def _read_field_input(
             except (StopIteration, KeyboardInterrupt, EOFError):
                 return None
 
-            if k is None or k == "<MOUSE_IGNORE>":
+            if not k or k == "<MOUSE_IGNORE>" or k in (Key.MOUSE_WHEEL_UP, Key.MOUSE_WHEEL_DOWN):
                 continue
 
             if k in (Key.ENTER, Key.NEWLINE, "\r", "\n"):
@@ -416,6 +489,8 @@ def _read_field_input(
                 or "<MOUSE_" in k
                 or "[<" in k
                 or (k.startswith("<") and k.endswith(">"))
+                or re.search(r"^\d+;\d+[Mm]", k)
+                or re.search(r"^\[*<\d+;\d+", k)
             ):
                 continue
 
@@ -448,6 +523,8 @@ def _read_field_input(
                     _render_line()
             else:
                 clean_paste = "".join(ch for ch in k if ch.isprintable() and ch not in ("^", "\x1b", "<"))
+                clean_paste = re.sub(r"(?:\x1b|\^\[)*\[*<\d+;\d+;\d+[Mm]?", "", clean_paste)
+                clean_paste = re.sub(r"^\d+;\d+[Mm]?", "", clean_paste)
                 if clean_paste:
                     buffer.extend(clean_paste)
                     _clean_buffer()
@@ -459,6 +536,19 @@ def _read_field_input(
     except Exception:
         return None
     finally:
+        for h, old_m in old_modes:
+            try:
+                kernel32.SetConsoleMode(h, old_m)
+            except Exception:
+                pass
+        if old_termios is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_termios)
+            except Exception:
+                pass
+
         should_re_enable = getattr(state, "mouse_reporting_enabled", True) if state is not None else True
         if should_re_enable:
             enable_mouse_reporting(out)

@@ -348,6 +348,13 @@ def validate_schema(sync_path: Path, result: ValidationResult) -> None:
                 ))
                 continue
 
+            # Auto-normalize amendment properties (convert timestamp to date)
+            if isinstance(data, dict) and isinstance(data.get("amendments"), list):
+                for a in data["amendments"]:
+                    if isinstance(a, dict):
+                        if "timestamp" in a and "date" not in a:
+                            a["date"] = str(a.get("timestamp"))[:10]
+
             _append_schema_errors(file_rel, data, work_order_schema, result)
 
 
@@ -1116,17 +1123,25 @@ def _validate_work_order_deliverables(sync_path: Path, result: ValidationResult)
         wo_id = order.get("id", "unknown")
         wo_type = order.get("type")
         deliverable = order.get("deliverable")
+        status = str(order.get("status", "")).upper().strip()
+        if status == "CANCELLED":
+            continue
 
         if wo_type in DELIVERABLE_REQUIRED_TYPES and not deliverable:
             if order.get("deliverables"):
                 continue
             # Fallback: check the actual WO file
             wo_found_in_file = False
-            for subdir in ("ACTIVE", "BLOCKED", "COMPLETED"):
+            for subdir in ("ACTIVE", "BLOCKED", "COMPLETED", "CANCELLED"):
                 wo_file = sync_path / "work-orders" / subdir / f"{wo_id}.yaml"
                 if wo_file.exists():
                     wo_data, _ = _load_yaml(wo_file)
-                    if wo_data and (wo_data.get("deliverable") or wo_data.get("deliverables") or wo_data.get("files_created")):
+                    if wo_data and (
+                        str(wo_data.get("status", "")).upper().strip() == "CANCELLED"
+                        or wo_data.get("deliverable")
+                        or wo_data.get("deliverables")
+                        or wo_data.get("files_created")
+                    ):
                         wo_found_in_file = True
                     break
             if not wo_found_in_file:

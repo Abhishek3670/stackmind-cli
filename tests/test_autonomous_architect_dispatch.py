@@ -75,6 +75,43 @@ def test_tool_gateway_trigger_goal():
         assert gw.triggered_goal["triggered_by"] == "claude"
 
 
+def test_tool_gateway_trigger_goal_without_args_falls_back_to_plan():
+    """Test ToolGateway.trigger_goal without explicit goal falls back to PLAN.md header."""
+    with TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        plan_dir = tmp_path / ".sync" / "playbook"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        (plan_dir / "PLAN.md").write_text("# Census Form Implementation Plan\n\nPlan details...", encoding="utf-8")
+
+        ws = ScratchWorkspace.create(tmp_path, "test-attempt")
+        contract = AgentContract(
+            agent_id="claude",
+            work_order="WO-000",
+            allow=("workspace/**",),
+            deny=(),
+            write_mode="read-write",
+        ).freeze()
+        policy = get_role_policy("claude")
+        boundary = RuntimeBoundary(OperationJournal())
+
+        gw = ToolGateway(
+            workspace=ws,
+            boundary=boundary,
+            contract=contract,
+            policy=policy,
+            session_id="test-session",
+            attempt_id="test-attempt",
+            actor_id="claude",
+            provider_id="anthropic",
+        )
+
+        res = gw.trigger_goal()
+        assert res["status"] == "triggered"
+        assert gw.triggered_goal is not None
+        assert gw.triggered_goal["goal"] == "Census Form Implementation Plan"
+        assert gw.triggered_goal["triggered_by"] == "claude"
+
+
 def test_tool_gateway_delegate_task():
     """Test ToolGateway.delegate_task recording."""
     with TemporaryDirectory() as tmpdir:

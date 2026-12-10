@@ -26,6 +26,7 @@ class OperationType(str, Enum):
     EDIT_FILE = "edit_file"
     WRITE_FILE = "write_file"
     BATCH_WRITE_FILES = "batch_write_files"
+    MAKE_DIRECTORY = "make_directory"
     MOVE_FILE = "move_file"
     DELETE_FILE = "delete_file"
     FORMAT_FILE = "format_file"

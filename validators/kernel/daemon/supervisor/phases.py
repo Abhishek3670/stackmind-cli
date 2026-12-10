@@ -13,9 +13,18 @@ from typing import Any
 from validators.clock import now as _now
 
 from .dependencies import DependencyStatus
-from .attempts import AttemptStatus, BudgetKey, start_attempt
+from .attempts import (
+    AttemptStatus,
+    BudgetKey,
+    FailureClass,
+    RetryContext,
+    RetryOutcome,
+    evaluate_retry_budget,
+    start_attempt,
+)
 from .models import (
     _OPERATION_TERMINAL,
+    EXIT_BUDGET_EXHAUSTED,
     AdvanceResult,
     BudgetExhaustedError,
     OperationContentionError,
@@ -81,8 +90,7 @@ class _PhasesMixin:
 
     def _advance_planning(self, state: RunState) -> AdvanceResult:
         """PLANNING: dispatch Architecture planning turn if not already running."""
-        # If workers are already authored / pending, planning is done: advance to dispatching
-        from .models import resolve_next_execution_phase
+        # Existing work orders still need the readiness and budget gates before dispatch.
         ws_path = Path(state.workspace)
         active_wos = [
             f.stem for f in (ws_path / ".sync" / "work-orders" / "ACTIVE").glob("*.yaml")
@@ -91,8 +99,7 @@ class _PhasesMixin:
         if state.worker_wo_ids or active_wos:
             if not state.worker_wo_ids and active_wos:
                 state.worker_wo_ids = sorted(active_wos)
-            next_p = resolve_next_execution_phase(state)
-            self._transition(state, next_p)
+            self._transition(state, Phase.AUTHORING_READINESS_GATE)
             return AdvanceResult.TRANSITIONED
 
         if not state.planning_operation_id:
@@ -135,28 +142,62 @@ class _PhasesMixin:
                     if repair_status not in _OPERATION_TERMINAL:
                         return AdvanceResult.WAITING_FOR_OPERATION
                     if repair_status == "COMPLETED":
-                        # Recovery succeeded: evaluate the plan written by the
-                        # repair turn on the next advance, through the normal
-                        # plan-match path (never fabricate a plan here).
+                        # Re-enter the normal plan path. A repair can write a
+                        # valid PLAN.md without producing a plan record; that
+                        # path validates and proposes the artifact below.
                         state.ignored_operation_ids.append(planning_op_id)
                         state.planning_operation_id = repair.get("operation_id")
                         state.plan_repair_attempt = None
-                        plans = self.manager.list_plans(state.session_id)
-                        repair_op_id = repair.get("operation_id")
-                        has_repair_plan = any(
-                            p.get("metadata", {}).get("operation_id") == repair_op_id
-                            or str(p.get("state", "")).upper() == "AWAITING_APPROVAL"
-                            for p in plans
-                        )
-                        if not has_repair_plan:
-                            state.error = "Plan repair turn completed without proposing a valid plan"
-                            self._transition(state, Phase.FAILED)
-                            return AdvanceResult.FAILED
                         return self._advance_planning(state)
                     # Repair itself terminated non-successfully: fail the run
                     # with the original planning error evidence.
                     state.plan_repair_attempt = None
                 err_detail = _extract_op_error(op) or op.get("error") or "unknown"
+                result = op.get("result") or {}
+                failure = result.get("failure") if isinstance(result, dict) else None
+                failure_code = (
+                    (failure.get("failure_code") if isinstance(failure, dict) else None)
+                    or (result.get("failure_code") if isinstance(result, dict) else None)
+                )
+                if str(failure_code or "").upper() == "PROVIDER_STREAM_INTERRUPTED":
+                    retry = evaluate_retry_budget(
+                        state,
+                        RetryContext(
+                            budget=BudgetKey.PLANNING_REPAIR,
+                            scope="RUN",
+                            failure_class=FailureClass.TRANSIENT,
+                            failure_code="PROVIDER_STREAM_INTERRUPTED",
+                            operation_id=planning_op_id,
+                            run_id=state.run_id,
+                            metadata={"subsystem": "planning", "reason": "incomplete_provider_stream"},
+                        ),
+                        reserve=True,
+                    )
+                    if retry.outcome is RetryOutcome.ALLOW_ATTEMPT:
+                        state.ignored_operation_ids.append(planning_op_id)
+                        state.planning_operation_id = None
+                        state.error = (
+                            f"PROVIDER_STREAM_INTERRUPTED: retrying planning "
+                            f"({retry.usage}/{retry.limit}); prior output was incomplete and discarded"
+                        )
+                        logger.warning(
+                            "Retrying planning after incomplete provider stream",
+                            extra={
+                                "run_id": state.run_id,
+                                "operation_id": planning_op_id,
+                                "retry": retry.usage,
+                                "retry_limit": retry.limit,
+                            },
+                        )
+                        self._transition(state, Phase.BLOCKED)
+                        return AdvanceResult.BLOCKED
+                    state.error = (
+                        f"MAX_PLANNING_RETRIES_EXHAUSTED: Provider stream remained incomplete "
+                        f"({retry.usage}/{retry.limit}); {err_detail}"
+                    )
+                    state.exit_code = EXIT_RETRIES_EXHAUSTED
+                    self._transition(state, Phase.WAITING_FOR_HUMAN)
+                    return AdvanceResult.WAITING_FOR_HUMAN
                 state.error = f"Planning turn failed ({status.lower()}): {err_detail}"
                 self._transition(state, Phase.FAILED)
                 return AdvanceResult.FAILED
@@ -197,9 +238,10 @@ class _PhasesMixin:
             # Check if PLAN.md exists on disk
             from validators.harness.plan import resolve_playbook_file, validate_plan_structure, parse_plan
             plan_file = resolve_playbook_file(ws_path, "PLAN.md")
+            is_plan_repair_turn = bool((op.get("metadata") or {}).get("plan_repair_attempt"))
             if plan_file.is_file() and plan_file.stat().st_size > 0:
                 plan_text = plan_file.read_text(encoding="utf-8")
-                valid, _ = validate_plan_structure(plan_text)
+                valid, plan_errors = validate_plan_structure(plan_text)
                 if valid:
                     p_obj = parse_plan(plan_text, project_path=ws_path)
                     plan_id = self.manager.get_next_plan_id(state.session_id)
@@ -213,6 +255,14 @@ class _PhasesMixin:
                     state.error = None
                     self._transition(state, Phase.AWAITING_APPROVAL)
                     return AdvanceResult.WAITING_FOR_HUMAN
+            else:
+                plan_errors = [f"Canonical plan file is missing or empty: {plan_file}"]
+
+            if is_plan_repair_turn:
+                state.error = "PLAN_REPAIR_INVALID: " + "; ".join(plan_errors)
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN
 
             # No plan proposed but turn completed — consultative/conversational turn.
             # Architect judged that requirements / conversation are ongoing before building.
@@ -394,6 +444,7 @@ class _PhasesMixin:
             start_wo_idx = get_next_work_order_int(ws)
             example_wo = f"WO-{start_wo_idx:03d}"
         except Exception:
+            start_wo_idx = 1
             example_wo = "WO-001"
 
         # Supervisor directly dispatches Turn 2 (Authoring child WOs and Contracts)
@@ -430,6 +481,7 @@ class _PhasesMixin:
             authoring_prompt += "\n\n" + authoring_prompt_digest()
             plan_milestones = load_plan_milestones(Path(state.workspace))
             if plan_milestones:
+                active_ids = [f"WO-{start_wo_idx + i:03d}" for i in range(len(plan_milestones))]
                 milestone_table_lines = []
                 for idx, ref in enumerate(plan_milestones):
                     line = f"  - {ref['id']}: '{ref['title']}'"
@@ -522,17 +574,20 @@ class _PhasesMixin:
                 self._persist_readiness_report(state, ws, gate_result)
                 state.readiness_issues = list(gate_result.issues)
                 return gate_result
-            # Dynamic budget scaling: B = 18 + 5N (Amendment D)
-            n_wos = max(1, len(state.published_wo_ids or state.worker_wo_ids))
-            env_budget_str = os.environ.get("STACKMIND_TURN_BUDGET")
-            try:
-                env_override = int(env_budget_str) if env_budget_str else None
-            except ValueError:
-                env_override = None
-            dynamic_budget = env_override or max(18 + 5 * n_wos, 200 + 20 * n_wos)
-            state.initial_turn_budget = dynamic_budget
-            if state.global_turn_budget < dynamic_budget:
-                state.global_turn_budget = dynamic_budget
+            # Deterministic work-graph budget estimation & pre-publish funding check
+            from .attempts import allocate_work_graph_budget
+
+            funded, budget_report = allocate_work_graph_budget(state, ws)
+            if not funded:
+                state.error = (
+                    f"BUDGET_FUNDING_INSUFFICIENT: estimated work-graph requirement "
+                    f"({budget_report['needed']} turns, including {budget_report['protected_verification_reserve']} "
+                    f"verification reserve) exceeds run cap ({budget_report['cap']})"
+                )
+                state.exit_code = EXIT_BUDGET_EXHAUSTED
+                self._sync_budget_file(state)
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN
             state.max_human_resumes = max(getattr(state, "max_human_resumes", 2), 100)
             state.max_daemon_restarts = max(getattr(state, "max_daemon_restarts", 3), 50)
             self._sync_budget_file(state)
@@ -560,6 +615,43 @@ class _PhasesMixin:
         if not state.worker_wo_ids:
             self._discover_worker_wos(state)
 
+        from validators.kernel.work_order_ops import reconcile_run_state_work_orders
+
+        recon = reconcile_run_state_work_orders(ws, state)
+        if recon["conflicts"]:
+            state.error = "; ".join(recon["conflicts"])
+            ownership_conflicts = list(recon.get("ownership_conflicts") or [])
+            other_conflicts = [
+                conflict for conflict in recon["conflicts"]
+                if conflict not in ownership_conflicts
+            ]
+            if ownership_conflicts and not other_conflicts:
+                issues = [
+                    {
+                        "code": "OVERLAPPING_FILE_OWNERSHIP",
+                        "category": "scope",
+                        "message": conflict,
+                        "affected_artifacts": tuple(
+                            f".sync/work-orders/ACTIVE/{wid}.yaml" for wid in state.worker_wo_ids
+                        ),
+                        "required_action": (
+                            "Re-scope or cancel the redundant work order, or add an explicit dependency "
+                            "if the writes are intentionally sequential. Do not dispatch overlapping owners."
+                        ),
+                    }
+                    for conflict in ownership_conflicts
+                ]
+                return self._enter_architect_repair(
+                    state,
+                    reason=f"Pre-dispatch deliverable ownership conflict: {'; '.join(ownership_conflicts)}",
+                    issues=issues,
+                    source="dispatch_ownership",
+                )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+        reg = recon["registry"]
+
         if state.published_wo_ids:
             for wid in state.worker_wo_ids:
                 if wid not in state.published_wo_ids:
@@ -579,8 +671,15 @@ class _PhasesMixin:
         # INVALID is routed to authorized repair, WAITING is recorded and held.
         eligible_wos = []
         invalid_dependencies: list[tuple[str, Any]] = []
+        contracts_enforced = bool(reg.contracts) or (ws / ".sync" / "contracts").is_dir()
         for wo_id in state.worker_wo_ids:
             if wo_id in superseded:
+                continue
+            if reg.is_terminal(wo_id) or wo_id in reg.duplicates:
+                continue
+            if reg.has_canonical_record(wo_id) and reg.status_of(wo_id) != "ACTIVE":
+                continue
+            if contracts_enforced and not reg.is_dispatchable(wo_id):
                 continue
             if published and wo_id not in published:
                 continue  # pending authoring revision — not publishable yet
@@ -598,8 +697,13 @@ class _PhasesMixin:
                 self._record_dependency_wait(state, wo_id, dependency)
                 continue
             state.dependency_waits.pop(wo_id, None)
-            if self._is_wo_running(state, wo_id):
-                dispatched_any = True
+            wave_wait = self._wave_barrier_reason(state, ws, wo_id)
+            if wave_wait:
+                continue
+            b_reason = self._dispatch_block_reason(state, wo_id)
+            if b_reason:
+                if b_reason == "OPERATION_ACTIVE":
+                    dispatched_any = True
                 continue
             eligible_wos.append(wo_id)
 
@@ -672,6 +776,16 @@ class _PhasesMixin:
             except OperationContentionError:
                 # Session is occupied by an existing operation: wait for it.
                 # Contention is not a work-order failure and consumes no retry.
+                if hasattr(self, "_record_contention_deferral"):
+                    self._record_contention_deferral(
+                        state,
+                        subsystem="dispatch",
+                        action="dispatch",
+                        budget_key=BudgetKey.DISPATCH,
+                        scope=wo_id,
+                        work_order_id=wo_id,
+                        reason="session slot busy; queued FIFO behind active owner",
+                    )
                 contention_waited = True
             except BudgetExhaustedError:
                 raise
@@ -714,6 +828,19 @@ class _PhasesMixin:
             or self._has_active_operations(state)
             or valid_dependency_wait
         )
+        blocked_reasons: dict[str, str] = {}
+        for p_wo in pending:
+            b_why = self._dispatch_block_reason(state, p_wo)
+            if b_why:
+                blocked_reasons[p_wo] = b_why
+        state.last_dispatch_decision = {
+            "dispatched": [] if not dispatched_any else ["batch"],
+            "pending": list(pending),
+            "valid_wait": valid_wait,
+            "blocked_reasons": blocked_reasons,
+            "contention": contention_waited,
+            "transient_wait": transient_waited,
+        }
         if not pending:
             non_gitops_wos = [
                 wid for wid in state.worker_wo_ids
@@ -732,22 +859,62 @@ class _PhasesMixin:
         if valid_wait:
             return AdvanceResult.WAITING_FOR_OPERATION
         # No worker was dispatched, no operation is awaiting, and work remains:
-        # Check if any pending work order can be escalated to autonomous recovery decision
+        # Escalate ONLY if a pending work order is recoverable (not already
+        # blocked/non-retryable by terminal dispatch policy) and passes all
+        # Architect recovery preconditions.
         for p_wo in pending:
-            p_attempts = state.recovery_attempts.get(p_wo, 0)
-            if p_attempts < state.max_retries:
+            disp_info = (getattr(state, "dispatch_failures", None) or {}).get(p_wo) or {}
+            is_terminal_dispatch_block = (
+                p_wo in (getattr(state, "blocked_wo_ids", None) or [])
+                or blocked_reasons.get(p_wo) == "WO_BLOCKED"
+                or disp_info.get("retryable") is False
+            )
+            if is_terminal_dispatch_block and not (getattr(state, "worker_blockers", None) or {}).get(p_wo):
+                continue
+            if hasattr(self, "_can_enter_recovery"):
+                can_recover, _ = self._can_enter_recovery(
+                    state, ws, p_wo, reason=blocked_reasons.get(p_wo, ""), require_recorded_blocker=True
+                )
+            else:
+                can_recover = state.recovery_attempts.get(p_wo, 0) < state.max_retries
+            if can_recover:
                 logger.info("Autonomous recovery escalation for stalled dispatch on work order %s", p_wo)
-                self.escalate_wo_to_recovery(state, p_wo, reason=f"Dispatch stalled for {p_wo}")
+                self.escalate_wo_to_recovery(
+                    state, p_wo, reason=blocked_reasons.get(p_wo) or f"Dispatch stalled for {p_wo}"
+                )
                 self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
                 return AdvanceResult.TRANSITIONED
 
-        # entering EXECUTING would falsely claim that work is underway.
-        self._transition(state, Phase.BLOCKED)
+        # Stop immediately instead of alternating between DISPATCHING and ARCHITECT_RECOVERY_DECISION.
         state.error = (
             "DISPATCH_NO_EXECUTABLE_WORK: no worker operation is active and no "
             f"valid wait condition exists for pending work orders {pending}"
+            + (f" ({blocked_reasons})" if blocked_reasons else "")
         )
+        self._transition(state, Phase.BLOCKED)
         return AdvanceResult.BLOCKED
+
+    def _wave_barrier_reason(self, state: RunState, ws: Path, wo_id: str) -> str | None:
+        """Hold dependent wave work orders while upstream wave orders are incomplete or in rework."""
+        from validators.harness import review_gate
+
+        wo_data = review_gate.load_wo(ws, wo_id) or {}
+        deps = [str(d).strip() for d in (wo_data.get("dependencies") or ()) if str(d).strip()]
+        if not deps:
+            return None
+        rework_targets = {
+            str(t)
+            for targets in (getattr(state, "qa_rework_targets", None) or {}).values()
+            for t in (targets or ())
+        }
+        for dep in deps:
+            if dep in rework_targets:
+                return f"Wave barrier: dependency {dep} undergoing QA rework"
+            if (ws / ".sync" / "work-orders" / "ACTIVE" / f"{dep}.yaml").is_file():
+                return f"Wave barrier: dependency {dep} still active"
+            if (ws / ".sync" / "work-orders" / "BLOCKED" / f"{dep}.yaml").is_file():
+                return f"Wave barrier: dependency {dep} is blocked"
+        return None
 
     def _pending_worker_wos(
         self, state: RunState, ws: Path, published: set[str], superseded: set[str],
@@ -829,7 +996,9 @@ class _PhasesMixin:
         superseded = set(state.superseded_wo_ids)
 
         # Reevaluate dependency waits: resolve satisfied, invalidate stale/obsolete
-        self._reevaluate_dependency_waits(state, ws, published, superseded)
+        wait_outcome = self._reevaluate_dependency_waits(state, ws, published, superseded)
+        if wait_outcome is not None:
+            return wait_outcome
 
         for wo_id in state.worker_wo_ids:
             if wo_id in superseded:
@@ -876,6 +1045,9 @@ class _PhasesMixin:
                     all_done = False
                     continue
                 state.dependency_waits.pop(wo_id, None)
+                if self._wave_barrier_reason(state, ws, wo_id):
+                    all_done = False
+                    continue
                 if dependency.status is DependencyStatus.SATISFIED:
                     if hasattr(self.manager, "_sessions"):
                         sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
@@ -924,6 +1096,16 @@ class _PhasesMixin:
                             )
                             state.dispatch_failures.pop(wo_id, None)
                         except OperationContentionError:
+                            if hasattr(self, "_record_contention_deferral"):
+                                self._record_contention_deferral(
+                                    state,
+                                    subsystem="dispatch",
+                                    action="dispatch",
+                                    budget_key=BudgetKey.DISPATCH,
+                                    scope=wo_id,
+                                    work_order_id=wo_id,
+                                    reason="session slot busy during executing; queued FIFO",
+                                )
                             all_done = False
                             continue
                         except Exception as exc:
@@ -983,6 +1165,14 @@ class _PhasesMixin:
                         "canonical_message": deliv_err,
                         "evidence": deliv_evidence,
                     }
+                deliv_attempts = state.attempt_counts.get(wo_id, 0)
+                max_deliv_attempts = getattr(state, "max_worker_retries", 2)
+                if deliv_attempts >= max_deliv_attempts:
+                    state.error = f"Work order {wo_id} deliverable verification failed ({deliv_err}) and retry budget exceeded ({deliv_attempts}/{max_deliv_attempts})"
+                    state.exit_code = 3
+                    self.escalate_wo_to_recovery(state, wo_id, reason=state.error)
+                    self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
+                    return AdvanceResult.TRANSITIONED
                 def _missing_prompt(n: int, agent: str) -> str:
                     prompt = f"Retry work order {wo_id}: {deliv_err} (attempt {n})"
                     if agent == "gemma":
@@ -994,9 +1184,8 @@ class _PhasesMixin:
                             f"execute it end-to-end with the run_tests tool (pytest), and immediately "
                             f"after run_tests run the run_security_scan tool over the deliverables. "
                             f"If the tests fail because an application deliverable is defective, do NOT "
-                            f"rewrite the suite repeatedly: write a NEEDS_CHANGES verdict to "
-                            f".sync/inbox/claude/<TARGET-WORK-ORDER-ID>-qa-verdict.md (e.g. WO-001-qa-verdict.md) naming the defective "
-                            f"deliverable, then finalize declaring status 'blocked' with a blocker "
+                            f"rewrite the suite repeatedly: do not write a verdict or inbox file; name the defective "
+                            f"deliverable and failing assertion in the blocked HarnessDecision, then finalize declaring status 'blocked' with a blocker "
                             f"naming that deliverable path"
                         )
                     return prompt
@@ -1029,10 +1218,16 @@ class _PhasesMixin:
                     if routed is not None:
                         return routed
 
-            # Completed with deliverable on disk — check QA verdict (developer work orders only;
-            # QA work orders produce verdicts and are never subject to QA review on themselves).
+            # Completed with deliverable on disk — enforce post-repair diff & deterministic check before QA.
             from validators.harness import review_gate as _review_gate
             wo_data = _review_gate.load_wo(ws, wo_id)
+            if hasattr(self, "_verify_post_repair_transaction"):
+                repair_halt = self._verify_post_repair_transaction(state, ws, wo_id, op, wo_data)
+                if repair_halt is not None:
+                    return repair_halt
+
+            # Check QA verdict (developer work orders only;
+            # QA work orders produce verdicts and are never subject to QA review on themselves).
             if (
                 _review_gate.requires_qa(ws, wo_id, wo_data)
                 and not _review_gate.is_qa_work_order(wo_data)
@@ -1048,16 +1243,29 @@ class _PhasesMixin:
                     return AdvanceResult.TRANSITIONED
 
                 state.qa_reworks[wo_id] = reworks + 1
+                feedback = self._get_qa_feedback(wo_id, ws)
+                tx = None
+                if hasattr(self, "_freeze_repair_transaction"):
+                    tx, tx_halt = self._freeze_repair_transaction(state, ws, wo_id, finding_text=feedback)
+                    if tx_halt is not None:
+                        return tx_halt
 
-                def _rework_prompt(n: int, agent: str) -> str:
-                    feedback = self._get_qa_feedback(wo_id, ws)
+                def _rework_prompt(n: int, agent: str, _tx=tx, _fb=feedback) -> str:
+                    if _tx is not None and hasattr(self, "_build_focused_repair_prompt"):
+                        return self._build_focused_repair_prompt(_tx, n, agent)
                     head = f"Rework work order {wo_id} after QA feedback (attempt {n})"
-                    return f"{head}:\n{feedback}" if feedback else head
+                    return f"{head}:\n{_fb}" if _fb else head
 
-                if self._retry_worker(state, ws, wo_id, _rework_prompt):
+                if self._retry_worker(
+                    state,
+                    ws,
+                    wo_id,
+                    _rework_prompt,
+                    idempotency_key=(tx or {}).get("idempotency_key"),
+                ):
                     turns_dispatched += 1
                     all_done = False
-                    _review_gate.archive_qa_verdict(ws, wo_id, suffix="stale")
+                    _review_gate.archive_qa_verdict(ws, wo_id, suffix="rejected")
                 continue
 
             if (

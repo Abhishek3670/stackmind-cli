@@ -175,13 +175,13 @@ def test_worker_cannot_write_plain_files_to_qa_inbox_channel(tmp_path: Path) -> 
         gateway.write_file(".sync/inbox/claude/answer.md", "not a verdict")
 
 
-def test_qa_lead_can_write_verdicts(tmp_path: Path) -> None:
+def test_qa_lead_cannot_write_verdicts_to_inbox(tmp_path: Path) -> None:
     gateway = _make_gateway(tmp_path, "gemma")
-    gateway.write_file(
-        ".sync/inbox/claude/WO-001-qa-verdict.md",
-        "Verdict: NEEDS_CHANGES\nindex.html defect",
-    )
-    assert (gateway.workspace.root / ".sync" / "inbox" / "claude" / "WO-001-qa-verdict.md").is_file()
+    with pytest.raises(PermissionError, match="QA verdict routing is supervisor-owned"):
+        gateway.write_file(
+            ".sync/inbox/claude/WO-001-qa-verdict.md",
+            "Verdict: NEEDS_CHANGES\nindex.html defect",
+        )
 
 
 def test_architect_can_write_integration_review_reports(tmp_path: Path) -> None:

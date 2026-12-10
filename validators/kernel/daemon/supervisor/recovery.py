@@ -5,6 +5,7 @@ Part of the :mod:`validators.kernel.daemon.supervisor` package.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -40,8 +41,129 @@ from .models import (
 
 logger = logging.getLogger("stackmind.supervisor")
 
+
+def _is_valid_completed_wo(
+    wo_data: Any,
+    *,
+    deliv_on_disk: bool | None = None,
+    has_declared_deliverables: bool = False,
+) -> bool:
+    """Return True only when completion evidence has no missing deliverables."""
+    if not isinstance(wo_data, dict):
+        return False
+    comp = wo_data.get("completion")
+    if isinstance(comp, dict) and comp.get("missing_deliverables"):
+        return False
+    status_completed = str(wo_data.get("status", "")).upper() == "COMPLETED"
+    has_valid_comp = isinstance(comp, dict) and (
+        bool(comp.get("deliverable_hashes")) or not has_declared_deliverables
+    )
+    if not (status_completed or has_valid_comp):
+        return False
+    if has_declared_deliverables and deliv_on_disk is False:
+        return False
+    return True
+
+
+def _compute_error_fingerprint(wo_id: str, evidence: dict[str, Any] | None, state_error: str | None = None) -> str:
+    """Compute a deterministic, sanitized fingerprint for an error to detect cross-turn retry loops."""
+    ev = evidence or {}
+    fail_code = str(ev.get("failure_code") or "")
+    msg = str(ev.get("canonical_message") or ev.get("raw_reason") or ev.get("error") or ev.get("description") or state_error or "")
+    clean_msg = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<UUID>", msg, flags=re.I)
+    clean_msg = re.sub(r"(?:[a-zA-Z]:)?[\\/](?:[^\\/\s:]+[\\/])*AppData[\\/]Local[\\/]Temp[\\/][^\\/\s:]+", "<TEMP>", clean_msg)
+    clean_msg = re.sub(r"\s+", " ", clean_msg).strip()
+    return f"{wo_id}:{fail_code}:{clean_msg[:120]}"
+
+
+def _can_close_repaired_wo(
+    ws: Path,
+    wo_str: str,
+    wo_data: Any,
+    *,
+    deliv_on_disk: bool,
+    check_passed: bool,
+    unmet_deps: list[Any],
+    is_already_completed: bool,
+) -> tuple[bool, bool]:
+    """Return (can_close_as_completed, needs_qa_only).
+
+    Never allows QA-required or QA-FAIL work orders to enter COMPLETED/ directly
+    from repair; when the deliverable already exists and passes static checks,
+    signals ``needs_qa_only=True`` so QA runs immediately without re-running the worker.
+    """
+    eligible = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
+    if not eligible:
+        return False, False
+    from validators.harness import review_gate
+
+    verdict = review_gate.load_qa_verdict(ws, wo_str)
+    qa_is_fail = (
+        isinstance(verdict, dict)
+        and str(verdict.get("verdict", "")).upper() == review_gate.QA_FAIL
+    )
+    if qa_is_fail:
+        return False, False
+    if review_gate.requires_qa(ws, wo_str, wo_data if isinstance(wo_data, dict) else None):
+        qa_dec = review_gate.evaluate_qa_gate(ws, wo_str)
+        if not qa_dec.passed:
+            return False, bool(deliv_on_disk and check_passed and not unmet_deps)
+    return True, False
+
+
 class _RecoveryMixin:
     """Architect repair loop, recovery decisions, escalation channels and recovery bookkeeping."""
+
+    def _has_live_turn_thread(self) -> bool:
+        """True when at least one worker/agent turn thread is still actively running."""
+        threads = getattr(self.manager, "_turn_threads", None)
+        if not isinstance(threads, dict):
+            return False
+        return any(
+            t is not None and hasattr(t, "is_alive") and t.is_alive()
+            for t in list(threads.values())
+        )
+
+    def _finish_repaired_wo_closure(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        *,
+        needs_qa_only: bool = False,
+    ) -> AdvanceResult:
+        """Complete a repaired WO or route it cleanly to QA when deliverables already verify."""
+        wo_str = str(wo_id)
+        self._archive_recovery_artifact(ws, state.run_id, f".sync/decisions/recovery/{wo_str}.decision.json")
+        state.repair_context = {}
+        state.error = None
+        state.architect_repair_operation_id = None
+        state.authoring_repair_attempts = 0
+        if needs_qa_only:
+            from validators.harness import review_gate
+
+            self._mark_wo_status_on_disk(ws, wo_str, "ACTIVE", clear_error=True)
+            self._clear_worker_blocker(state, ws, wo_str, redispatch=False)
+            self._reconcile_satisfied_blocked_wos(state, ws)
+            qa_dec = review_gate.evaluate_qa_gate(ws, wo_str)
+            qa_out = self._handle_qa_gate_pending(state, ws, wo_str, qa_dec)
+            if qa_out is not None:
+                return qa_out
+            self._transition(state, Phase.EXECUTING, authorized_override=True)
+            return AdvanceResult.WAITING_FOR_OPERATION
+
+        self._mark_wo_status_on_disk(ws, wo_str, "COMPLETED", clear_error=True)
+        if wo_str not in state.completed_wo_ids:
+            state.completed_wo_ids.append(wo_str)
+        if wo_str in state.failed_wo_ids:
+            state.failed_wo_ids.remove(wo_str)
+        if wo_str in state.blocked_wo_ids:
+            state.blocked_wo_ids.remove(wo_str)
+        self._clear_worker_blocker(state, ws, wo_str, redispatch=False)
+        self._reconcile_satisfied_blocked_wos(state, ws)
+        dest = resolve_next_execution_phase(state)
+        self._transition(state, dest, authorized_override=True)
+        return AdvanceResult.TRANSITIONED
 
     def _advance_architect_repair(self, state: RunState) -> AdvanceResult:
         """ARCHITECT_REPAIR: wait for the bounded Architect repair turn, then revalidate."""
@@ -75,6 +197,11 @@ class _RecoveryMixin:
             action = state.repair_context.get("action")
 
             if op_failed:
+                try:
+                    from validators.kernel.work_order_ops import heal_work_order_graph
+                    heal_work_order_graph(ws)
+                except Exception:
+                    pass
                 err_cause = _extract_op_error(op)
                 is_transient = any(
                     kw in str(err_cause).lower()
@@ -90,9 +217,20 @@ class _RecoveryMixin:
                         "service unavailable",
                         "503",
                         "502",
+                        "degraded function",
+                        "degraded function cannot be invoked",
+                        "staged stackmind validate failed",
+                        "validation failed",
+                        "schema error",
+                        "additional properties are not allowed",
                     )
                 )
-                if not is_transient:
+                transient_attempts = int(state.repair_context.get("transient_error_attempts", 0))
+                if is_transient and transient_attempts < 5:
+                    transient_attempts += 1
+                    state.repair_context["transient_error_attempts"] = transient_attempts
+                else:
+                    is_transient = False
                     state.authoring_repair_attempts += 1
                 if state.authoring_repair_attempts >= state.max_authoring_repairs:
                     detail = f" [{err_cause}]" if err_cause else f" ({status})"
@@ -105,12 +243,14 @@ class _RecoveryMixin:
                     return AdvanceResult.BLOCKED
                 elif is_transient:
                     m = re.search(r"reset after\s+(\d+(?:\.\d+)?)\s*s", str(err_cause), re.IGNORECASE)
-                    backoff = float(m.group(1)) + 1.0 if m else 5.0
+                    backoff = float(m.group(1)) + 1.0 if m else 5.0 * transient_attempts
                     time.sleep(min(max(backoff, 1.0), 30.0))
                 state.repair_context["post_check_error"] = str(err_cause)
                 state.architect_repair_operation_id = None
                 new_op = self._dispatch_repair_turn(state, ws)
                 if new_op is None:
+                    if self._has_live_turn_thread():
+                        return AdvanceResult.WAITING_FOR_OPERATION
                     state.error = (
                         f"Architect repair turn could not be re-dispatched: "
                         f"{getattr(state, 'last_dispatch_error', None) or 'unknown precondition failure'}"
@@ -120,6 +260,7 @@ class _RecoveryMixin:
                 state.architect_repair_operation_id = new_op.get("operation_id")
                 return AdvanceResult.WAITING_FOR_OPERATION
 
+            state.repair_context.pop("transient_error_attempts", None)
             # Repair turn completed — verify action-specific expectations.
             post_check_error = self._verify_repair_outcome(state, ws, action, wo_id)
             if post_check_error:
@@ -208,29 +349,36 @@ class _RecoveryMixin:
                     if not check_passed:
                         state.repair_context["post_check_error"] = f"Verification check failed: {check_msg}"
 
-                is_already_completed = bool(wo_data.get("completion")) or str(wo_data.get("status", "")).upper() == "COMPLETED"
-                can_close = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
+                is_already_completed = _is_valid_completed_wo(
+                    wo_data,
+                    deliv_on_disk=deliv_on_disk,
+                    has_declared_deliverables=bool(deliv_paths),
+                )
+                can_close, needs_qa_only = _can_close_repaired_wo(
+                    ws,
+                    wo_str,
+                    wo_data,
+                    deliv_on_disk=deliv_on_disk,
+                    check_passed=check_passed,
+                    unmet_deps=unmet_deps,
+                    is_already_completed=is_already_completed,
+                )
 
-                if can_close:
-                    # Deliverable fix verified on disk — complete the work order and return to execution!
-                    self._mark_wo_status_on_disk(ws, str(wo_id), "COMPLETED", clear_error=True)
-                    if str(wo_id) not in state.completed_wo_ids:
-                        state.completed_wo_ids.append(str(wo_id))
-                    if str(wo_id) in state.failed_wo_ids:
-                        state.failed_wo_ids.remove(str(wo_id))
-                    if str(wo_id) in state.blocked_wo_ids:
-                        state.blocked_wo_ids.remove(str(wo_id))
-                    state.repair_context = {}
-                    state.error = None
-                    state.architect_repair_operation_id = None
-                    state.authoring_repair_attempts = 0
-                    self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
-                    dest = resolve_next_execution_phase(state)
-                    self._transition(state, dest, authorized_override=True)
-                    return AdvanceResult.TRANSITIONED
+                if can_close or needs_qa_only:
+                    return self._finish_repaired_wo_closure(
+                        state,
+                        ws,
+                        str(wo_id),
+                        needs_qa_only=needs_qa_only,
+                    )
                 else:
                     # Deliverable was not directly authored on disk (e.g. delegated to worker or work order amended)
-                    # Re-discover worker work orders (including any newly delegated ones)
+                    # Reconcile surviving work orders (pruning cancelled dependencies) and rediscover
+                    try:
+                        from ..authoring import reconcile_active_work_orders_with_plan
+                        reconcile_active_work_orders_with_plan(ws)
+                    except Exception:
+                        pass
                     self._discover_worker_wos(state)
                     gate_result = self._run_readiness_gate(state, ws)
                     relevant_wos = {str(wo_id)} | set(str(w) for w in state.repair_context.get("replacement_work_orders") or ())
@@ -252,6 +400,8 @@ class _RecoveryMixin:
                         state.architect_repair_operation_id = None
                         new_op = self._dispatch_repair_turn(state, ws)
                         if new_op is None:
+                            if self._has_live_turn_thread():
+                                return AdvanceResult.WAITING_FOR_OPERATION
                             state.error = f"Authoring readiness gate failed after recovery: {issue_summary}"
                             self._transition(state, Phase.BLOCKED)
                             return AdvanceResult.BLOCKED
@@ -263,6 +413,7 @@ class _RecoveryMixin:
                     state.architect_repair_operation_id = None
                     state.authoring_repair_attempts = 0
                     self._clear_worker_blocker(state, ws, str(wo_id), redispatch=True)
+                    self._reconcile_satisfied_blocked_wos(state, ws)
                     dest = resolve_next_execution_phase(state)
                     self._transition(state, dest, authorized_override=True)
                     return AdvanceResult.TRANSITIONED
@@ -367,23 +518,28 @@ class _RecoveryMixin:
                         if not check_passed:
                             state.repair_context["post_check_error"] = f"Verification check failed: {check_msg}"
 
-                    is_already_completed = bool(wo_data.get("completion")) or str(wo_data.get("status", "")).upper() == "COMPLETED"
-                    can_close = (deliv_on_disk and check_passed and not unmet_deps) or is_already_completed
+                    is_already_completed = _is_valid_completed_wo(
+                        wo_data,
+                        deliv_on_disk=deliv_on_disk,
+                        has_declared_deliverables=bool(deliv_paths),
+                    )
+                    can_close, needs_qa_only = _can_close_repaired_wo(
+                        ws,
+                        wo_str,
+                        wo_data,
+                        deliv_on_disk=deliv_on_disk,
+                        check_passed=check_passed,
+                        unmet_deps=unmet_deps,
+                        is_already_completed=is_already_completed,
+                    )
 
-                    if can_close:
-                        self._archive_recovery_artifact(ws, state.run_id, f".sync/decisions/recovery/{wo_id}.decision.json")
-                        self._mark_wo_status_on_disk(ws, str(wo_id), "COMPLETED", clear_error=True)
-                        if str(wo_id) not in state.completed_wo_ids:
-                            state.completed_wo_ids.append(str(wo_id))
-                        if str(wo_id) in state.failed_wo_ids:
-                            state.failed_wo_ids.remove(str(wo_id))
-                        if str(wo_id) in state.blocked_wo_ids:
-                            state.blocked_wo_ids.remove(str(wo_id))
-                        state.repair_context = {}
-                        self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
-                        dest = resolve_next_execution_phase(state)
-                        self._transition(state, dest, authorized_override=True)
-                        return AdvanceResult.TRANSITIONED
+                    if can_close or needs_qa_only:
+                        return self._finish_repaired_wo_closure(
+                            state,
+                            ws,
+                            str(wo_id),
+                            needs_qa_only=needs_qa_only,
+                        )
                     else:
                         # ponytail: ensure leftover recovery decision is archived so it cannot loop
                         self._archive_recovery_artifact(ws, state.run_id, f".sync/decisions/recovery/{wo_id}.decision.json")
@@ -427,7 +583,13 @@ class _RecoveryMixin:
             if state.recovery_wo_id:
                 state.repair_context = {"work_order_id": state.recovery_wo_id}
             elif state.worker_blockers:
-                state.repair_context = {"work_order_id": next(iter(state.worker_blockers.keys()))}
+                unresolved = [
+                    w for w in state.worker_blockers.keys()
+                    if w not in getattr(state, "completed_wo_ids", [])
+                    and w not in getattr(state, "superseded_wo_ids", [])
+                ]
+                if unresolved:
+                    state.repair_context = {"work_order_id": unresolved[0]}
             else:
                 blocked_dir = ws / ".sync" / "work-orders" / "BLOCKED"
                 if blocked_dir.exists():
@@ -436,6 +598,8 @@ class _RecoveryMixin:
                         state.repair_context = {"work_order_id": sorted(blocked_files)[0]}
         new_op = self._dispatch_repair_turn(state, ws)
         if new_op is None:
+            if self._has_live_turn_thread():
+                return AdvanceResult.WAITING_FOR_OPERATION
             state.error = (
                 f"Architect repair operation was lost and could not be re-dispatched: "
                 f"{getattr(state, 'last_dispatch_error', None) or 'unknown precondition failure'}"
@@ -445,6 +609,86 @@ class _RecoveryMixin:
         state.architect_repair_operation_id = new_op.get("operation_id")
         return AdvanceResult.WAITING_FOR_OPERATION
 
+    def _can_enter_recovery(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str | None,
+        *,
+        failure_code: str | None = None,
+        reason: str = "",
+        require_recorded_blocker: bool = False,
+    ) -> tuple[bool, str]:
+        """Verify all P0-A recovery preconditions before dispatching an Architect recovery turn."""
+        from .attempts import classify_failure
+        from validators.kernel.work_order_ops import scan_canonical_work_orders
+
+        if not wo_id or not str(wo_id).strip():
+            return False, "Missing recovery target work order"
+        wo_key = str(wo_id).strip()
+        if wo_key != "SYSTEM_UNIDENTIFIABLE" and not wo_key.startswith(("PLAN_DEV_", "WO-000")):
+            reg = scan_canonical_work_orders(ws)
+            if reg.duplicates or reg.mismatches:
+                conflict_parts = [f"duplicate {k}" for k in sorted(reg.duplicates)] + [
+                    f"mismatch {k}" for k in sorted(reg.mismatches)
+                ]
+                return False, f"WORK_ORDER_REGISTRY_CONFLICT: {'; '.join(conflict_parts[:3])}"
+            has_store = bool(reg.records or reg.duplicates or reg.contracts)
+            if reg.is_terminal(wo_key) or (has_store and not reg.has_canonical_record(wo_key)):
+                return False, f"Invalid or terminal recovery target {wo_key}"
+
+        attempts = state.recovery_attempts.get(wo_key, 0)
+        if attempts >= state.max_retries:
+            return (
+                False,
+                f"Architect recovery attempts for {wo_key} exhausted ({attempts}/{state.max_retries}); human intervention required",
+            )
+
+        ev = (getattr(state, "worker_blockers", None) or {}).get(wo_key) or {}
+        disp = (getattr(state, "dispatch_failures", None) or {}).get(wo_key) or {}
+        if require_recorded_blocker and not ev and not disp:
+            return False, f"No matching recorded blocker for {wo_key}"
+
+        f_code = failure_code or ev.get("failure_code") or disp.get("failure_code")
+        if require_recorded_blocker and not ev and not f_code and not reason:
+            return False, f"No matching blocker reason or failure code for {wo_key}"
+
+        if str(f_code or "").upper() in {
+            "QA_VERDICT_MISSING",
+            "QA_REVIEW_BUDGET_EXHAUSTED",
+            "QA_DISPATCH_FAILED",
+        }:
+            return False, (
+                f"Deterministic policy halt for {wo_key} ({f_code}): QA could not provide "
+                "valid verification evidence; human intervention is required"
+            )
+
+        f_class = classify_failure(f_code)
+        if f_class in (FailureClass.HUMAN_APPROVAL_WAIT, FailureClass.BUDGET_EXHAUSTED):
+            return (
+                False,
+                f"Deterministic policy halt for {wo_key} ({f_code or f_class.value}): non-retryable human/budget gate",
+            )
+        if str(f_code or "").upper() == "NO_PROGRESS_LOOP" and attempts >= 1:
+            return (
+                False,
+                f"Deterministic policy halt for {wo_key} (NO_PROGRESS_LOOP): repeated no-progress loop requires human review",
+            )
+        if ev:
+            ev_key = self._recovery_evidence_digest(state, ws, wo_key, f_code, ev)
+            already_tried = any(
+                isinstance(entry, dict)
+                and entry.get("applied") is True
+                and entry.get("evidence_key") == ev_key
+                for entry in state.recovery_decisions
+            )
+            if already_tried:
+                return (
+                    False,
+                    f"Deterministic policy halt for {wo_key} ({f_code or f_class.value}): repeated failure evidence requires human review",
+                )
+        return True, ""
+
     def _advance_recovery_decision(self, state: RunState) -> AdvanceResult:
         """ARCHITECT_RECOVERY_DECISION: validate and apply the Architect's decision.
 
@@ -453,7 +697,44 @@ class _RecoveryMixin:
         infers a decision on the Architect's behalf.
         """
         ws = Path(state.workspace)
+        from validators.kernel.work_order_ops import reconcile_run_state_work_orders
+
+        recon = reconcile_run_state_work_orders(ws, state)
+        if recon["conflicts"]:
+            state.error = "; ".join(recon["conflicts"])
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+        reg = recon["registry"]
+
         wo_id = state.recovery_wo_id
+        # Target removed as orphan or closed as terminal during deterministic reconciliation:
+        # advance without touching terminal records or invoking an LLM recovery turn.
+        if not wo_id and (recon["removed_orphans"] or recon["terminal_synced"]):
+            state.error = None
+            dest = resolve_next_execution_phase(state)
+            self._transition(state, dest, authorized_override=True)
+            return AdvanceResult.TRANSITIONED
+
+        has_wo_store = bool(
+            reg.records
+            or reg.duplicates
+            or reg.contracts
+            or (ws / ".sync" / "runtime" / "authoring-batches.json").is_file()
+        )
+        if wo_id and not str(wo_id).startswith(("PLAN_DEV_", "WO-000")):
+            if reg.is_terminal(str(wo_id)) or (has_wo_store and not reg.has_canonical_record(str(wo_id))):
+                if reg.status_of(str(wo_id)) == "COMPLETED" and str(wo_id) not in state.completed_wo_ids:
+                    state.completed_wo_ids.append(str(wo_id))
+                elif reg.status_of(str(wo_id)) == "CANCELLED" and str(wo_id) not in state.superseded_wo_ids:
+                    state.superseded_wo_ids.append(str(wo_id))
+                self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
+                state.recovery_wo_id = None
+                state.recovery_decision_operation_id = None
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED
+
         attempts = state.recovery_attempts.get(str(wo_id), 0)
         if attempts >= state.max_retries:
             state.error = (
@@ -465,6 +746,17 @@ class _RecoveryMixin:
             return AdvanceResult.WAITING_FOR_HUMAN
 
         self._current_recovery_failure_code = (state.worker_blockers.get(str(wo_id)) or {}).get("failure_code")
+
+        # Deterministic policy pre-route before dispatching an Architect LLM turn:
+        # require canonical nonterminal target, matching blocker, retryable/recovery-required class,
+        # unseen evidence fingerprint, and remaining attempts.
+        if wo_id and not state.recovery_decision_operation_id:
+            can_recover, deny_reason = self._can_enter_recovery(state, ws, str(wo_id))
+            if not can_recover:
+                state.error = deny_reason
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN
 
         if state.recovery_decision_operation_id:
             op = self._get_operation(state.recovery_decision_operation_id)
@@ -579,8 +871,14 @@ class _RecoveryMixin:
                 wo_id = str(state.repair_context["work_order_id"])
                 state.recovery_wo_id = wo_id
             elif state.worker_blockers:
-                wo_id = next(iter(state.worker_blockers.keys()))
-                state.recovery_wo_id = wo_id
+                unresolved = [
+                    w for w in state.worker_blockers.keys()
+                    if w not in getattr(state, "completed_wo_ids", [])
+                    and w not in getattr(state, "superseded_wo_ids", [])
+                ]
+                if unresolved:
+                    wo_id = unresolved[0]
+                    state.recovery_wo_id = wo_id
             else:
                 blocked_dir = ws / ".sync" / "work-orders" / "BLOCKED"
                 if blocked_dir.exists():
@@ -590,15 +888,33 @@ class _RecoveryMixin:
                         state.recovery_wo_id = wo_id
 
         if not wo_id:
-            # No work order is blocked and no recovery target exists.
-            # Transition cleanly to INTEGRATION_REVIEW or DISPATCHING instead of falsely failing.
-            state.error = None
-            non_gitops = [wid for wid in getattr(state, "worker_wo_ids", []) if wid != getattr(state, "gitops_wo_id", None)]
-            if non_gitops and all(wid in getattr(state, "completed_wo_ids", []) for wid in non_gitops):
+            # Check if pending ineligible worker WOs remain without any runnable path; halt immediately instead of bouncing.
+            pending_wo_ids = [
+                wid for wid in getattr(state, "worker_wo_ids", [])
+                if wid not in getattr(state, "completed_wo_ids", [])
+                and wid not in getattr(state, "failed_wo_ids", [])
+                and wid not in getattr(state, "superseded_wo_ids", [])
+                and wid != getattr(state, "gitops_wo_id", None)
+            ]
+            if not pending_wo_ids:
+                state.error = None
                 self._transition(state, Phase.INTEGRATION_REVIEW)
-            else:
+                return AdvanceResult.TRANSITIONED
+            has_runnable = any(
+                self._dispatch_block_reason(state, wid) is None
+                for wid in pending_wo_ids
+            ) if hasattr(self, "_dispatch_block_reason") else True
+            if has_runnable:
+                state.error = None
                 self._transition(state, Phase.DISPATCHING)
-            return AdvanceResult.TRANSITIONED
+                return AdvanceResult.TRANSITIONED
+            state.error = (
+                "DISPATCH_NO_EXECUTABLE_WORK: no recovery target exists and no pending work order "
+                f"is eligible for execution ({pending_wo_ids})"
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
 
         if wo_id:
             decision, decision_error = self._load_recovery_decision(ws, str(wo_id), {})
@@ -612,7 +928,10 @@ class _RecoveryMixin:
             if new_op is not None:
                 state.recovery_decision_operation_id = new_op.get("operation_id")
                 return AdvanceResult.WAITING_FOR_OPERATION
+            if self._has_live_turn_thread():
+                return AdvanceResult.WAITING_FOR_OPERATION
             # Clean contention fallback: clear session active_operation and retry once before failing
+            fallback_err: str | None = getattr(state, "last_dispatch_error", None)
             try:
                 if hasattr(self.manager, "force_clear_active_operation"):
                     self.manager.force_clear_active_operation(
@@ -632,13 +951,27 @@ class _RecoveryMixin:
                             if hasattr(self.manager, "_active"):
                                 self.manager._active.pop(act_op, None)
                             sess["active_operation"] = None
+                        sess["contention_queue"] = []
+                        sess.pop("contention_state", None)
                 new_op = self._dispatch_recovery_decision(state, ws, str(wo_id), None)
                 if new_op is not None:
                     state.recovery_decision_operation_id = new_op.get("operation_id")
                     return AdvanceResult.WAITING_FOR_OPERATION
-            except Exception:
-                pass
-        state.error = "Recovery decision operation was lost and could not be re-dispatched"
+                fallback_err = getattr(state, "last_dispatch_error", None) or fallback_err
+            except Exception as exc:
+                fallback_err = f"{type(exc).__name__}: {exc}"
+                state.last_dispatch_error = fallback_err
+            detail = getattr(state, "last_dispatch_error", None) or fallback_err
+        else:
+            detail = getattr(state, "last_dispatch_error", None)
+        if detail and "OperationContentionError" in str(detail):
+            state.error = (
+                f"Recovery decision for {wo_id} could not be dispatched due to session contention: {detail}"
+            )
+        elif detail:
+            state.error = f"Recovery decision operation was lost and could not be re-dispatched ({detail})"
+        else:
+            state.error = "Recovery decision operation was lost and could not be re-dispatched"
         self._transition(state, Phase.BLOCKED)
         return AdvanceResult.BLOCKED
 
@@ -648,6 +981,7 @@ class _RecoveryMixin:
         reason: str,
         issues: Any = None,
         archive_failed_artifacts: bool = False,
+        source: str = "authoring",
     ) -> AdvanceResult:
         """Transition to ARCHITECT_REPAIR and dispatch a bounded repair turn.
 
@@ -668,7 +1002,7 @@ class _RecoveryMixin:
             state.readiness_issues = [
                 i.to_dict() if hasattr(i, "to_dict") else dict(i) for i in issues
             ]
-        state.repair_context = {"source": "authoring"}
+        state.repair_context = {"source": source}
         ws = Path(state.workspace)
         self._transition(state, Phase.ARCHITECT_REPAIR)
         state.authoring_revision += 1
@@ -677,6 +1011,9 @@ class _RecoveryMixin:
         state.authoring_repair_attempts += 1
         op = self._dispatch_repair_turn(state, ws)
         if op is None:
+            if self._has_live_turn_thread():
+                state.authoring_repair_attempts = max(0, state.authoring_repair_attempts - 1)
+                return AdvanceResult.WAITING_FOR_OPERATION
             state.error = (
                 f"{reason} — failed to dispatch the Architect repair turn: "
                 f"{getattr(state, 'last_dispatch_error', None) or 'unknown'}"
@@ -770,9 +1107,13 @@ class _RecoveryMixin:
                             else (
                                 f"Target deliverable: {ctx.get('deliverable_path') or 'declared deliverables'}\n"
                                 "Under StackMind governance invariants, you cannot directly write application source or test files. "
-                                "To resolve this blocker, either amend the work order, contract, or dependencies in .sync/work-orders/ or .sync/contracts/, "
+                                "To resolve this blocker, either amend the work order, contract, or dependencies in .sync/work-orders/ACTIVE/ or .sync/contracts/, "
                                 "or delegate the deliverable authoring to the assigned specialist agent (Frontend, Backend, or QA) via "
-                                "`delegate_task(target_agent=..., instructions=..., target_files=[...])`.\n"
+                                f"`delegate_task(target_agent=..., work_order_id='{wo_id}', instructions=..., target_files=[...])`.\n"
+                                "ASYNC DELEGATION RULE: `delegate_task` only updates the work order on disk — the worker executes asynchronously AFTER this repair turn ends. "
+                                "NEVER wait or call `read_file`/`list_directory` repeatedly to check whether a delegated worker has written files yet. Once your work order/contract update or delegation is complete, return your final JSON response immediately.\n"
+                                "CRITICAL IMMUTABILITY RULE: Work order files in .sync/work-orders/COMPLETED/ are terminal and immutable. NEVER attempt to write directly to .sync/work-orders/COMPLETED/. Author active work orders in .sync/work-orders/ACTIVE/ only.\n"
+                                "AUTOMATIC INDEX RECONCILIATION: Do not edit or rewrite .sync/work-orders/INDEX.yaml or .sync/runtime/TREE.yaml. The system automatically maintains and syncs INDEX.yaml and TREE.yaml from the work order files.\n"
                             )
                         )
                     )
@@ -805,8 +1146,7 @@ class _RecoveryMixin:
                 if action == "create_dependency_work_order" else ""
             )
             + ("\nDo not modify unrelated work orders or contracts.\n" if action in ("architect_fix", "resolve_blocker") else "\nDo not modify unrelated work orders, contracts, or application code.\n")
-            + "Return the final HarnessDecision JSON with status 'completed' and modified_files "
-            "listing every file you wrote."
+            + "Return your final completion verdict as a JSON object directly in your response text (e.g. {\"status\": \"completed\", \"modified_files\": [...]}). Do not call write_file to save the decision."
         )
 
     def _authoring_repair_prompt(self, state: RunState) -> str:
@@ -818,6 +1158,18 @@ class _RecoveryMixin:
         here, so the prompt never claims "affected: none" while demanding fixes.
         """
         issues = [i for i in state.readiness_issues[:8] if isinstance(i, dict)]
+        if state.repair_context.get("source") == "dispatch_ownership":
+            rejection_context = (
+                "The canonical work-order set failed a pre-dispatch ownership check. "
+                "Do not create another work order to solve this. Re-scope or cancel the redundant order, "
+                "or add an explicit dependency only when the writes must be sequential. Preserve any "
+                "completed work and keep all remaining deliverables non-overlapping.\n"
+            )
+        else:
+            rejection_context = (
+                f"The previous authoring attempt for plan '{state.plan_id or 'PLAN-001'}' was "
+                "rejected fail-closed and was NOT dispatched to any worker.\n"
+            )
         issue_lines = "\n".join(
             f"- [{i.get('code')}] {i.get('message')}"
             + (f"\n    required_action: {i.get('required_action')}" if i.get("required_action") else "")
@@ -853,6 +1205,48 @@ class _RecoveryMixin:
                 milestone_table_block = (
                     "Approved plan milestones (set `milestone_id` on each work "
                     f"order to the matching id):\n{milestone_table}\n\n"
+                )
+        except Exception:
+            pass
+
+        dag_tree_block = ""
+        existing_work_order_block = ""
+        allocated_repair_wo_id = ""
+        try:
+            from validators.kernel.work_order_ops import WorkOrderGraph
+
+            graph = WorkOrderGraph.load(Path(state.workspace))
+            dag_tree = graph.to_ascii_tree()
+            if dag_tree:
+                dag_tree_block = f"{dag_tree}\n\n"
+        except Exception:
+            pass
+
+        # Give the repair turn a compact inventory and one safe ID for the
+        # exceptional case where a plan milestone is genuinely uncovered.
+        # Without this, weak models tend to clone the whole batch under new IDs.
+        try:
+            ws = Path(state.workspace)
+            from ..authoring import get_next_work_order_int
+            from validators.kernel.work_order_ops import scan_canonical_work_orders
+
+            allocated_repair_wo_id = f"WO-{get_next_work_order_int(ws):03d}"
+            inventory: list[str] = []
+            registry = scan_canonical_work_orders(ws)
+            for wo_id, ref in sorted(registry.records.items()):
+                data = ref.data
+                deliverable = data.get("deliverable")
+                deliverable_path = deliverable.get("path") if isinstance(deliverable, dict) else "(unset)"
+                inventory.append(
+                    f"- {wo_id} [{ref.bucket}]: {data.get('title', '(untitled)')}"
+                    f"; milestone={data.get('milestone_id') or '(unset)'}"
+                    f"; deliverable={deliverable_path or '(unset)'}"
+                )
+            if inventory:
+                existing_work_order_block = (
+                    "Current canonical work-order inventory across all buckets (do not clone ACTIVE or COMPLETED orders):\n"
+                    + "\n".join(inventory[:40])
+                    + "\n\n"
                 )
         except Exception:
             pass
@@ -899,12 +1293,13 @@ class _RecoveryMixin:
         return (
             f"ARCHITECT AUTHORING REPAIR (revision {state.authoring_revision}, "
             f"attempt {state.authoring_repair_attempts}/{state.max_authoring_repairs}).\n\n"
-            f"The previous authoring attempt for plan '{state.plan_id or 'PLAN-001'}' was "
-            f"rejected fail-closed and was NOT dispatched to any worker.\n"
+            f"{rejection_context}"
             f"Failure: {state.error}\n\n"
             f"{collision_directive}"
             f"{ownership_directive}"
             f"{milestone_table_block}"
+            f"{existing_work_order_block}"
+            f"{dag_tree_block}"
             f"Readiness diagnostics (bounded):\n{issue_lines or '- (operation-level failure; no artifact diagnostics)'}\n\n"
             f"{affected_intro}\n{affected_lines}\n\n"
             f"CRITICAL REVISION & SCHEMA SHAPES (follow exactly):\n"
@@ -941,8 +1336,8 @@ class _RecoveryMixin:
             f"4. Every code deliverable must declare a `test_plan` mapping it to test "
             f"artifact(s) (e.g. tests/test_<stem>.py, or a consolidated suite listing "
             f"the sources it covers).\n"
-            f"5. Return the final HarnessDecision JSON with status 'completed' and modified_files "
-            f"listing the files you wrote."
+            f"5. MINIMAL REPAIR ONLY: Do not re-author the batch, duplicate a milestone, or create a new work order to resolve a file-ownership overlap. Amend only the exact affected ACTIVE work orders/contracts named above; preserve every unaffected order. For a genuinely uncovered approved milestone, create exactly one work order and contract using ID {allocated_repair_wo_id or 'the next globally unused WO-NNN ID'}, and verify no existing ACTIVE or terminal order already covers that milestone.\n"
+            f"6. Return your final completion verdict as a JSON object directly in your response text (e.g. {{\"status\": \"completed\", \"modified_files\": [...]}}). Do not call write_file to save the decision."
         )
 
     def _architect_turn(
@@ -976,9 +1371,18 @@ class _RecoveryMixin:
             )
         except Exception as first_exc:
             first_reason = f"{type(first_exc).__name__}: {first_exc}"
+            if isinstance(first_exc, OperationContentionError) and self._has_live_turn_thread():
+                # Keep live sibling worker threads alive; callers wait for turn completion.
+                state.last_dispatch_error = first_reason
+                return None
             # Operation contention or session lock - clear any orphaned/stale active operation and retry once
             try:
                 sess = getattr(self.manager, "_sessions", {}).get(state.session_id)
+                if sess is None and hasattr(self.manager, "get_session"):
+                    try:
+                        sess = self.manager.get_session(state.session_id)
+                    except Exception:
+                        sess = None
                 if sess and sess.get("state") in {"CANCELLED", "PAUSED", "WAITING", "BLOCKED", "FAILED"}:
                     sess["state"] = "RUNNING"
                     sess["updated_at"] = _now()
@@ -999,6 +1403,8 @@ class _RecoveryMixin:
                             if hasattr(self.manager, "_active"):
                                 self.manager._active.pop(act_op, None)
                             sess["active_operation"] = None
+                        sess["contention_queue"] = []
+                        sess.pop("contention_state", None)
                 return self.manager.start_turn(
                     state.session_id,
                     prompt,
@@ -1229,9 +1635,40 @@ class _RecoveryMixin:
             or evidence.get("deliverable_failures")
             or ([evidence.get("error")] if evidence.get("error") else [])
         )
+        fp = _compute_error_fingerprint(str(wo_id), evidence, getattr(state, "error", None))
+        fp_count = state.error_fingerprints.get(fp, 0) + 1
+        state.error_fingerprints[fp] = fp_count
+        cb_warning = ""
+        if fp_count >= 2:
+            cb_warning = (
+                f"\n⚠️ CIRCUIT BREAKER ACTIVE: The exact failure signature has occurred {fp_count} times on {wo_id} across recovery passes:\n"
+                f"Fingerprint: {fp}\n"
+                f"Error: '{evidence.get('canonical_message') or evidence.get('raw_reason') or evidence.get('error') or getattr(state, 'error', None) or 'unspecified'}'\n"
+                "Because this failure repeated without resolution, you CANNOT select 'retry_unchanged' or set 'transient: true'. "
+                "You MUST structurally resolve the failure: amend the contract scope, correct the deliverable path, or re-assign/split the work order.\n\n"
+            )
+
+        failure_code_val = str(
+            evidence.get("failure_code")
+            or getattr(self, "_classify_failure_code", lambda r: "WORKER_FAILURE")(
+                evidence.get("canonical_message") or evidence.get("raw_reason") or state.error or ""
+            )
+        )
+        timeout_note = ""
+        if failure_code_val.upper() in ("WORKER_TIMEOUT", "QA_TIMEOUT", "BLOCKED_TIMEOUT") or "timed out" in str(
+            evidence.get("canonical_message") or evidence.get("raw_reason") or ""
+        ).lower():
+            timeout_note = (
+                "\n⏱️ TIMEOUT RECOVERY POLICY: Timed-out work orders enter BLOCKED_TIMEOUT (never CANCELLED). "
+                "Do NOT cancel required application deliverables on timeout. Choose 'split_work_order' to divide large tasks, "
+                "'amend_contract' to expand limits/tighten scope, or 'architect_fix' to unblock cleanly.\n\n"
+            )
+
         return (
             f"ARCHITECT RECOVERY DECISION required for work order {wo_id}.\n\n"
             + deadlock_note
+            + timeout_note
+            + cb_warning
             + "A governed worker execution was blocked. "
             "Bounded evidence packet:\n"
             f"- failure_code: {evidence.get('failure_code') or getattr(self, '_classify_failure_code', lambda r: 'WORKER_FAILURE')(evidence.get('canonical_message') or evidence.get('raw_reason') or state.error or '')}\n"
@@ -1250,11 +1687,13 @@ class _RecoveryMixin:
             f".sync/decisions/recovery/{wo_id}.decision.json conforming to "
             "schemas/recovery-decision.schema.json (fields: work_order, action, reason, plus "
             "failure_code/transient/replacement_work_orders/contract_revision as applicable).\n"
-            "2. Permitted actions: architect_fix (RECOMMENDED for defects, failing deliverables, or broken tests — the Architect resolves it in the follow-up repair turn by authoring governed artifacts only (work orders, contract amendments, acceptance criteria, decisions); the Architect can NOT write application source or test files, so code defects are fixed by re-dispatching the owning worker), "
+            "2. Permitted actions: architect_fix (for structural defects or to prepare a work order for its owning worker to retry; the Architect resolves it in the follow-up repair turn by authoring governed artifacts only (work orders, contract amendments, acceptance criteria, decisions), and cannot write application source or test files), "
             f"retry_unchanged (ONLY for transient failures with an unchanged contract), "
             f"amend_contract (set contract_revision to {current_rev + 1} or higher; current revision is {current_rev}; the amended contract is authored in the follow-up repair turn), "
             "split_work_order (list replacement_work_orders child IDs), create_dependency_work_order (list new prerequisite WO IDs), "
-            "cancel_work_order (cancel invalid or orphaned work order), escalate_human, terminal_block.\n"
+            "cancel_work_order (cancel invalid or orphaned work order), escalate_human, "
+            "terminal_block (CRITICAL: Permanently aborts the run; use only when the goal or work order is irrecoverably invalid, never for missing QA evidence, provider failures, or ordinary repair work).\n"
+            "Never mark a work order COMPLETED or claim that QA passed. Keep it ACTIVE until the supervisor validates current deliverable evidence, required QA, and dependencies. If QA cannot produce a valid verdict, escalate for human intervention; do not treat that as an application-code defect.\n"
             "3. Budget, scope, and schema failures must NOT use retry_unchanged.\n"
             "4. Declare the decision file path in modified_files and return the final "
             "HarnessDecision JSON with status 'completed'."
@@ -1288,6 +1727,16 @@ class _RecoveryMixin:
                     )
             if str(decision.get("work_order", "")) != wo_id:
                 return f"decision work_order {decision.get('work_order')!r} does not match {wo_id}"
+            if state is not None:
+                evidence = state.worker_blockers.get(str(wo_id)) or {}
+                fp = _compute_error_fingerprint(str(wo_id), evidence, getattr(state, "error", None))
+                if state.error_fingerprints.get(fp, 0) >= 2:
+                    if decision.get("action") == "retry_unchanged" or decision.get("transient") is True:
+                        return (
+                            f"Circuit breaker tripped for {wo_id} ({state.error_fingerprints[fp]} identical failures). "
+                            f"Action '{decision.get('action')}' with transient={decision.get('transient')} is forbidden; "
+                            "structural repair (amend_contract, split_work_order, or architect_fix modifying artifacts) is required."
+                        )
             return None
 
         decision_file = ws / ".sync" / "decisions" / "recovery" / f"{wo_id}.decision.json"
@@ -1360,6 +1809,36 @@ class _RecoveryMixin:
 
         return None, f"no recovery decision found for {wo_id} (expected {decision_file.name} or decision JSON in the turn summary)"
 
+    def _recovery_evidence_digest(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        failure_code: str | None,
+        evidence: dict[str, Any],
+    ) -> str:
+        """Compute deterministic digest tying recovery decisions to immutable failure evidence."""
+        subj_hash = evidence.get("subject_hash")
+        if not subj_hash:
+            try:
+                from validators.harness.review_gate import subject_hash
+
+                subj_hash = subject_hash(ws, wo_id)
+            except Exception:
+                subj_hash = ""
+        payload = {
+            "run_id": state.run_id,
+            "wo_id": wo_id,
+            "contract_revision": state.contract_revisions.get(wo_id, 1),
+            "failure_code": str(failure_code or "").strip(),
+            "subject_hash": str(subj_hash or ""),
+            "contract_hash": str(evidence.get("contract_hash") or ""),
+            "canonical_message": str(evidence.get("canonical_message") or evidence.get("reason") or ""),
+            "artifact_hashes": evidence.get("artifact_hashes") or {},
+        }
+        raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
     def _apply_recovery_decision(
         self, state: RunState, ws: Path, wo_id: str, decision: dict[str, Any],
     ) -> tuple[AdvanceResult | None, str | None]:
@@ -1381,15 +1860,158 @@ class _RecoveryMixin:
             action = "architect_fix"
             decision["action"] = "architect_fix"
 
+        evidence_key = self._recovery_evidence_digest(state, ws, wo_id, failure_code, evidence)
         record: dict[str, Any] = {
             "work_order": wo_id,
             "action": action,
             "reason": reason,
+            "evidence_key": evidence_key,
             "decided_at": _now(),
-            **{k: v for k, v in decision.items() if k not in ("work_order", "action", "reason")},
+            **{k: v for k, v in decision.items() if k not in ("work_order", "action", "reason", "evidence_key")},
         }
 
+        completed_wo_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
+        from validators.kernel.work_order_ops import reconcile_run_state_work_orders, scan_canonical_work_orders
+
+        reg = scan_canonical_work_orders(ws)
+        if reg.duplicates or reg.mismatches:
+            conflict_parts = [f"{k}: {', '.join(v)}" for k, v in sorted(reg.duplicates.items())]
+            conflict_parts.extend(f"{k}: {', '.join(v)}" for k, v in sorted(reg.mismatches.items()))
+            conflict_msg = "; ".join(conflict_parts)
+            state.recovery_decisions.append({
+                **record,
+                "applied": False,
+                "rejected_reason": f"canonical work order registry conflict: {conflict_msg}",
+            })
+            state.error = f"Canonical work order registry conflict: {conflict_msg}"
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN, None
+
+        has_wo_store = bool(
+            reg.records
+            or reg.duplicates
+            or reg.contracts
+            or (ws / ".sync" / "runtime" / "authoring-batches.json").is_file()
+        )
+        if not str(wo_id).startswith(("PLAN_DEV_", "WO-000")):
+            if reg.is_terminal(str(wo_id)):
+                state.recovery_decisions.append({
+                    **record,
+                    "applied": False,
+                    "rejected_reason": f"target {wo_id} is terminal ({reg.status_of(str(wo_id))})",
+                })
+                reconcile_run_state_work_orders(ws, state)
+                state.repair_context = {}
+                state.recovery_wo_id = None
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED, None
+            if has_wo_store and not reg.has_canonical_record(str(wo_id)):
+                recon = reconcile_run_state_work_orders(ws, state)
+                state.recovery_decisions.append({
+                    **record,
+                    "applied": False,
+                    "rejected_reason": f"phantom target {wo_id} has no canonical work order record",
+                })
+                state.repair_context = {}
+                if recon["conflicts"]:
+                    state.error = "; ".join(recon["conflicts"])
+                    state.exit_code = 3
+                    self._transition(state, Phase.WAITING_FOR_HUMAN)
+                    return AdvanceResult.WAITING_FOR_HUMAN, None
+                state.recovery_wo_id = None
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED, None
+
+        # Enforce fan-out bounds, run-wide expansion cap, and recursive-validation guard
+        max_fanout = int(os.environ.get("STACKMIND_MAX_RECOVERY_FANOUT", 3))
+        max_expansions = int(os.environ.get("STACKMIND_MAX_RUN_EXPANSIONS", max(3, state.max_retries)))
+        expansion_actions = ("add_work_order", "decompose_work_orders", "split_work_order", "create_dependency_work_order")
+        if action in expansion_actions:
+            prior_expansions = sum(
+                1 for d in state.recovery_decisions
+                if isinstance(d, dict) and d.get("applied") is True and d.get("action") in expansion_actions
+            )
+            if prior_expansions >= max_expansions:
+                state.recovery_decisions.append({
+                    **record, "applied": False,
+                    "rejected_reason": f"run-wide recovery expansion limit reached ({prior_expansions}/{max_expansions})",
+                })
+                state.error = f"Recovery expansion budget exhausted ({prior_expansions}/{max_expansions}) on {wo_id}"
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN, None
+
+            proposed_children = list(decision.get("replacement_work_orders") or decision.get("new_work_orders") or [])
+            if len(proposed_children) > max_fanout:
+                state.recovery_decisions.append({
+                    **record, "applied": False,
+                    "rejected_reason": f"expansion fan-out {len(proposed_children)} exceeds limit {max_fanout}",
+                })
+                return None, f"{action} requested {len(proposed_children)} work orders, exceeding fan-out limit {max_fanout}"
+
+            parent_ref = reg.records.get(str(wo_id))
+            parent_type = str(parent_ref.data.get("type") or "").upper() if parent_ref else ""
+            if parent_type in ("VALIDATION", "QA") and not decision.get("allow_validation_split"):
+                state.recovery_decisions.append({
+                    **record, "applied": False,
+                    "rejected_reason": "validation work order cannot recursively spawn additional validation/child work orders",
+                })
+                return None, f"{action} rejected: validation work order {wo_id} cannot recursively spawn child work orders"
+
+        repeatable_actions = (
+            "architect_fix",
+            "resolve_blocker",
+            "add_work_order",
+            "decompose_work_orders",
+            "amend_plan",
+            "retry_unchanged",
+            "amend_contract",
+            "split_work_order",
+        )
+        if (
+            action in repeatable_actions
+            and not (action in ("architect_fix", "resolve_blocker") and completed_wo_file.is_file())
+            and any(
+                isinstance(entry, dict)
+                and entry.get("applied") is True
+                and entry.get("evidence_key") == evidence_key
+                for entry in state.recovery_decisions
+            )
+        ):
+            state.recovery_decisions.append({
+                **record,
+                "applied": False,
+                "deduplicated": True,
+                "rejected_reason": "duplicate recovery evidence replayed",
+            })
+            state.error = (
+                f"Duplicate recovery evidence detected for {wo_id} "
+                f"({failure_code or 'UNKNOWN'} / {evidence_key}); halting for human intervention."
+            )
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN, None
+
         if action in ("architect_fix", "resolve_blocker"):
+            # ponytail: if the work order is ALREADY terminal in COMPLETED/, it cannot and must not be rewritten in place.
+            # Avoid sending the architect on an impossible repair turn that trips the Authoring Gate; auto-close and proceed!
+            completed_wo_file = ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
+            if completed_wo_file.is_file():
+                self._clear_worker_blocker(state, ws, str(wo_id), redispatch=False)
+                if str(wo_id) not in state.completed_wo_ids:
+                    state.completed_wo_ids.append(str(wo_id))
+                if str(wo_id) in state.failed_wo_ids:
+                    state.failed_wo_ids.remove(str(wo_id))
+                if str(wo_id) in state.blocked_wo_ids:
+                    state.blocked_wo_ids.remove(str(wo_id))
+                state.repair_context = {}
+                dest = resolve_next_execution_phase(state)
+                self._transition(state, dest, authorized_override=True)
+                return AdvanceResult.TRANSITIONED, None
+
             original_contract: dict[str, Any] = {}
             contract_file = ws / ".sync" / "contracts" / f"{wo_id}.yaml"
             if contract_file.is_file():
@@ -1687,6 +2309,16 @@ class _RecoveryMixin:
             return AdvanceResult.WAITING_FOR_HUMAN, None
 
         if action == "terminal_block":
+            reason_lower = (reason or "").lower()
+            if any(phrase in reason_lower for phrase in (
+                "already complete", "already satisfied", "no further action",
+                "acceptance criteria satisfied", "work was already completed",
+                "already done", "already exists", "transient issue", "false positive"
+            )):
+                # The LLM confused terminal_block with "terminal completion / no further action needed".
+                # Convert to architect_fix so the repair turn can cleanly record completion without halting the run.
+                record["action"] = "architect_fix"
+                return self._enter_recovery_repair(state, ws, record)
             state.recovery_decisions.append({**record, "applied": True})
             state.error = (
                 f"Work order {wo_id} terminal block by Architect recovery decision: {reason}"
@@ -1700,6 +2332,25 @@ class _RecoveryMixin:
         self, state: RunState, ws: Path, record: dict[str, Any],
     ) -> tuple[AdvanceResult | None, str | None]:
         """Route a recovery application into the bounded ARCHITECT_REPAIR turn."""
+        target_wo = str(state.repair_context.get("work_order") or "")
+        action_name = str(state.repair_context.get("action") or record.get("action") or "")
+        if target_wo and not target_wo.startswith(("PLAN_DEV_", "WO-000")):
+            from validators.kernel.work_order_ops import scan_canonical_work_orders
+
+            reg = scan_canonical_work_orders(ws)
+            status = reg.status_of(target_wo)
+            has_canonical = bool(reg.records or reg.duplicates or reg.contracts)
+            if reg.is_terminal(target_wo) or (
+                action_name not in ("split_work_order", "create_dependency_work_order")
+                and has_canonical
+                and status not in ("ACTIVE", "BLOCKED")
+            ):
+                state.error = (
+                    f"Refusing ARCHITECT_REPAIR for non-active target {target_wo} (bucket status={status!r})"
+                )
+                state.exit_code = 3
+                self._transition(state, Phase.WAITING_FOR_HUMAN)
+                return AdvanceResult.WAITING_FOR_HUMAN, None
         state.authoring_repair_attempts = 0
         # Deterministic bookkeeping: place/extend the transitional
         # repair-authorization contract so the repair turn passes pre-execution
@@ -1714,6 +2365,7 @@ class _RecoveryMixin:
         )
         self._archive_stale_inbox_notices(ws)
         state.recovery_decisions.append({**record, "applied": True, "stage": "repair_dispatched"})
+        state.verified_recovery_progress = True
         state.error = (
             f"Recovery action '{state.repair_context.get('action')}' for "
             f"{state.repair_context.get('work_order')} requires artifact repair"
@@ -1884,10 +2536,29 @@ class _RecoveryMixin:
                 else {"max_files_touched": 10, "max_tokens": 50000}
             )
 
+        existing_disk_rev = 0
+        if contract_file.is_file():
+            try:
+                disk_loaded = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
+                if isinstance(disk_loaded, dict) and isinstance(disk_loaded.get("contract_revision"), int):
+                    existing_disk_rev = int(disk_loaded["contract_revision"])
+            except Exception:
+                pass
+        orig_rev = (
+            int(original_contract["contract_revision"])
+            if isinstance(original_contract, dict) and isinstance(original_contract.get("contract_revision"), int)
+            else 0
+        )
+        state_rev = int(state.contract_revisions.get(wo_id, 1) or 1) if state else 1
+        preserved_rev = max(existing_disk_rev, orig_rev, state_rev, 1)
+        if state is not None:
+            state.contract_revisions[wo_id] = preserved_rev
+
         record: dict[str, Any] = {
             "schema_version": 1,
             "agent_id": "claude",
             "work_order": wo_id,
+            "contract_revision": preserved_rev,
             "identity": {"role": "architecture", "reports_to": "ceo"},
             "scope": {
                 "allow": allow,
@@ -1915,16 +2586,31 @@ class _RecoveryMixin:
         """Ensure the contract for a redispatched work order is assigned to the worker,
         not left with transitional architect repair authorization.
         """
+        if (ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml").is_file():
+            return  # Completed WO contracts are sealed; never downgrade/overwrite them.
         agent = self._agent_for_wo(wo_id, ws)
         contract_file = ws / ".sync" / "contracts" / f"{wo_id}.yaml"
+
+        disk_rev = 0
+        if contract_file.is_file():
+            try:
+                disk_loaded = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
+                if isinstance(disk_loaded, dict) and isinstance(disk_loaded.get("contract_revision"), int):
+                    disk_rev = int(disk_loaded["contract_revision"])
+            except Exception:
+                pass
+        state_rev = int(state.contract_revisions.get(wo_id, 1) or 1) if state else 1
 
         # 1. Try restoring the saved original contract if it belonged to the worker
         if state and getattr(state, "repair_context", None):
             orig = state.repair_context.get("original_contract")
             if isinstance(orig, dict) and str(orig.get("agent_id", "")).lower().strip() == str(agent).lower().strip():
                 try:
+                    restored = dict(orig)
+                    orig_rev = restored.get("contract_revision") if isinstance(restored.get("contract_revision"), int) else 0
+                    restored["contract_revision"] = max(int(orig_rev), disk_rev, state_rev, 1)
                     contract_file.parent.mkdir(parents=True, exist_ok=True)
-                    contract_file.write_text(yaml.safe_dump(orig, sort_keys=False), encoding="utf-8")
+                    contract_file.write_text(yaml.safe_dump(restored, sort_keys=False), encoding="utf-8")
                     return
                 except Exception:
                     pass
@@ -1945,12 +2631,15 @@ class _RecoveryMixin:
                 "schema_version": 1,
                 "agent_id": agent,
                 "work_order": wo_id,
+                "contract_revision": max(disk_rev, state_rev, 1),
                 "identity": {"role": self._role_for_agent(agent), "reports_to": "claude"},
                 "scope": {"allow": [], "deny": [{"module": ".git/**"}], "write": "read-write"},
                 "budget": {"max_files_touched": 20, "max_tokens": 50000},
             }
         else:
             data["agent_id"] = agent
+            cur_rev = data.get("contract_revision") if isinstance(data.get("contract_revision"), int) else 0
+            data["contract_revision"] = max(int(cur_rev), disk_rev, state_rev, 1)
             ident = data.setdefault("identity", {})
             if isinstance(ident, dict):
                 ident["role"] = self._role_for_agent(agent)
@@ -2142,10 +2831,27 @@ class _RecoveryMixin:
             wo_data = review_gate.load_wo(ws, wo_id)
         except Exception:
             pass
-        is_already_completed = (
-            isinstance(wo_data, dict)
-            and (bool(wo_data.get("completion")) or str(wo_data.get("status", "")).upper() == "COMPLETED")
+        has_delivs = False
+        if isinstance(wo_data, dict):
+            d_spec = wo_data.get("deliverable") or {}
+            if isinstance(d_spec, dict) and d_spec.get("path"):
+                has_delivs = True
+            elif wo_data.get("deliverables"):
+                has_delivs = True
+        is_already_completed = _is_valid_completed_wo(
+            wo_data,
+            has_declared_deliverables=has_delivs,
         )
+        if is_already_completed:
+            is_already_completed, _ = _can_close_repaired_wo(
+                ws,
+                wo_id,
+                wo_data,
+                deliv_on_disk=False,
+                check_passed=False,
+                unmet_deps=[],
+                is_already_completed=True,
+            )
         if is_already_completed:
             self._mark_wo_status_on_disk(ws, wo_id, "COMPLETED", clear_error=True)
             if wo_id not in state.completed_wo_ids:
@@ -2155,6 +2861,19 @@ class _RecoveryMixin:
             redispatch = False
         else:
             self._mark_wo_status_on_disk(ws, wo_id, "ACTIVE", clear_error=True)
+        if redispatch:
+            from .dependencies import DependencyStatus
+
+            dep_res = self._dependency_result(state, wo_id, ws)
+            if dep_res.status is DependencyStatus.WAITING:
+                # Prerequisite still unfinished (e.g. WO-009 waiting on WO-008): defer instead of thrashing.
+                self._record_dependency_wait(state, wo_id, dep_res)
+                redispatch = False
+            elif dep_res.status is DependencyStatus.INVALID:
+                redispatch = False
+                handled = self._handle_invalid_dependency(state, ws, wo_id, dep_res)
+                if handled is not None:
+                    return handled
         if redispatch:
             # Only archive prior verdicts if redispatching worker for code changes;
             # preserving valid verdicts for completed unchanged deliverables.
@@ -2187,6 +2906,21 @@ class _RecoveryMixin:
             dest = resolve_next_execution_phase(state)
             self._transition(state, dest, authorized_override=True)
             return AdvanceResult.TRANSITIONED
+
+    def _reconcile_satisfied_blocked_wos(self, state: RunState, ws: Path) -> None:
+        """Unblock any work orders whose dependencies are now satisfied."""
+        for b_wo in list(state.blocked_wo_ids):
+            deps = state.wo_dependencies.get(b_wo)
+            if deps is None:
+                wo_f = ws / ".sync" / "work-orders" / "ACTIVE" / f"{b_wo}.yaml"
+                if wo_f.is_file():
+                    try:
+                        w_data = yaml.safe_load(wo_f.read_text(encoding="utf-8"))
+                        deps = (w_data or {}).get("dependencies") or []
+                    except Exception:
+                        deps = []
+            if deps is not None and all(d in state.completed_wo_ids for d in deps):
+                state.blocked_wo_ids.remove(b_wo)
 
     def _add_work_order_dependency(self, ws: Path, wo_id: str, dep_id: str) -> None:
         """Deterministically append a prerequisite dependency to a work order file."""
@@ -2313,42 +3047,33 @@ class _RecoveryMixin:
         if not incomplete_wos:
             return None
 
-        # Determine unmet dependencies for each incomplete work order
+        # Determine unmet prerequisites authoritatively (including COMPLETED_STALE)
+        from .dependencies import PrerequisiteState
+
         unmet_map: dict[str, list[str]] = {}
+        stale_candidates: list[str] = []
+        root_blocked_candidates: list[str] = []
+        incomplete_set = set(incomplete_wos)
         for wid in incomplete_wos:
-            deps: list[str] = []
-            if wid in state.wo_dependencies:
-                w_deps = state.wo_dependencies[wid]
-                if isinstance(w_deps, list):
-                    deps.extend(w_deps)
-                elif isinstance(w_deps, dict):
-                    deps.extend(w_deps.keys())
-                elif w_deps:
-                    deps.append(str(w_deps))
-            wo_file = ws / ".sync" / "work-orders" / "ACTIVE" / f"{wid}.yaml"
-            if wo_file.is_file():
-                try:
-                    data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        file_deps = data.get("dependencies") or []
-                        if isinstance(file_deps, list):
-                            for fd in file_deps:
-                                fd_str = str(fd).strip()
-                                if fd_str and fd_str not in deps:
-                                    deps.append(fd_str)
-                except Exception:
-                    pass
+            dep_res = self._dependency_result(state, wid, ws)
+            blocking_obs = [obs for obs in dep_res.prerequisites if not obs.state.satisfies]
             unmet = [
-                d for d in deps
-                if d not in state.completed_wo_ids
-                and d != state.planning_wo_id
-                and d != "WO-000"
-                and d != state.gitops_wo_id
+                obs.wo_id for obs in blocking_obs
+                if obs.wo_id != state.planning_wo_id
+                and obs.wo_id != "WO-000"
+                and obs.wo_id != state.gitops_wo_id
             ]
             unmet_map[wid] = unmet
+            if any(obs.state == PrerequisiteState.COMPLETED_STALE for obs in blocking_obs):
+                stale_candidates.append(wid)
+            elif unmet and not any(u in incomplete_set for u in unmet):
+                root_blocked_candidates.append(wid)
 
-        # Pick candidate stalled work order: prefer one with unmet dependencies, else first incomplete
-        candidates = [wid for wid in incomplete_wos if unmet_map.get(wid)]
+        # Prefer root-blocked / COMPLETED_STALE waiters (e.g. WO-004 waiting on stale WO-003)
+        # before downstream transitive waiters (WO-005 waiting on WO-004).
+        candidates = stale_candidates or root_blocked_candidates or [
+            wid for wid in incomplete_wos if unmet_map.get(wid)
+        ]
         target_wo = candidates[0] if candidates else incomplete_wos[0]
 
         if not re.match(r"^WO-[0-9]{3,}$", target_wo):

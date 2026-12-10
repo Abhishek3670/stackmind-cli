@@ -76,6 +76,16 @@ class AdvanceResult(StrEnum):
     BLOCKED = "BLOCKED"
     FAILED = "FAILED"
 
+
+class SupervisorOutcome(StrEnum):
+    """Typed boundary disposition agreed between phase handlers and daemon driver."""
+    RETRY_TRANSIENT = "RETRY_TRANSIENT"
+    REPAIR_REQUIRED = "REPAIR_REQUIRED"
+    WAIT_FOR_OPERATION = "WAIT_FOR_OPERATION"
+    WAIT_FOR_HUMAN = "WAIT_FOR_HUMAN"
+    BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
+    TERMINAL = "TERMINAL"
+
 class OperationContentionError(ValueError):
     """Raised when an operation cannot be started because another root operation is active."""
     pass
@@ -93,18 +103,18 @@ EXIT_INTEGRITY_VIOLATION = 5
 EXIT_HEADLESS_TIMEOUT = 137
 
 DEFAULT_TIMEOUTS: dict[Any, float] = {
-    Phase.PLANNING: 900.0,
-    Phase.AUTHORING: 900.0,
-    Phase.AUTHORING_READINESS_GATE: 180.0,
-    Phase.DISPATCHING: 180.0,
-    Phase.EXECUTING: 600.0,
-    Phase.QA_REVIEW: 600.0,
-    Phase.INTEGRATION_REVIEW: 600.0,
-    Phase.FINAL_REVIEW: 600.0,
-    Phase.ARCHITECT_REPAIR: 600.0,
-    Phase.ARCHITECT_RECOVERY_DECISION: 600.0,
-    Phase.GITOPS: 180.0,
-    "gate": 180.0,
+    Phase.PLANNING: 3600.0,
+    Phase.AUTHORING: 3600.0,
+    Phase.AUTHORING_READINESS_GATE: 600.0,
+    Phase.DISPATCHING: 600.0,
+    Phase.EXECUTING: 3600.0,
+    Phase.QA_REVIEW: 3600.0,
+    Phase.INTEGRATION_REVIEW: 3600.0,
+    Phase.FINAL_REVIEW: 3600.0,
+    Phase.ARCHITECT_REPAIR: 3600.0,
+    Phase.ARCHITECT_RECOVERY_DECISION: 3600.0,
+    Phase.GITOPS: 3600.0,
+    "gate": 600.0,
     "ci_wait_timeout": 60.0,
     "ci_run_timeout": 1800.0,
 }
@@ -175,6 +185,7 @@ class RunState:
     recovery_decision_operation_id: str | None = None
     recovery_wo_id: str | None = None
     recovery_attempts: dict[str, int] = field(default_factory=dict)
+    error_fingerprints: dict[str, int] = field(default_factory=dict)
     recovery_decisions: list[dict[str, Any]] = field(default_factory=list)
     superseded_wo_ids: list[str] = field(default_factory=list)
     milestone_exemptions: list[str] = field(default_factory=list)
@@ -274,6 +285,48 @@ class RunState:
     consecutive_no_progress_ticks: int = 0
     deadlock_reports: list[dict[str, Any]] = field(default_factory=list)
     reconciliation_history: list[dict[str, Any]] = field(default_factory=list)
+    last_auto_resume_fingerprint: str | None = None
+    strict_gate_shadow_findings: list[dict[str, Any]] = field(default_factory=list)
+    # ── P0-A / P0-C Typed Outcome, Auto-Resume & Dispatch Trace ──────────
+    last_outcome: str | None = None
+    auto_resumes_used: int = 0
+    unchanged_transient_resumes: int = 0
+    zero_turn_phase_count: int = 0
+    last_dispatch_decision: dict[str, Any] = field(default_factory=dict)
+    verified_recovery_progress: bool = False
+    qa_feedback_packets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    repair_transactions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    budget_estimate: dict[str, int] = field(default_factory=dict)
+    stage_allocations: dict[str, int] = field(default_factory=dict)
+    stage_remaining: dict[str, int] = field(default_factory=dict)
+    protected_verification_reserve: int = 0
+    budget_cap: int = 0
+    budget_tranches: list[dict[str, Any]] = field(default_factory=list)
+    reserved_operations: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def _auto_resumes_used(self) -> int:
+        return self.auto_resumes_used
+
+    @_auto_resumes_used.setter
+    def _auto_resumes_used(self, value: int) -> None:
+        self.auto_resumes_used = int(value or 0)
+
+    @property
+    def _unchanged_transient_resumes(self) -> int:
+        return self.unchanged_transient_resumes
+
+    @_unchanged_transient_resumes.setter
+    def _unchanged_transient_resumes(self, value: int) -> None:
+        self.unchanged_transient_resumes = int(value or 0)
+
+    @property
+    def _zero_turn_phase_count(self) -> int:
+        return self.zero_turn_phase_count
+
+    @_zero_turn_phase_count.setter
+    def _zero_turn_phase_count(self, value: int) -> None:
+        self.zero_turn_phase_count = int(value or 0)
 
     @property
     def blockers(self) -> dict[str, dict[str, Any]]:
@@ -333,6 +386,7 @@ class RunState:
             "recovery_decision_operation_id": self.recovery_decision_operation_id,
             "recovery_wo_id": self.recovery_wo_id,
             "recovery_attempts": dict(self.recovery_attempts),
+            "error_fingerprints": dict(self.error_fingerprints),
             "recovery_decisions": list(self.recovery_decisions),
             "superseded_wo_ids": list(self.superseded_wo_ids),
             "milestone_exemptions": list(self.milestone_exemptions),
@@ -403,6 +457,23 @@ class RunState:
             "consecutive_no_progress_ticks": self.consecutive_no_progress_ticks,
             "deadlock_reports": [dict(d) for d in self.deadlock_reports],
             "reconciliation_history": [dict(rh) for rh in self.reconciliation_history],
+            "last_auto_resume_fingerprint": self.last_auto_resume_fingerprint,
+            "strict_gate_shadow_findings": [dict(f) for f in self.strict_gate_shadow_findings],
+            "last_outcome": self.last_outcome,
+            "auto_resumes_used": self.auto_resumes_used,
+            "unchanged_transient_resumes": self.unchanged_transient_resumes,
+            "zero_turn_phase_count": self.zero_turn_phase_count,
+            "last_dispatch_decision": dict(self.last_dispatch_decision),
+            "verified_recovery_progress": bool(self.verified_recovery_progress),
+            "qa_feedback_packets": {k: dict(v) for k, v in self.qa_feedback_packets.items()},
+            "repair_transactions": {k: dict(v) for k, v in self.repair_transactions.items()},
+            "budget_estimate": {str(k): int(v) for k, v in self.budget_estimate.items()},
+            "stage_allocations": {str(k): int(v) for k, v in self.stage_allocations.items()},
+            "stage_remaining": {str(k): int(v) for k, v in self.stage_remaining.items()},
+            "protected_verification_reserve": int(self.protected_verification_reserve),
+            "budget_cap": int(self.budget_cap),
+            "budget_tranches": [dict(t) for t in self.budget_tranches],
+            "reserved_operations": {str(k): dict(v) for k, v in self.reserved_operations.items()},
         }
         return _sanitize_for_yaml(raw)
 
@@ -457,6 +528,7 @@ class RunState:
             recovery_decision_operation_id=data.get("recovery_decision_operation_id"),
             recovery_wo_id=data.get("recovery_wo_id"),
             recovery_attempts=dict(data.get("recovery_attempts", {}) or {}),
+            error_fingerprints=dict(data.get("error_fingerprints", {}) or {}),
             recovery_decisions=list(data.get("recovery_decisions", [])),
             superseded_wo_ids=list(data.get("superseded_wo_ids", [])),
             milestone_exemptions=list(data.get("milestone_exemptions", [])),
@@ -530,6 +602,35 @@ class RunState:
             consecutive_no_progress_ticks=int(data.get("consecutive_no_progress_ticks", 0) or 0),
             deadlock_reports=list(data.get("deadlock_reports", []) or []),
             reconciliation_history=list(data.get("reconciliation_history", []) or []),
+            last_auto_resume_fingerprint=data.get("last_auto_resume_fingerprint"),
+            strict_gate_shadow_findings=list(data.get("strict_gate_shadow_findings", []) or []),
+            last_outcome=data.get("last_outcome"),
+            auto_resumes_used=int(data.get("auto_resumes_used", 0) or 0),
+            unchanged_transient_resumes=int(data.get("unchanged_transient_resumes", 0) or 0),
+            zero_turn_phase_count=int(data.get("zero_turn_phase_count", 0) or 0),
+            last_dispatch_decision=dict(data.get("last_dispatch_decision", {}) or {}),
+            verified_recovery_progress=bool(data.get("verified_recovery_progress", False)),
+            qa_feedback_packets={
+                str(k): dict(v)
+                for k, v in (data.get("qa_feedback_packets", {}) or {}).items()
+                if isinstance(v, dict)
+            },
+            repair_transactions={
+                str(k): dict(v)
+                for k, v in (data.get("repair_transactions", {}) or {}).items()
+                if isinstance(v, dict)
+            },
+            budget_estimate={str(k): int(v) for k, v in (data.get("budget_estimate", {}) or {}).items()},
+            stage_allocations={str(k): int(v) for k, v in (data.get("stage_allocations", {}) or {}).items()},
+            stage_remaining={str(k): int(v) for k, v in (data.get("stage_remaining", {}) or {}).items()},
+            protected_verification_reserve=int(data.get("protected_verification_reserve", 0) or 0),
+            budget_cap=int(data.get("budget_cap", 0) or 0),
+            budget_tranches=list(data.get("budget_tranches", []) or []),
+            reserved_operations={
+                str(k): dict(v)
+                for k, v in (data.get("reserved_operations", {}) or {}).items()
+                if isinstance(v, dict)
+            },
         )
         # SDP-FIX-008C: fail closed on corrupted authoritative accounting
         # state, and migrate pre-008C counters deterministically/idempotently
@@ -625,4 +726,138 @@ def resolve_next_execution_phase(state: Any) -> Phase:
         return Phase.AUTHORING
 
     return Phase.PLANNING
+
+
+_TRANSIENT_PROVIDER_PHRASES = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "reset after",
+    "502",
+    "503",
+    "504",
+    "overloaded",
+    "service unavailable",
+    "degraded function",
+    "produced no output",
+    "provider_no_output",
+    "provider_timeout",
+    "provider_rate_limited",
+    "provider_unavailable",
+    "connection reset",
+    "connection aborted",
+    "timed out",
+)
+
+_HARD_NON_TRANSIENT_PHRASES = (
+    "budget_exhausted",
+    "recovery attempts",
+    "repair attempts",
+    "exhausted",
+    "deterministic policy halt",
+    "human intervention required",
+    "operator intervention required",
+    "phase_oscillation_loop",
+    "dispatch_no_executable_work",
+    "work_order_registry_conflict",
+    "registry conflict",
+    "no_progress_loop",
+    "daily usage",
+    "daily limit",
+    "insufficient_quota",
+    "quota_exceeded",
+    "exceeded your current quota",
+    "credit limit",
+    "billing",
+    "prompt_exceeds_quota",
+    "invalid_api_key",
+    "unauthorized",
+    "permanent_failure",
+)
+
+
+def classify_supervisor_outcome(
+    state: RunState,
+    result: AdvanceResult | str | None = None,
+) -> SupervisorOutcome:
+    """Classify the current supervisor boundary into one typed outcome."""
+    from .attempts import FailureClass, classify_failure
+
+    if state.phase in (Phase.COMPLETE, Phase.FAILED) or result in (
+        AdvanceResult.COMPLETE,
+        AdvanceResult.FAILED,
+    ):
+        return SupervisorOutcome.TERMINAL
+
+    if result == AdvanceResult.WAITING_FOR_OPERATION:
+        return SupervisorOutcome.WAIT_FOR_OPERATION
+
+    err_text = str(getattr(state, "error", None) or "").strip()
+    err_lower = err_text.lower()
+
+    # Check structured failure codes first (leading CODE: prefix or registries)
+    candidate_codes: list[str] = []
+    if err_text and ":" in err_text:
+        prefix = err_text.split(":", 1)[0].strip().split()[0].upper()
+        if prefix.replace("_", "").isalnum():
+            candidate_codes.append(prefix)
+    for reg_map in (
+        getattr(state, "blocker_registry", None) or {},
+        getattr(state, "dispatch_failures", None) or {},
+        getattr(state, "worker_blockers", None) or {},
+    ):
+        if isinstance(reg_map, dict):
+            for rec in reg_map.values():
+                if isinstance(rec, dict) and rec.get("active", True):
+                    code = str(rec.get("failure_code") or rec.get("code") or "").strip().upper()
+                    if code:
+                        candidate_codes.append(code)
+
+    classified_classes = [classify_failure(code) for code in candidate_codes if code]
+
+    if (
+        getattr(state, "budget_exhausted", False)
+        or getattr(state, "global_turn_budget", 1) <= 0
+        or FailureClass.BUDGET_EXHAUSTED in classified_classes
+        or "budget_exhausted" in err_lower
+    ):
+        return SupervisorOutcome.BUDGET_EXHAUSTED
+
+    if (
+        state.phase in (Phase.WAITING_FOR_HUMAN, Phase.AWAITING_APPROVAL)
+        or result == AdvanceResult.WAITING_FOR_HUMAN
+        or FailureClass.HUMAN_APPROVAL_WAIT in classified_classes
+    ):
+        return SupervisorOutcome.WAIT_FOR_HUMAN
+
+    if state.phase == Phase.BLOCKED or result == AdvanceResult.BLOCKED:
+        if any(p in err_lower for p in _HARD_NON_TRANSIENT_PHRASES):
+            return SupervisorOutcome.TERMINAL
+        # Explicitly transient provider/daemon errors are eligible for bounded retry
+        has_transient_code = (
+            candidate_codes
+            and candidate_codes[0] in (
+                "TRANSIENT_PROVIDER_FAILURE",
+                "DISPATCH_TIMEOUT",
+                "PROVIDER_NO_OUTPUT",
+                "PROVIDER_STREAM_INTERRUPTED",
+                "PROVIDER_TIMEOUT",
+                "PROVIDER_RATE_LIMITED",
+                "PROVIDER_UNAVAILABLE",
+                "DEPENDENCY_ERROR",
+            )
+        )
+        if has_transient_code or any(p in err_lower for p in _TRANSIENT_PROVIDER_PHRASES):
+            return SupervisorOutcome.RETRY_TRANSIENT
+        if getattr(state, "verified_recovery_progress", False):
+            return SupervisorOutcome.REPAIR_REQUIRED
+        return SupervisorOutcome.TERMINAL
+
+    if result == AdvanceResult.TRANSITIONED and state.phase in (
+        Phase.ARCHITECT_REPAIR,
+        Phase.ARCHITECT_RECOVERY_DECISION,
+    ):
+        return SupervisorOutcome.REPAIR_REQUIRED
+
+    return SupervisorOutcome.WAIT_FOR_OPERATION
 

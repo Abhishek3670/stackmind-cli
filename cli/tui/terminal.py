@@ -726,7 +726,7 @@ def _pad_frame_to_width(frame: str, width: int) -> str:
     if width <= 0:
         return frame
     return "\n".join(
-        (c := _strip_trailing_spaces(l)) + ("\x1b[K" if Text.from_ansi(c).cell_len < width else "")
+        _strip_trailing_spaces(l) + "\x1b[K"
         for l in frame.split("\n")
     )
 

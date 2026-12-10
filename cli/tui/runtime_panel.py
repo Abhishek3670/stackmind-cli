@@ -513,19 +513,28 @@ def format_current_operation(
 
     if isinstance(current_operation, Mapping):
         op_name = str(current_operation.get("name") or current_operation.get("operation") or "—")
+        op_id = current_operation.get("operation_id")
         op_status = str(current_operation.get("status") or "running")
         role = current_operation.get("role")
         backend = current_operation.get("backend")
+        elapsed_s = current_operation.get("elapsed_seconds")
+        last_step = current_operation.get("last_completed_step")
     elif hasattr(current_operation, "name"):
         op_name = getattr(current_operation, "name", "—")
+        op_id = getattr(current_operation, "operation_id", None)
         op_status = getattr(current_operation, "status", "running")
         role = getattr(current_operation, "role", None)
         backend = getattr(current_operation, "backend", None)
+        elapsed_s = getattr(current_operation, "elapsed_seconds", None)
+        last_step = getattr(current_operation, "last_completed_step", None)
     else:
         op_name = str(current_operation)
+        op_id = None
         op_status = "running"
         role = None
         backend = None
+        elapsed_s = None
+        last_step = None
 
     sym, style, disp = get_status_symbol(op_status)
     lines: list[Text] = []
@@ -539,16 +548,29 @@ def format_current_operation(
             header.append(f" · {backend}", style="dim #a855f7")
     else:
         header.append(f"{op_name}", style="bold white")
+    if isinstance(elapsed_s, (int, float)):
+        secs = max(0, int(elapsed_s))
+        age_str = f"{secs // 60}m{secs % 60:02d}s" if secs >= 60 else f"{secs}s"
+        header.append(f" · {age_str}", style="dim #94a3b8")
     lines.append(header)
 
     sub = Text()
     sub.append("    ")
     if op_name and op_name != "—":
         sub.append(f"{op_name} ", style="dim white")
+    if op_id and str(op_id) != op_name:
+        sub.append(f"[{op_id}] ", style="dim #94a3b8")
     sub.append(f"({disp})", style="dim #64748b")
     lines.append(sub)
 
-    # Surface error line if the operation failed, is blocked, or state has recorded error
+    max_len = max((width - 6), 20) if width else 45
+    if last_step:
+        step_txt = str(last_step).strip()
+        if len(step_txt) > max_len - 6:
+            step_txt = step_txt[: max_len - 7] + "…"
+        lines.append(Text(f"    Last: {step_txt}", style="dim #94a3b8"))
+
+    # Surface one deduplicated blocker summary (with WO ID when present)
     op_err = None
     if isinstance(current_operation, Mapping):
         op_err = current_operation.get("error")
@@ -558,12 +580,23 @@ def format_current_operation(
         op_err = getattr(state, "error", None)
 
     if op_err and str(op_status).upper() in {"FAILED", "BLOCKED", "ERROR"}:
-        from cli.tui.events import clean_error_message
-        clean_err = clean_error_message(op_err)
-        max_len = max((width - 6), 20) if width else 45
+        from cli.tui.state import canonical_blocker_text
+
+        clean_err = canonical_blocker_text(op_err)
+        blocked_wos = [
+            str(getattr(w, "id", "")) for w in (getattr(state, "work_orders", None) or [])
+            if str(getattr(w, "status", "")).upper() == "BLOCKED" and getattr(w, "id", None)
+        ] if state is not None else []
+        if blocked_wos and blocked_wos[0] not in clean_err:
+            clean_err = f"[{blocked_wos[0]}] {clean_err}"
         if len(clean_err) > max_len:
             clean_err = clean_err[:max_len - 1] + "…"
-        lines.append(Text(f"    {clean_err}", style="dim #ef4444"))
+        if clean_err:
+            lines.append(Text(f"    {clean_err}", style="dim #ef4444"))
+
+    pending_q = getattr(state, "pending_user_queue", None) if state is not None else None
+    if pending_q:
+        lines.append(Text(f"    Queued: {len(pending_q)} follow-up(s)", style="dim #fbbf24"))
 
     return lines
 
@@ -683,6 +716,22 @@ def render_runtime_panel(
     items.append(Text("CURRENT OPERATION", style="bold #a855f7"))
     for op_line in op_lines:
         items.append(op_line)
+    if state is not None and (getattr(state, "initial_turn_budget", 0) or getattr(state, "global_turn_budget", 0)):
+        rem_b = int(getattr(state, "global_turn_budget", 0) or 0)
+        init_b = int(getattr(state, "initial_turn_budget", 0) or 0)
+        res_b = int(getattr(state, "protected_verification_reserve", 0) or 0)
+        cap_b = int(getattr(state, "budget_cap", 0) or 0)
+        b_line = Text("  Budget: ", style="dim #94a3b8")
+        b_line.append(f"{rem_b}/{init_b}", style="bold #e2e8f0")
+        if res_b > 0:
+            b_line.append(f" (qa_reserve={res_b}", style="dim #38bdf8")
+            if cap_b > 0:
+                b_line.append(f", cap={cap_b})", style="dim #38bdf8")
+            else:
+                b_line.append(")", style="dim #38bdf8")
+        elif cap_b > 0:
+            b_line.append(f" (cap={cap_b})", style="dim #94a3b8")
+        items.append(b_line)
     items.append(Text(""))
 
     # 7. Independent scroll indicator (§10)

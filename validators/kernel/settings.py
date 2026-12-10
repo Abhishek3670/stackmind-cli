@@ -163,6 +163,7 @@ class StackMindSettings:
     govern_verbosity: str = "tree"
     laya_mode: str = "active"
     client_timeout: int = 0
+    provider_turn_timeout: int = 0
     stream_idle_timeout: int = 600
     max_concurrent_agents: int = 2
 
@@ -174,6 +175,7 @@ class StackMindSettings:
     def to_dict(self) -> dict[str, Any]:
         return {
             "client_timeout": self.client_timeout,
+            "provider_turn_timeout": self.provider_turn_timeout,
             "stream_idle_timeout": self.stream_idle_timeout,
             "max_concurrent_agents": self.max_concurrent_agents,
             "execution_profile": self.execution_profile,
@@ -235,6 +237,13 @@ class StackMindSettings:
         if laya_mode not in {"active", "shadow", "disabled"}:
             laya_mode = "active"
         client_to = int(data.get("client_timeout", 0) or 0)
+        raw_provider_turn_to = data.get(
+            "provider_turn_timeout", os.environ.get("PROVIDER_TURN_TIMEOUT", 0)
+        )
+        try:
+            provider_turn_to = max(0, int(raw_provider_turn_to or 0))
+        except (TypeError, ValueError):
+            provider_turn_to = 0
         stream_idle_to = int(data.get("stream_idle_timeout", 600) or 600)
         raw_concurrency = data.get("max_concurrent_agents")
         if raw_concurrency is None:
@@ -250,6 +259,7 @@ class StackMindSettings:
             govern_verbosity=raw_verbosity,
             laya_mode=laya_mode,
             client_timeout=client_to,
+            provider_turn_timeout=provider_turn_to,
             stream_idle_timeout=stream_idle_to,
             max_concurrent_agents=max_concurrent,
         )

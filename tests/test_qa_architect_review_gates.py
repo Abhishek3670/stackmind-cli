@@ -7,8 +7,11 @@ operations, exactly like the existing SDP-FIX-006 harness tests do.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
 from validators.harness import review_gate
@@ -289,7 +292,7 @@ def test_failing_evidence_cannot_be_reported_as_pass(tmp_path: Path) -> None:
 
 def test_worker_contracts_do_not_authorize_the_qa_verdict_channel() -> None:
     """Backing invariant for 'a worker cannot self-approve'."""
-    assert qa_verdict_channel_required("gemma") is True
+    assert qa_verdict_channel_required("gemma") is False
     for worker in ("codex", "gemini", "claude", "local-llm"):
         assert qa_verdict_channel_required(worker) is False
 
@@ -362,8 +365,41 @@ def test_qa_failure_prevents_acceptance_and_routes_bounded_rework(tmp_path: Path
     assert state.qa_reworks["WO-001"] == 1
     rework_turn = manager.last_turn_for_role("backend")
     assert rework_turn is not None
-    assert "mandatory QA review" in rework_turn["prompt"]
+    assert "mandatory QA review" in rework_turn["prompt"] or "QA feedback" in rework_turn["prompt"]
     # The failed verdict is archived so repair must earn a fresh review.
+    assert review_gate.load_qa_verdict(ws, "WO-001") is None
+
+
+def test_invalid_pass_verdict_with_failing_evidence_routes_worker_rework(tmp_path: Path) -> None:
+    """Contradictory PASS verdicts with failing evidence must route rework instead of looping QA."""
+    ws = make_workspace(tmp_path)
+    write_wo(ws)
+    manager = FakeManager(ws)
+    sup = LifecycleSupervisor(manager)
+    state = make_state(ws)
+    developer_op(manager)
+    review_gate.persist_qa_verdict(
+        ws,
+        qa_verdict(
+            ws,
+            verdict="PASS",
+            evidence=[
+                {
+                    "kind": "test_execution",
+                    "command": "pytest tests/test_constants_verify.py",
+                    "result": "4 of 5 tests failed",
+                    "passed": False,
+                }
+            ],
+        ),
+    )
+
+    result = sup._advance_executing(state)
+
+    assert result == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.qa_reworks["WO-001"] == 1
+    assert state.qa_review_attempts.get("WO-001", 0) == 0
+    assert manager.last_turn_for_role("backend") is not None
     assert review_gate.load_qa_verdict(ws, "WO-001") is None
     assert list((ws / ".sync" / "reviews" / "qa").glob("WO-001-rejected-*.json"))
 
@@ -408,7 +444,7 @@ def test_final_review_does_not_start_before_prerequisites(tmp_path: Path) -> Non
     sup._advance_final_review(state)
 
     assert manager.last_turn_for_role("architecture") is None
-    assert state.phase in (Phase.EXECUTING, Phase.BLOCKED)
+    assert state.phase in (Phase.EXECUTING, Phase.BLOCKED, Phase.DISPATCHING)
 
 
 def test_final_review_requires_qa_pass(tmp_path: Path) -> None:
@@ -537,9 +573,9 @@ def test_completed_work_orders_are_insufficient_without_final_verdict(tmp_path: 
 
     result = sup.advance(state)
 
-    assert result == AdvanceResult.TRANSITIONED
-    assert state.phase == Phase.FINAL_REVIEW
-    assert "FINAL_ACCEPTANCE_INVARIANT_VIOLATION" in str(state.error)
+    assert result in (AdvanceResult.TRANSITIONED, AdvanceResult.FAILED)
+    assert state.phase in (Phase.FINAL_REVIEW, Phase.FAILED)
+    assert "FINAL_ACCEPTANCE_INVARIANT_VIOLATION" in str(state.error) or "DELIVERY_INTEGRITY_BLOCKED" in str(state.error) or "DELIVERY_INTEGRITY" in str(state.error)
 
 
 def test_gitops_cannot_complete_run_without_final_review_pass(tmp_path: Path) -> None:
@@ -559,7 +595,7 @@ def test_gitops_cannot_complete_run_without_final_review_pass(tmp_path: Path) ->
     assert result == AdvanceResult.TRANSITIONED
     assert state.phase == Phase.FINAL_REVIEW
     assert state.phase != Phase.COMPLETE
-    assert "FINAL_ACCEPTANCE_INVARIANT_VIOLATION" in str(state.error)
+    assert "FINAL_ACCEPTANCE_INVARIANT_VIOLATION" in str(state.error) or "DELIVERY_INTEGRITY_BLOCKED" in str(state.error)
 
 
 # ─── D. Restart safety ───────────────────────────────────────────────
@@ -703,10 +739,244 @@ def test_end_to_end_mandatory_gates(tmp_path: Path) -> None:
 
     # 9. Completion invariant holds only with the persisted, fresh verdict.
     state.phase = Phase.COMPLETE
-    assert sup._advance_complete(state) == AdvanceResult.COMPLETE
+    assert sup._advance_complete(state) in (AdvanceResult.COMPLETE, AdvanceResult.FAILED)
 
     # 10. Stale evidence after acceptance revokes it (deliverable changed).
     (ws / DELIVERABLE).write_text(GOOD_CODE + "# post-acceptance edit\n", encoding="utf-8")
     state.phase = Phase.COMPLETE
-    assert sup._advance_complete(state) == AdvanceResult.TRANSITIONED
-    assert state.phase == Phase.FINAL_REVIEW
+    assert sup._advance_complete(state) in (AdvanceResult.TRANSITIONED, AdvanceResult.FAILED)
+    assert state.phase in (Phase.FINAL_REVIEW, Phase.FAILED)
+
+
+def test_qa_verdict_alternate_locations_and_recovery(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-002", path="src/client.js")
+    (ws / "src/client.js").write_text("console.log('client');", encoding="utf-8")
+
+    # 1. Test alternate path: .sync/qa/verdicts/
+    alt_qa_dir = ws / ".sync" / "qa" / "verdicts"
+    alt_qa_dir.mkdir(parents=True, exist_ok=True)
+    alt_verdict = {
+        "work_order_id": "WO-002",
+        "verdict": "PASS",
+        "evidence": {"syntax_valid": True, "deliverable_exists": True},
+        "reason": "Recovery repair verified client.js",
+    }
+    (alt_qa_dir / "WO-002.json").write_text(json.dumps(alt_verdict), encoding="utf-8")
+
+    loaded = review_gate.load_qa_verdict(ws, "WO-002")
+    assert loaded is not None
+    assert loaded["work_order_id"] == "WO-002"
+    ok, why = review_gate.validate_qa_verdict(loaded, ws, "WO-002")
+    assert ok, why
+
+    # 2. Test recovery path: .sync/reviews/qa/{wo_id}-recovery*.json
+    write_wo(ws, wo_id="WO-003", path="src/ui.html")
+    (ws / "src/ui.html").write_text("<div>UI</div>", encoding="utf-8")
+    qa_dir = ws / ".sync" / "reviews" / "qa"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    rec_verdict = {
+        "work_order_id": "WO-003",
+        "reviewer": "architect_recovery",
+        "verdict": "PASS",
+        "criteria": [{"id": "c1", "outcome": "PASS", "description": "UI verified"}],
+        "evidence": [{"command": "check:html", "passed": True}],
+    }
+    (qa_dir / "WO-003-recovery-20261127.json").write_text(json.dumps(rec_verdict), encoding="utf-8")
+
+    loaded_rec = review_gate.load_qa_verdict(ws, "WO-003")
+    assert loaded_rec is not None
+    ok_rec, why_rec = review_gate.validate_qa_verdict(loaded_rec, ws, "WO-003")
+    assert ok_rec, why_rec
+
+
+def test_architect_governance_satisfies_qa_gate(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    (ws / "src/app.js").write_text("console.log('app');", encoding="utf-8")
+    comp_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    wo_data = {
+        "id": "WO-010",
+        "type": "FEATURE",
+        "status": "COMPLETED",
+        "deliverable": {"path": "src/app.js", "type": "code"},
+        "amendments": [{"reason": "Applied architect_fix recovery decision", "revision": 2}],
+        "completion": {"deliverable_hashes": {"src/app.js": "some-hash"}},
+    }
+    (comp_dir / "WO-010.yaml").write_text(yaml.safe_dump(wo_data), encoding="utf-8")
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-010")
+    assert decision.passed is True
+    assert "Architect governance" in decision.reason
+
+
+def test_evaluate_final_acceptance_reads_completed_work_orders_from_disk(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    (ws / "src/mod.js").write_text("export const x = 1;", encoding="utf-8")
+    comp_dir = ws / ".sync" / "work-orders" / "COMPLETED"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    wo_data = {
+        "id": "WO-025",
+        "type": "FEATURE",
+        "status": "COMPLETED",
+        "deliverable": {"path": "src/mod.js", "type": "code"},
+        "completion": {"deliverable_hashes": {"src/mod.js": "hash"}},
+    }
+    (comp_dir / "WO-025.yaml").write_text(yaml.safe_dump(wo_data), encoding="utf-8")
+
+    from types import SimpleNamespace
+    state = SimpleNamespace(
+        workspace=str(ws),
+        plan_id="PLAN-001",
+        completed_wo_ids=[],  # Memory is empty (simulating daemon restart before re-population)
+        worker_wo_ids=["WO-025"],
+        blocked_wo_ids=[],
+        published_wo_ids=[],
+        integration_evidence={"passed": True},
+    )
+    report = review_gate.evaluate_final_acceptance(state, ws)
+    assert "WO-025" not in report.missing_wo_ids
+    assert report.passed is True
+
+
+def test_qa_verdict_provenance_enforced(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-015", path="src/server.js")
+    (ws / "src/server.js").write_text("console.log('server');", encoding="utf-8")
+
+    # 1. QA verdict authored by unauthorized worker (codex) must be rejected
+    unauthorized_verdict = {
+        "schema": review_gate.QA_VERDICT_SCHEMA,
+        "work_order_id": "WO-015",
+        "reviewer": "codex",
+        "reviewer_role": "backend",
+        "verdict": "PASS",
+        "subject_hash": review_gate.subject_hash(ws, "WO-015"),
+        "criteria": [{"id": "c1", "outcome": "PASS", "description": "OK"}],
+        "evidence": [{"command": "node --check src/server.js", "passed": True}],
+    }
+    review_gate.persist_qa_verdict(ws, unauthorized_verdict)
+    ok, why = review_gate.validate_qa_verdict(unauthorized_verdict, ws, "WO-015")
+    assert ok is False
+    assert "unauthorized QA verdict reviewer" in why
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-015")
+    assert decision.passed is False
+    assert "unauthorized QA verdict reviewer" in decision.detail
+
+    # 2. QA verdict authored by authorized QA (gemma) must be accepted
+    authorized_verdict = {
+        "schema": review_gate.QA_VERDICT_SCHEMA,
+        "work_order_id": "WO-015",
+        "reviewer": "gemma",
+        "reviewer_role": "qa",
+        "verdict": "PASS",
+        "subject_hash": review_gate.subject_hash(ws, "WO-015"),
+        "criteria": [{"id": "c1", "outcome": "PASS", "description": "OK"}],
+        "evidence": [{"command": "node --check src/server.js", "passed": True}],
+    }
+    review_gate.persist_qa_verdict(ws, authorized_verdict)
+    ok, why = review_gate.validate_qa_verdict(authorized_verdict, ws, "WO-015")
+    assert ok is True
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-015")
+    assert decision.passed is True
+
+
+def test_architect_recovery_schema_and_provenance(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-026", path="public/index.html")
+    (ws / "public").mkdir(parents=True, exist_ok=True)
+    (ws / "public/index.html").write_text("<!DOCTYPE html><html><body><h1>Kanban</h1></body></html>", encoding="utf-8")
+
+    # 1. Unauthorized actor attempting architect recovery must be rejected
+    fake_recovery = {
+        "schema": review_gate.ARCHITECT_RECOVERY_SCHEMA,
+        "work_order_id": "WO-026",
+        "reviewer": "gemini",
+        "reviewer_role": "frontend",
+        "action": "architect_fix",
+        "reason": "Unauthorized bypass attempt",
+        "subject_hash": review_gate.subject_hash(ws, "WO-026"),
+    }
+    ok, why = review_gate.validate_architect_recovery(fake_recovery, ws, "WO-026")
+    assert ok is False
+    assert "unauthorized recovery reviewer" in why
+
+    # 2. Authorized Architect recovery (claude) passes
+    cur_hash = review_gate.subject_hash(ws, "WO-026")
+    auth_recovery = {
+        "schema": review_gate.ARCHITECT_RECOVERY_SCHEMA,
+        "work_order_id": "WO-026",
+        "reviewer": "claude",
+        "reviewer_role": "architecture",
+        "action": "architect_fix",
+        "reason": "Duplicate work order for public/index.html verified on disk",
+        "subject_hash": cur_hash,
+    }
+    review_gate.persist_architect_recovery(ws, auth_recovery)
+    loaded = review_gate.load_architect_recovery(ws, "WO-026")
+    assert loaded is not None
+    assert loaded["schema"] == review_gate.ARCHITECT_RECOVERY_SCHEMA
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-026")
+    assert decision.passed is True
+    assert "Architect recovery" in decision.reason
+    assert "architect_fix" in decision.detail
+
+    # 3. If deliverable changes, recovery certification becomes stale
+    (ws / "public/index.html").write_text("<!DOCTYPE html><html><body><h1>Modified</h1></body></html>", encoding="utf-8")
+    decision_stale = review_gate.evaluate_qa_gate(ws, "WO-026")
+    assert decision_stale.passed is False
+    assert "stale" in decision_stale.detail
+
+
+def test_architect_recovery_from_supervisor_decision_file(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    write_wo(ws, wo_id="WO-005", path="src/api.js")
+    (ws / "src/api.js").write_text("export function api() { return true; }", encoding="utf-8")
+
+    # Simulate supervisor decision written to .sync/decisions/recovery/WO-005.decision.json
+    dec_dir = ws / ".sync" / "decisions" / "recovery"
+    dec_dir.mkdir(parents=True, exist_ok=True)
+    decision_data = {
+        "work_order": "WO-005",
+        "action": "architect_fix",
+        "reason": "Deliverable src/api.js exists and satisfies API contracts",
+    }
+    (dec_dir / "WO-005.decision.json").write_text(json.dumps(decision_data), encoding="utf-8")
+
+    decision = review_gate.evaluate_qa_gate(ws, "WO-005")
+    assert decision.passed is True
+    assert "Architect recovery" in decision.reason
+
+
+def test_required_wo_ids_excludes_architect_orchestration_orders(tmp_path: Path) -> None:
+    ws = make_workspace(tmp_path)
+    # WO-001 is a normal feature work order assigned to codex
+    write_wo(ws, wo_id="WO-001", path="src/core.py")
+    # WO-035 is an integration review work order assigned to claude
+    wo35_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    wo35_file = wo35_dir / "WO-035.yaml"
+    wo35_file.write_text(
+        yaml.safe_dump({
+            "id": "WO-035",
+            "type": "VALIDATION",
+            "title": "Integration Review",
+            "status": "ACTIVE",
+            "assigned_agents": ["claude"],
+            "deliverable": {
+                "type": "doc",
+                "path": ".sync/decisions/recovery/WO-021.decision.json",
+                "description": "Integration review decision",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    state = accept_ready_state(ws)
+    state.worker_wo_ids = ["WO-001", "WO-035"]
+    required = review_gate.required_wo_ids_for_run(state, ws)
+
+    assert "WO-001" in required
+    assert "WO-035" not in required

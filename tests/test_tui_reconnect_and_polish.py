@@ -450,6 +450,23 @@ def test_dispatch_error_handling_with_disconnected_daemon():
     assert any("Could not submit turn" in m.content for m in state.messages)
 
 
+def test_dispatch_repeated_turn_errors_across_user_prompts_not_suppressed():
+    """Identical errors across separate user prompts must not be swallowed silently."""
+    client = _MockReconnectionClient("session-repeat-err")
+    client.is_connected = False
+    adapter = StackMindTuiAdapter(client)  # type: ignore[arg-type]
+    state = AutonomousDeliveryState(session_id="session-repeat-err")
+
+    dispatch_delivery_command(adapter, client, client.session_data, "hey", state)  # type: ignore[arg-type]
+    dispatch_delivery_command(adapter, client, client.session_data, ":reconnect", state)  # type: ignore[arg-type]
+    dispatch_delivery_command(adapter, client, client.session_data, "hey", state)  # type: ignore[arg-type]
+    dispatch_delivery_command(adapter, client, client.session_data, "?", state)  # type: ignore[arg-type]
+
+    err_msgs = [m for m in state.messages if m.role == "system" and "Could not submit turn" in m.content]
+    assert len(err_msgs) == 3
+    assert all(m.is_error is True for m in err_msgs)
+
+
 def test_tui_repl_comprehensive_colon_commands_regression(tmp_path: Path):
     """Verify all colon commands execute cleanly in interactive CliRunner session."""
     user_inputs = "\n".join([

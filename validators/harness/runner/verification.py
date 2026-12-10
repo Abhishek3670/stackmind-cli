@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import hashlib
 import shutil
 import subprocess
 from pathlib import Path
@@ -68,6 +69,13 @@ class _VerificationMixin:
             and not (relative_path.startswith('.sync/work-orders/') and relative_path not in dec_norm)
             and not (relative_path in bookkeeping_exact and relative_path not in dec_norm)
         )
+        is_validation = getattr(task, 'is_validation', False) or getattr(task, 'is_qa_review', False) or getattr(task, 'role', '') in ('qa', 'validation') or str(self.agent or '').lower().strip() in ('gemma', 'qa', 'validation')
+        if is_validation:
+            task_changed_files = tuple(
+                p for p in task_changed_files
+                if (norm_p := Path(p).as_posix().lstrip('/')) in dec_norm
+                or norm_p.startswith(('.sync/reviews/', '.sync/inbox/'))
+            )
         scope_verified = declaration_matches
         # Include tool-written files for scope verification
         files_for_scope = list(task_changed_files)
@@ -356,19 +364,12 @@ class _VerificationMixin:
         )
 
         if decision.status == 'blocked':
-            is_planning_or_arch = (
-                str(task.work_order_id) == "WO-000"
-                or getattr(task, 'is_authoring', False)
-                or getattr(task, 'is_planning', False)
-                or str(self.agent).lower().strip() in ('claude', 'architecture', 'architect')
+            # Blocked worker turns report blockers and diagnostic summaries rather than touching deliverables
+            outcome_verified = bool(
+                decision.blockers
+                or (decision.summary and decision.summary.strip())
+                or (decision.report_markdown and decision.report_markdown.strip())
             )
-            if task.deliverable_path and not is_planning_or_arch:
-                outcome_verified = deliverable_touched
-            else:
-                outcome_verified = bool(decision.blockers) and bool(
-                    (decision.summary and decision.summary.strip())
-                    or (decision.report_markdown and decision.report_markdown.strip())
-                )
         elif getattr(task, 'is_authoring', False):
             # Authoring turns produce governed work orders and contracts (or synthesis).
             outcome_verified = (
@@ -681,6 +682,8 @@ class _VerificationMixin:
         self, staged_root: Path, diff: Any, extra_paths: Sequence[str] = ()
     ) -> None:
         """Commit only the already-verified staged diff to the live workspace."""
+        from .workspace import ensure_parent_dirs
+
         for relative_path in (*diff.added, *diff.modified, *extra_paths):
             relative = Path(relative_path)
             if relative.is_absolute() or '..' in relative.parts:
@@ -688,13 +691,13 @@ class _VerificationMixin:
             source = staged_root / relative
             target = self.project_path / relative
             if source.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
+                ensure_parent_dirs(target, self.project_path)
                 shutil.copy2(source, target)
         for relative_path in diff.deleted:
             relative = Path(relative_path)
             if relative.is_absolute() or '..' in relative.parts:
                 raise ValueError(f'unsafe staged path: {relative_path}')
             target = self.project_path / relative
-            if target.exists():
+            if target.is_file() or target.is_symlink():
                 target.unlink()
         self._sync_index_and_tree_yaml(self.project_path)

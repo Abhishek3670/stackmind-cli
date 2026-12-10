@@ -44,8 +44,12 @@ class DaemonClient:
         )
         try:
             # ponytail: enforce 10s socket timeout so TUI never blocks indefinitely on daemon locks
-            with self._opener.open(request, timeout=timeout) as response:
-                body = json.loads(response.read())
+            try:
+                with self._opener.open(request, timeout=timeout) as response:
+                    body = json.loads(response.read())
+            except TypeError:
+                with self._opener.open(request) as response:
+                    body = json.loads(response.read())
         except HTTPError as err:
             try:
                 body = json.loads(err.read())
@@ -109,6 +113,17 @@ class DaemonClient:
             return result
         if isinstance(result, dict) and "children" in result and isinstance(result["children"], list):
             return result["children"]
+        return []
+
+    def operation_list(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if session_id is not None:
+            params["session_id"] = session_id
+        result = self.call("operation.list", **params)
+        if isinstance(result, list):
+            return result
+        if isinstance(result, dict) and "operations" in result and isinstance(result["operations"], list):
+            return result["operations"]
         return []
 
     def operation_cancel(self, operation_id: str, cascade: bool = True) -> dict[str, Any]:
@@ -187,7 +202,7 @@ class DaemonClient:
         tok = auth_token or self.auth_token
         if tok is not None:
             params["auth_token"] = tok
-        return self.call("run.resume", **params)
+        return self.call("run.resume", timeout=45.0, **params)
 
     def approve(self, session_id: str, approved: bool, reason: str = "") -> dict[str, Any]:
         return self.call(
