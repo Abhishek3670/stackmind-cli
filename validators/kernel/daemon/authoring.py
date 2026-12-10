@@ -2423,10 +2423,19 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
             # QA deliverable normalization: if a QA work order delivers a doc (.md)
             # or non-executable test report, normalize it to an executable test suite
             # so QA_DELIVERABLE_NOT_EXECUTABLE cannot fail the gate.
+            matched_agent = (
+                str(matched_ref.get("agent") or "").strip().lower()
+                if isinstance(matched_ref, dict)
+                else ""
+            )
             is_qa_wo = (
-                primary_agent in ("gemma", "qa", "q/a")
-                or str(wo_data.get("type", "")).upper() == "VALIDATION"
-                or bool(matched_ref and str(matched_ref.get("agent", "")).lower() == "gemma")
+                str(wo_data.get("type", "")).upper() == "VALIDATION"
+                or matched_agent == "gemma"
+                or (
+                    not matched_agent
+                    and primary_agent in ("gemma", "qa", "q/a")
+                    and (is_test_path or not deliv_path)
+                )
             )
             if is_qa_wo:
                 deliv = wo_data.get("deliverable")
