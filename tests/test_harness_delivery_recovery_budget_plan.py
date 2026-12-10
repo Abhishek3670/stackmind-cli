@@ -951,3 +951,31 @@ def test_recovery_dispatch_preserves_contention_error_instead_of_lost_message(
     assert res == AdvanceResult.BLOCKED
     assert "OperationContentionError" in (state.error or "")
     assert "was lost" not in (state.error or "")
+
+
+def test_architect_repair_prompt_explains_async_delegation_and_forbids_polling(tmp_path: Path) -> None:
+    """Repair prompt must tell Architect that delegate_task is asynchronous and must not poll files."""
+    ws = _make_workspace(tmp_path)
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = RunState(
+        run_id="run-repair-prompt",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.ARCHITECT_REPAIR,
+        repair_context={
+            "source": "recovery",
+            "action": "architect_fix",
+            "work_order": "WO-002",
+            "deliverable_path": "src/kvparse/",
+            "decision": {"work_order": "WO-002", "action": "architect_fix", "reason": "fix scope"},
+            "evidence": {"failure_code": "OUTCOME_NOT_VERIFIED"},
+        },
+    )
+
+    prompt = sup._recovery_repair_prompt(state)
+    assert "work_order_id='WO-002'" in prompt
+    assert "asynchronously AFTER this repair turn ends" in prompt
+    assert "NEVER wait or call `read_file`/`list_directory`" in prompt

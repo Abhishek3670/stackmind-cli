@@ -1109,7 +1109,9 @@ class _RecoveryMixin:
                                 "Under StackMind governance invariants, you cannot directly write application source or test files. "
                                 "To resolve this blocker, either amend the work order, contract, or dependencies in .sync/work-orders/ACTIVE/ or .sync/contracts/, "
                                 "or delegate the deliverable authoring to the assigned specialist agent (Frontend, Backend, or QA) via "
-                                "`delegate_task(target_agent=..., instructions=..., target_files=[...])`.\n"
+                                f"`delegate_task(target_agent=..., work_order_id='{wo_id}', instructions=..., target_files=[...])`.\n"
+                                "ASYNC DELEGATION RULE: `delegate_task` only updates the work order on disk — the worker executes asynchronously AFTER this repair turn ends. "
+                                "NEVER wait or call `read_file`/`list_directory` repeatedly to check whether a delegated worker has written files yet. Once your work order/contract update or delegation is complete, return your final JSON response immediately.\n"
                                 "CRITICAL IMMUTABILITY RULE: Work order files in .sync/work-orders/COMPLETED/ are terminal and immutable. NEVER attempt to write directly to .sync/work-orders/COMPLETED/. Author active work orders in .sync/work-orders/ACTIVE/ only.\n"
                                 "AUTOMATIC INDEX RECONCILIATION: Do not edit or rewrite .sync/work-orders/INDEX.yaml or .sync/runtime/TREE.yaml. The system automatically maintains and syncs INDEX.yaml and TREE.yaml from the work order files.\n"
                             )

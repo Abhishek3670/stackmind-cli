@@ -353,3 +353,35 @@ class TestSingleDeliverableOwnershipAndPeerProtection:
         verify_post_execution(tmp_path, "gemini", task, decision, observed_files=["src/frontend", "src/frontend/index.html"])
         cv_verify_post_execution(tmp_path, "gemini", task, decision, observed_files=["src/frontend", "src/frontend/index.html"])
 
+    def test_upstream_directory_deliverable_not_blocked_by_downstream_child_files(self, tmp_path: Path) -> None:
+        """Downstream dependent WOs claiming child files must not block upstream directory scaffolding."""
+        _write_plan(tmp_path)
+        _write_wo(tmp_path, "WO-002", "codex", "src/kvparse/", dependencies=[])
+        _write_wo(tmp_path, "WO-010", "codex", "src/kvparse/parser.py", dependencies=["WO-002"])
+        _write_wo(tmp_path, "WO-020", "codex", "src/kvparse/cli.py", dependencies=["WO-010"])
+        # Sibling outside WO-002's directory (even downstream) must stay read-only
+        _write_wo(tmp_path, "WO-003", "gemma", "tests/conftest.py", dependencies=["WO-002"])
+        # Unrelated parallel WO inside same subtree must stay read-only
+        _write_wo(tmp_path, "WO-099", "codex", "src/kvparse/parallel.py", dependencies=[])
+
+        _write_contract(tmp_path, "WO-002", "codex", ["src/kvparse/**"], max_files=6)
+        wo002 = yaml.safe_load((tmp_path / ".sync/work-orders/ACTIVE/WO-002.yaml").read_text(encoding="utf-8"))
+        contract002 = yaml.safe_load((tmp_path / ".sync/contracts/WO-002.yaml").read_text(encoding="utf-8"))
+
+        compiled = compile_worker_task_contract(
+            _FakeTask("WO-002", "src/kvparse/"),
+            wo002,
+            contract002,
+            tmp_path,
+        )
+        assert "src/kvparse/parser.py" not in compiled["read_only_files"]
+        assert "src/kvparse/cli.py" not in compiled["read_only_files"]
+        assert "tests/conftest.py" in compiled["read_only_files"]
+        assert "src/kvparse/parallel.py" in compiled["read_only_files"]
+
+        ownership = TaskOwnership.from_contract(compiled)
+        assert ownership.check_write("src/kvparse/parser.py") is None
+        assert ownership.check_write("src/kvparse/cli.py") is None
+        assert ownership.check_write("tests/conftest.py") is not None
+        assert ownership.check_write("src/kvparse/parallel.py") is not None
+

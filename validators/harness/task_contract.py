@@ -63,17 +63,23 @@ def collect_peer_deliverables(workspace: Path | str, own_wo_id: str | None) -> l
     peers: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
 
-    def _add_deliv(wo_stem: str, d_entry: Any) -> None:
-        if isinstance(d_entry, dict):
-            pv = _norm(d_entry.get("path"))
-            if pv and (wo_stem, pv) not in seen_pairs:
-                peers.append((wo_stem, pv))
-                seen_pairs.add((wo_stem, pv))
-        elif isinstance(d_entry, str) and d_entry.strip():
-            pv = _norm(d_entry.strip())
-            if pv and (wo_stem, pv) not in seen_pairs:
-                peers.append((wo_stem, pv))
-                seen_pairs.add((wo_stem, pv))
+    def _extract_delivs(data: dict[str, Any]) -> list[str]:
+        found: list[str] = []
+        for d_entry in [data.get("deliverable"), *(data.get("deliverables") or [])]:
+            if isinstance(d_entry, dict):
+                pv = _norm(d_entry.get("path"))
+            elif isinstance(d_entry, str) and d_entry.strip():
+                pv = _norm(d_entry.strip())
+            else:
+                pv = ""
+            if pv and pv not in found:
+                found.append(pv)
+        return found
+
+    def _add_deliv(wo_stem: str, pv: str) -> None:
+        if pv and (wo_stem, pv) not in seen_pairs:
+            peers.append((wo_stem, pv))
+            seen_pairs.add((wo_stem, pv))
 
     # Read INDEX.yaml if available to determine definitive work order statuses
     index_status: dict[str, str] = {}
@@ -90,12 +96,13 @@ def collect_peer_deliverables(workspace: Path | str, own_wo_id: str | None) -> l
 
     # Scan ACTIVE work orders (completed work orders do not lock deliverables from future tasks)
     wo_dir = ws / ".sync" / "work-orders" / "ACTIVE"
+    active_records: list[tuple[str, dict[str, Any]]] = []
+    deps_by_wo: dict[str, set[str]] = {}
+    own_delivs: list[str] = []
     if wo_dir.is_dir():
         for wo_file in sorted(wo_dir.glob("*.yaml")):
             wo_stem = wo_file.stem
-            if wo_stem == own_wo_id or wo_stem in _PLANNING_WO_IDS:
-                continue
-            if index_status.get(wo_stem) in ("CANCELLED", "SUPERSEDED", "COMPLETED"):
+            if wo_stem in _PLANNING_WO_IDS:
                 continue
             try:
                 data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
@@ -103,12 +110,68 @@ def collect_peer_deliverables(workspace: Path | str, own_wo_id: str | None) -> l
                 continue
             if not isinstance(data, dict):
                 continue
+            deps = data.get("dependencies") or []
+            if isinstance(deps, list):
+                deps_by_wo[wo_stem] = {str(d).strip() for d in deps if str(d).strip()}
+            if own_wo_id and wo_stem == own_wo_id:
+                own_delivs = _extract_delivs(data)
+                continue
+            if index_status.get(wo_stem) in ("CANCELLED", "SUPERSEDED", "COMPLETED"):
+                continue
             status = str(data.get("status", "")).upper()
             if status in ("CANCELLED", "SUPERSEDED", "COMPLETED"):
                 continue
-            _add_deliv(wo_stem, data.get("deliverable"))
-            for extra in (data.get("deliverables") or []):
-                _add_deliv(wo_stem, extra)
+            active_records.append((wo_stem, data))
+
+    own_contract_allows: set[str] = set()
+    if own_wo_id:
+        if not own_delivs:
+            for sub in ("BLOCKED", "COMPLETED"):
+                cand = ws / ".sync" / "work-orders" / sub / f"{own_wo_id}.yaml"
+                if cand.is_file():
+                    try:
+                        cdata = yaml.safe_load(cand.read_text(encoding="utf-8"))
+                        if isinstance(cdata, dict):
+                            own_delivs = _extract_delivs(cdata)
+                    except Exception:
+                        pass
+                    break
+        contract_file = ws / ".sync" / "contracts" / f"{own_wo_id}.yaml"
+        if contract_file.is_file():
+            try:
+                c_yaml = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
+                raw_allow = ((c_yaml or {}).get("scope") or {}).get("allow") or []
+                for entry in raw_allow:
+                    if isinstance(entry, dict):
+                        p = _norm(entry.get("module") or entry.get("path") or entry.get("target"))
+                        if p and not _is_glob(p):
+                            own_contract_allows.add(p)
+            except Exception:
+                pass
+
+    def _depends_on(source_id: str, target_id: str) -> bool:
+        pending = list(deps_by_wo.get(source_id, ()))
+        visited: set[str] = set()
+        while pending:
+            curr = pending.pop()
+            if curr == target_id:
+                return True
+            if curr not in visited:
+                visited.add(curr)
+                pending.extend(deps_by_wo.get(curr, ()))
+        return False
+
+    for wo_stem, data in active_records:
+        is_downstream = bool(own_wo_id and _depends_on(wo_stem, own_wo_id))
+        for pv in _extract_delivs(data):
+            # Downstream dependents cannot run until own_wo_id finishes; do not
+            # lock scaffolding paths that fall inside own_wo_id's directory or contract.
+            if is_downstream and (
+                any(pv == op or pv.startswith(f"{op}/") for op in own_delivs)
+                or pv in own_contract_allows
+            ):
+                continue
+            _add_deliv(wo_stem, pv)
 
     return peers
 
