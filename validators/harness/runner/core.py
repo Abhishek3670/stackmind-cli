@@ -129,13 +129,12 @@ class AgentRunner(
         from validators.kernel.providers.gateway import DEFAULT_MAX_TURNS
         self.max_tool_calls = max_tool_calls
         self.max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
-        # Every provider turn is bounded: the gateway enforces an inactivity
-        # timeout per stream and this wall-clock deadline across the tool loop,
-        # so a stalled provider can never leave an operation running forever.
+        # The wall-clock cap is optional; stream inactivity and cancellation
+        # remain enforced independently by the provider gateway.
         self.turn_timeout = (
             turn_timeout
             if turn_timeout is not None
-            else float(os.environ.get("PROVIDER_TURN_TIMEOUT", "1800"))
+            else float(os.environ.get("PROVIDER_TURN_TIMEOUT", "0"))
         )
         self.max_lock_retries = max_lock_retries
         self.backoff_seconds = backoff_seconds

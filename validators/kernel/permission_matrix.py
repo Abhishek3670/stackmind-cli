@@ -15,10 +15,10 @@ PERMISSION_MATRIX_TABLE = """### 🛡️ MULTI-AGENT PERMISSION & BOUNDARY MATRI
 
 | Role | Governance & Work Orders (`.sync/**`, `PLAN.md`) | Application Code (`src/**`, `assets/**`, `*.html`, `*.css`, `*.js`) | Safe Read Tools (`read_file`, `query_graph`, `list_directory`) | Shell Execution (`run_command`, `bash`, `mkdir`, `grep`) | Git Commits & Tags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Architect** (`claude`) | 🟢 **FULL ACCESS** (Author/Update Plan & Orders) | 🔴 **DENIED** (Delegate to Frontend / Backend) | 🟢 **ALLOWED** | 🟢 **ALLOWED** (Inspection & Reality Verification) | 🔴 **DENIED** |
+| **Architect** (`claude`) | 🟢 **FULL ACCESS** (Author/Update Plan & Orders) | 🔴 **DENIED** (Delegate to Frontend / Backend) | 🟢 **ALLOWED** | 🔴 **DENIED** (`run_command`/shell; use read-only StackMind tools) | 🔴 **DENIED** |
 | **Frontend** (`gemini`) | 🔴 **READ-ONLY** | 🟢 **ALLOWED** (`*.html`, `*.css`, UI `*.js`, `assets/**`) | 🟢 **ALLOWED** | 🟡 **SCOPED** (Dev server / preview only) | 🔴 **DENIED** |
 | **Backend** (`codex`) | 🔴 **READ-ONLY** | 🟢 **ALLOWED** (`src/**`, APIs, DB schemas, server code) | 🟢 **ALLOWED** | 🟡 **SCOPED** (Unit tests / package build) | 🔴 **DENIED** |
-| **QA** (`gemma`) | 🔴 **READ-ONLY** | 🟡 **TEST FILES ONLY** (`tests/**`, test fixtures) | 🟢 **ALLOWED** | 🟢 **ALLOWED** (Test runners: `pytest`, etc.) | 🔴 **DENIED** |
+| **QA** (`gemma`) | 🔴 **READ-ONLY** | 🟡 **TEST FILES ONLY** (`tests/**`, test fixtures) | 🟢 **ALLOWED** | 🟢 **TEST TOOLS ONLY** (no arbitrary shell) | 🔴 **DENIED** |
 | **GitOps** (`local-llm`) | 🔴 **READ-ONLY** | 🟡 **RELEASE ONLY** (`VERSION.md`, `CHANGELOG.md`, `README.md`)| 🟢 **ALLOWED** | 🟢 **ALLOWED** (Git plumbing via supervisor) | 🟢 **SUPERVISED** |
 """
 
@@ -36,7 +36,7 @@ You are the **Lead Architect**. Under StackMind governance rules:
    - MANDATORY SCHEMA CONSTRAINTS FOR WORK ORDERS & INDEX.yaml:
      - `id`: MUST be sequential 3-digit number matching regex `^WO-[0-9]{3}$` (e.g. `WO-001`, `WO-002`, `WO-003`). NEVER use alphanumeric prefixes like `WO-TM-001` or `WO-AUTH-001`. The filename stem MUST match the ID exactly (e.g. `.sync/work-orders/ACTIVE/WO-001.yaml`).
      - `type`: Must be one of `['PHASE', 'FEATURE', 'BUGFIX', 'HOTFIX', 'REFACTOR', 'RESEARCH', 'AUDIT', 'VALIDATION', 'FIX']` (for QA/test verification tasks use `VALIDATION`; NEVER `QA` or `TEST`).
-     - `deliverable.type`: Must be one of `['code', 'doc', 'config', 'module', 'test']` (for test suites use `test` or `code` with path under `tests/`).
+     - `deliverable.type`: Must be one of `['code', 'doc', 'config', 'module']` (test suites use `code` with a path under `tests/`; QA reports use `doc`).
      - `priority`: `P0`, `P1`, `P2`, `P3`.
      - `status`: `ACTIVE`, `PENDING`, `READY`, `BLOCKED`, `COMPLETED`.
    - MANDATORY CONTRACT FORMAT (.sync/contracts/WO-001.yaml):
@@ -92,8 +92,9 @@ def get_permission_matrix_prompt(role: str | None = None, phase: str | None = No
     elif clean_role in ("gemini", "frontend"):
         blocks.append(
             "### 🟢 ROLE DIRECTIVE: FRONTEND SPECIALIST\n"
-            "You own client-side views, HTML/CSS, UI templates, and browser scripts. "
-            "Do NOT edit backend server files, database schemas, or governance work orders directly."
+            "You own client-side interface, HTML/CSS/JS, and assets under the paths declared in your work order.\n"
+            "Read backend endpoints, server code, and API schemas as needed to honor their interface contracts. "
+            "You may add tests only when they are within your declared contract. Do NOT modify backend logic or governance work orders."
         )
     elif clean_role in ("codex", "backend"):
         blocks.append(
@@ -103,31 +104,27 @@ def get_permission_matrix_prompt(role: str | None = None, phase: str | None = No
             "You may optionally author unit tests under `tests/` to self-verify your deliverables.\n"
             "Do NOT modify frontend templates or governance work orders directly."
         )
-    elif clean_role in ("gemini", "frontend"):
-        blocks.append(
-            "### 🟢 ROLE DIRECTIVE: FRONTEND SPECIALIST\n"
-            "You own client-side interface, HTML/CSS/JS, and assets under `index.html`, `src/`, and `assets/`.\n"
-            "READ ACCESSIBILITY: You have complete read-only access to inspect backend endpoints, server code (e.g. `app/`, `src/`), and API schemas to understand data contracts.\n"
-            "You may optionally author unit tests under `tests/` to self-verify your deliverables.\n"
-            "Do NOT modify server-side backend logic or governance work orders directly."
-        )
     elif clean_role in ("gemma", "qa"):
-        blocks.append(
-            "### 🟢 ROLE DIRECTIVE: QA LEAD\n"
-            "You own end-to-end and integration test suites under `tests/` and verification reports under `.sync/inbox/claude/`.\n"
-            "READ ACCESSIBILITY: You have complete read-only access to all application code and directories "
-            "(e.g. `src/`, `server/`, `css/`, `index.html`) via `read_file` and `list_directory` "
-            "to inspect implementation details and author accurate verification assertions.\n"
-            "VERIFICATION METHODOLOGY: First examine existing application deliverables and any unit tests authored by "
-            "Backend/Frontend specialists. Then author an independent end-to-end integration test suite under `tests/` "
-            "to verify cross-layer integration, API contracts, security hardening, and comprehensive code quality. "
-            "Execute your test suite and sign off with a formal QA verdict.\n"
-            "Do NOT modify production source code or governance work orders directly."
-        )
+        if phase == "qa_review":
+            blocks.append(
+                "### QA INDEPENDENT REVIEW (READ-ONLY)\n"
+                "Inspect source, declared deliverables, and existing tests; run only the provided verification tools. "
+                "Do not author or edit files, execute arbitrary shell commands, or create inbox verdict files. "
+                "Submit exactly one evidence-backed result using `submit_qa_verdict`; the supervisor owns routing and repair."
+            )
+        else:
+            blocks.append(
+                "### QA TEST-AUTHORING ROLE\n"
+                "Inspect implementation and interface contracts, then author and run tests only within your assigned work-order scope. "
+                "Use the provided test/security tools; do not modify application source or governance work orders. "
+                "If a correct test exposes a product defect, return a blocked HarnessDecision naming the failing assertion and deliverable. "
+                "Do not write QA verdicts to `.sync/inbox/claude/`; the supervisor owns canonical verdict routing."
+            )
     elif clean_role in ("local-llm", "gitops"):
         blocks.append(
             "### 🟢 ROLE DIRECTIVE: GITOPS LEAD\n"
-            "You own release manifests and documentation (`VERSION.md`, `CHANGELOG.md`, `README.md`) and supervisor-mediated Git commits."
+            "You own only release files explicitly assigned by your work order (typically VERSION.md and CHANGELOG.md) and supervisor-mediated Git commits. "
+            "Inspect the actual release diff, change only in-scope files, and report verification evidence without claiming checks you did not run."
         )
 
     import sys

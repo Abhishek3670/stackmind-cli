@@ -12,6 +12,7 @@ from typing import Any
 
 from .models import (
     QA_SYSTEM_PROMPT,
+    QA_REVIEW_SYSTEM_PROMPT,
     CompletionRecord,
     EchoLLMProvider,
     GovernedToolRuntime,
@@ -45,6 +46,20 @@ def _is_plan_task(
     if work_order_id == "WO-000":
         return True
     return bool(is_architecture and ("PLAN.md" in str(title or "") or "PLAN.md" in str(body or "")))
+
+
+def _is_qa_review_task(agent: Any, task: Any) -> bool:
+    """Identify independent QA reviews so they receive the verdict tool and prompt."""
+    agent_name = str(agent or "").lower().strip()
+    if agent_name not in ("gemma", "qa", "q/a"):
+        return False
+    title = str(getattr(task, "title", "") or "").lower()
+    body = str(getattr(task, "body", "") or "").lower()
+    return bool(
+        getattr(task, "is_qa_review", False)
+        or "mandatory qa review" in title
+        or "mandatory qa review" in body
+    )
 
 
 class _CompletionMixin:
@@ -118,6 +133,7 @@ class _CompletionMixin:
         task_text = f'Task: {request.task.title}\n\n{request.task.body}\n\n'
         full_task_desc = f"{request.task.title}\n{request.task.body}"
         is_architecture = self._is_architect_agent()
+        is_qa_review = _is_qa_review_task(self.agent, request.task)
         is_final_review = bool(getattr(request.task, 'is_final_review', False))
         is_authoring_task = (
             is_architecture
@@ -181,7 +197,8 @@ class _CompletionMixin:
             body=request.task.body,
         )
         task_phase = (
-            "final_review" if getattr(request.task, 'is_final_review', False)
+            "qa_review" if is_qa_review
+            else "final_review" if getattr(request.task, 'is_final_review', False)
             else "planning" if is_plan_task
             else "authoring" if is_authoring_task
             else "integration" if is_integration_review
@@ -211,7 +228,8 @@ class _CompletionMixin:
         )
         gateway.is_authoring = (is_authoring_task or is_architecture) and not is_final_review
         gateway.is_architecture = is_architecture
-        gateway.is_adhoc = (request.task.kind == 'adhoc')
+        gateway.is_qa_review = is_qa_review
+        gateway.is_adhoc = request.task.kind == 'adhoc' and not is_qa_review
         if is_plan_task:
             from validators.harness.plan import PLAN_GENERATION_INSTRUCTIONS
             task_text += f"\nImportant PLAN.md formatting requirement:\n{PLAN_GENERATION_INSTRUCTIONS}\n"
@@ -282,7 +300,7 @@ class _CompletionMixin:
                 "CANONICAL GOVERNANCE RULES FOR WORK ORDERS:\n"
                 "1. QA and Verification: All QA, testing, and verification tasks MUST use `type: 'VALIDATION'`. 'QA' is an assigned agent/role ('gemma'), NEVER a work-order type!\n"
                 "2. Allowed Work Order Types: ['PHASE', 'FEATURE', 'BUGFIX', 'HOTFIX', 'REFACTOR', 'RESEARCH', 'AUDIT', 'VALIDATION', 'FIX']. Values 'QA' and 'TEST' are INVALID and strictly rejected.\n"
-                "3. Allowed Deliverable Types: ['code', 'doc', 'config', 'module']. Test files (under tests/) MUST use `deliverable.type: 'code'`. Test reports/docs use `deliverable.type: 'doc'`. Values 'test' and 'report' are INVALID.\n"
+                "3. Allowed Deliverable Types: ['code', 'doc', 'config', 'module']. QA-owned validation work orders deliver executable test suites under tests/ with `deliverable.type: 'code'`. Do not create a separate report work order assigned to Gemma; the supervisor records the canonical QA report with `submit_qa_verdict`. Documentation deliverables belong to a documentation-capable owner. Values 'test' and 'report' are INVALID.\n"
                 "4. ANTI-META-TICKET RULE: Never author work orders whose deliverable is another work order or internal governance file (e.g. under .sync/ or schemas/). Never author work orders with titles like 'Cancel Duplicate...' or 'Declare Deliverables for Integration...'. Apply cancellations or dependency updates directly to existing work order YAML files or through recovery decisions, NEVER as child work orders.\n\n"
                 "DELEGATION & AUTHORING WORKFLOWS:\n"
                 "- AD-HOC DELEGATION: When the operator asks to delegate a verification or implementation task (e.g. delegate verification to the QA agent), invoke `delegate_task(target_agent='qa', instructions='...', target_files=['tests/...'])`. This immediately authors the canonical VALIDATION work order in .sync/work-orders/ACTIVE/ and its contract in .sync/contracts/.\n"
@@ -292,7 +310,7 @@ class _CompletionMixin:
                 "element IDs (e.g. #animated-name) in its deliverable description and acceptance criteria so downstream "
                 "scripts and styles hook into existing elements. Never leave parent deliverables as empty placeholder scaffolding.\n"
                 "FILE OWNERSHIP RULE: In each Work Order's description and acceptance_criteria, you must ONLY instruct the worker to create or modify the specific file declared in its own `deliverable.path`. Never instruct a worker to initialize, create, or stub files that are the assigned deliverable of another work order (e.g. do not tell a scaffolding worker to touch index.html or main.js if those are deliverables of subsequent work orders), as runtime contract policies will deny out-of-scope file operations.\n"
-                "ROLE-DELIVERABLE COMPATIBILITY RULE: In each Work Order, the assigned agent MUST match the deliverable type. Backend (codex) only delivers server code, APIs, or dependency manifests (e.g. package.json, src/backend.py). NEVER assign .html, .css, or client UI assets to codex. Frontend (gemini) only delivers UI markup, styles, or client scripts (index.html, styles.css, main.js). QA (gemma) only delivers test suites under tests/. GitOps (local-llm) only delivers release manifests (VERSION.md, CHANGELOG.md).\n"
+                "ROLE-DELIVERABLE COMPATIBILITY RULE: In each Work Order, the assigned agent MUST match the deliverable type. Backend (codex) only delivers server code, APIs, or dependency manifests (e.g. package.json, src/backend.py). NEVER assign .html, .css, or client UI assets to codex. Frontend (gemini) only delivers UI markup, styles, or client scripts (index.html, styles.css, main.js). QA (gemma) authors executable test suites under tests/ as code; the supervisor owns QA verdict/report artifacts through `submit_qa_verdict`. GitOps (local-llm) only delivers release manifests (VERSION.md, CHANGELOG.md).\n"
                 "TASK AMENDMENT RULE: To sharpen an existing ACTIVE work order, call `update_work_order(wo_id, updates, reason, expected_revision)` — or rewrite it with `write_file` after incrementing its `revision` by one and appending an `amendments` entry that states the reason. A write that keeps or lowers `revision` is rejected as an overwrite conflict, and workers can never amend. Your amendment is handed to the assigned worker as an authoritative correction on its next turn, so make the reason a concrete instruction (the missing hook, the wrong path, the acceptance criterion to add).\n"
                 "COMPLETED WORK ORDER RULE: never rewrite a COMPLETED work order in place. Call `reopen_work_order(wo_id, reason, expected_revision)` — the lifecycle transition preserves the old completion record for audit, increments the revision, and marks prior verification evidence stale so the work must be re-verified. A higher revision is never authorization to bypass this.\n"
                 "GOVERNANCE CHANGE RULE: an amendment may not change `requirement_refs`, `plan_ref`, `scope`, `constraints`, or the work-order `type`. Those alter user-approved requirements, architecture, interfaces, or immutable constraints: update PLAN.md, obtain operator approval through the existing propose/approve plan flow, then re-author the affected work orders. Until that approval exists the current approved contract stands.\n"
@@ -349,7 +367,7 @@ class _CompletionMixin:
                     system_msg = f"{system_msg}\n\n{incidents_prompt}"
             except Exception:
                 pass
-        elif request.task.kind == 'adhoc':
+        elif request.task.kind == 'adhoc' and not is_qa_review:
             system_msg = self._build_adhoc_system_message()
             raw_context = getattr(request.context, 'text', '') if request.context else ''
             full_context = raw_context
@@ -366,7 +384,7 @@ class _CompletionMixin:
                 "SYSTEM INTEGRATION RULE: Plan end-to-end integration: if a project produces both frontend assets (HTML/CSS/JS) and backend APIs, "
                 "you MUST author an executable integration deliverable (type: 'code', e.g. mounting static files or providing a unified entrypoint runner) "
                 "and ensure backend CORS is enabled, so the application runs seamlessly from a single origin without port mismatches or 404/501 errors on relative API paths. "
-                "Sequence frontend components with explicit interface and DOM contracts so the assembled page delivers every element requested in the product goal.\n"
+                "Sequence frontend components with explicit DOM contracts. For every cross-work-order dependency, specify the exact module/export names, callable signatures and argument/return shapes, error behavior, side effects, and a minimal usage example; dependent tests must use that same contract.\n"
                 "Return the final HarnessDecision as JSON."
             )
             try:
@@ -381,7 +399,7 @@ class _CompletionMixin:
             except Exception:
                 pass
         elif self.agent in ('gemma', 'qa'):
-            system_msg = QA_SYSTEM_PROMPT
+            system_msg = QA_REVIEW_SYSTEM_PROMPT if is_qa_review else QA_SYSTEM_PROMPT
             try:
                 from validators.kernel.incidents import format_incidents_for_prompt
                 from validators.kernel.permission_matrix import get_permission_matrix_prompt
@@ -401,9 +419,10 @@ class _CompletionMixin:
                 "You are responsible for versioning hygiene, release documentation, and changelog maintenance. "
                 "The supervisor automatically creates the git commit upon completion. "
                 "Workflow instructions:\n"
-                "1. If VERSION.md does not exist, use `write_file` to write VERSION.md (e.g. '0.1.0').\n"
-                "2. If CHANGELOG.md does not exist, use `write_file` to write CHANGELOG.md documenting the release deliverables.\n"
-                "3. Immediately return the final HarnessDecision JSON declaring status 'completed'."
+                "1. Inspect the assigned work order, its contract, and the release diff before editing.\n"
+                "2. Create or update VERSION.md, CHANGELOG.md, or README.md only when that exact file is an assigned deliverable and its acceptance criteria require the change; never create unrelated placeholders.\n"
+                "3. The supervisor automatically creates the git commit upon completion; do not stage or commit changes yourself.\n"
+                "4. Report the files changed and checks actually performed in the HarnessDecision; never claim a test or release check passed without running it."
             )
             try:
                 from validators.kernel.incidents import format_incidents_for_prompt
@@ -541,6 +560,8 @@ class _CompletionMixin:
         )
 
         guard_trip: str | None = None
+        guard_error: str | None = None
+        guard_tool_errors: list[str] = []
         decision_source: str = "model"
 
         try:
@@ -562,6 +583,7 @@ class _CompletionMixin:
             ConsecutiveToolFailureError,
         ) as exc:
             guard_trip = type(exc).__name__
+            guard_error = str(exc).strip() or guard_trip
             # Check what files have been written so far
             written_files_so_far: list[str] = list(getattr(gateway, "written_files", []))
             if not written_files_so_far:
@@ -613,6 +635,17 @@ class _CompletionMixin:
             except Exception:
                 pass
             history = messages
+
+            # Preserve the actual tool failures that led to the loop guard.
+            # The final assistant message is not reliable evidence of why the
+            # guarded tool loop stopped.
+            for msg in messages:
+                if getattr(msg, "role", "") != "tool":
+                    continue
+                content = str(getattr(msg, "content", "") or "").strip()
+                if content.lower().startswith(("error:", "warning:")) and content not in guard_tool_errors:
+                    guard_tool_errors.append(content[:1000])
+            guard_tool_errors = guard_tool_errors[-5:]
 
         assistant_msgs = [m for m in history if m.role == 'assistant']
         if not assistant_msgs:
@@ -803,6 +836,19 @@ class _CompletionMixin:
                     if Path(wf).as_posix().lstrip('/') not in current_mods:
                         payload.setdefault('modified_files', []).append(wf)
 
+        if guard_trip:
+            # A tool-loop guard is an interrupted execution. Never turn a
+            # model's generic finalization text into a successful completion.
+            details = [guard_error or guard_trip, *guard_tool_errors]
+            guard_summary = f"Tool loop stopped by {guard_trip}: " + "; ".join(details)
+            payload['status'] = 'blocked'
+            payload['summary'] = guard_summary[:4000]
+            payload['report_markdown'] = guard_summary
+            blockers = list(payload.get('blockers') or [])
+            if guard_summary not in blockers:
+                blockers.append(guard_summary)
+            payload['blockers'] = blockers
+
         # Prune internal scratch/decision paths and non-existent phantom files from modified_files
         is_read_only = (
             (kernel_contract is not None and getattr(kernel_contract, 'write_mode', None) == 'read-only')
@@ -845,6 +891,8 @@ class _CompletionMixin:
         completion_meta: dict[str, Any] = {}
         if guard_trip:
             completion_meta['guard_trip'] = guard_trip
+            completion_meta['guard_error'] = guard_error or guard_trip
+            completion_meta['guard_tool_errors'] = guard_tool_errors
             completion_meta['decision_source'] = decision_source
         completion_meta['tool_calls_audit'] = tool_calls_audit
         if tool_runtime is not None and hasattr(tool_runtime, "gateway"):

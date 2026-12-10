@@ -183,7 +183,6 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.WRITE_FILE.value,  # Governance artifacts only
             OperationType.BATCH_WRITE_FILES.value,  # Atomic multi-artifact authoring
             OperationType.MAKE_DIRECTORY.value,
-            OperationType.RUN_COMMAND.value,  # Read-only inspect and execution
             OperationType.RUN_TESTS.value,  # Verify fixes against test suites
             OperationType.RUN_LINT.value,  # Verify linting
             OperationType.VERIFY_DELIVERABLE.value,  # Verify deliverable state

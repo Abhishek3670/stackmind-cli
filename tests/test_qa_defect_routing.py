@@ -290,13 +290,13 @@ def test_qa_system_prompt_carries_defect_doctrine() -> None:
     assert "IMMEDIATELY after `run_tests`" in text
     assert "run_security_scan" in text
     assert "never skip it because tests already failed" in text
-    # Defect finalization: verdict + blocked-with-path instead of retry loops.
-    assert "NEEDS_CHANGES" in text
-    assert ".sync/inbox/claude/" in text
+    # Product defects are reported in the worker result; supervisor owns verdict routing.
+    assert "Do not write a verdict into an agent inbox" in text
+    assert "the supervisor owns QA verdict routing" in text
+    assert "routes the fix to the developer agent" in text
     assert "status 'blocked'" in text
     assert "Do NOT edit application source code" in text
     assert "Do NOT rewrite or re-run the test suite more than once" in text
-    assert "The supervisor routes the fix back to the developer agent" in text
 
 
 def test_qa_turn_system_message_is_the_compiled_doctrine(tmp_path: Path, monkeypatch: Any) -> None:

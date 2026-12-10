@@ -7,6 +7,15 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping
 
+_SECRET_DIRECTORY_NAMES = {".git", ".sync/runtime", ".sync/snapshots"}
+_SECRET_NAME_PATTERNS = (
+    ".git", ".env", ".env.*", "*secret*", "*credential*",
+    "token", "token.*", "tokens.json", "tokens.txt", "*.token",
+    "access_token", "access_token.*", "api_token", "api_token.*",
+    "auth_token", "auth_token.*", "refresh_token", "refresh_token.*",
+    "bearer_token", "bearer_token.*", "*.key", "*.pem",
+)
+
 
 class ContractNormalizationError(ValueError):
     pass
@@ -193,6 +202,21 @@ class ContractEvaluator:
             or t_clean == r_clean.rstrip("/*")
         )
 
+    @staticmethod
+    def _is_secret_path(target: str) -> bool:
+        normalized = target.replace("\\", "/").strip("/")
+        parts = [part.lower() for part in normalized.split("/") if part]
+        if ".git" in parts or any(
+            "/".join(parts[index:index + 2]) in _SECRET_DIRECTORY_NAMES
+            for index in range(len(parts) - 1)
+        ):
+            return True
+        return any(
+            fnmatch.fnmatch(part, pattern.lower())
+            for part in parts
+            for pattern in _SECRET_NAME_PATTERNS
+        )
+
     @classmethod
     def _is_strictly_narrower(cls, sub_rule: str, super_rule: str) -> bool:
         sub_clean = sub_rule.replace("\\", "/").rstrip("/*").rstrip("/")
@@ -216,6 +240,11 @@ class ContractEvaluator:
             return True, "authorized"
         role_str = str(getattr(contract, "role", "") or "").lower()
         is_qa = str(getattr(contract, "agent_id", "")).lower() in {"gemma", "qa"} or role_str in {"qa", "quality"}
+        normalized_target = target.replace("\\", "/").strip("/").lower()
+        if "workspace/" in normalized_target:
+            normalized_target = normalized_target.split("workspace/", 1)[1]
+        if is_qa and normalized_target.startswith((".sync/inbox/", "inbox/")) and operation_type in self._WRITE_OPERATIONS:
+            return False, "QA verdict routing is supervisor-owned; use submit_qa_verdict during independent review"
         if (
             operation_type in self._WRITE_OPERATIONS
             and operation_type not in self._PROTOCOL_REPORTING_OPERATIONS
@@ -279,11 +308,7 @@ class ContractEvaluator:
                     return False, "target is explicitly denied"
             else:
                 # For read operations, only deny if target is an explicit security pattern or credential
-                secret_patterns = (
-                    ".git/**", ".git", ".env", ".env.*", ".sync/runtime/**",
-                    ".sync/snapshots/**", "*secret*", "*credential*", "*token*", "*.key", "*.pem",
-                )
-                if any(self._matches(target, sp) for sp in secret_patterns):
+                if self._is_secret_path(target):
                     if not all(_denial_overridden(d) for d in matching_deny):
                         return False, "target is explicitly denied"
 
@@ -308,7 +333,7 @@ class ContractEvaluator:
                     return True, "authorized"
 
             if is_qa:
-                if norm_target.startswith("tests/") or norm_target.startswith(".sync/reviews/qa/") or norm_target.startswith(".sync/inbox/claude/"):
+                if norm_target.startswith("tests/") or norm_target.startswith(".sync/reviews/qa/"):
                     return True, "authorized"
 
         if not any(self._matches(target, rule) for rule in contract.allow):
@@ -332,11 +357,7 @@ class ContractEvaluator:
                     return False, "target is outside allowed scope"
 
                 # Check security deny patterns (credentials, secrets, .git, .env, private snapshots)
-                secret_patterns = (
-                    ".git/**", ".git", ".env", ".env.*", ".sync/runtime/**",
-                    ".sync/snapshots/**", "*secret*", "*credential*", "*token*", "*.key", "*.pem",
-                )
-                if any(self._matches(target, sp) for sp in secret_patterns):
+                if self._is_secret_path(target):
                     return False, "target is explicitly denied"
 
                 if operation_type in ("list_directory", "glob"):

@@ -44,9 +44,21 @@ def test_permission_matrix_content_and_roles() -> None:
 
     prompt_gemini = get_permission_matrix_prompt("gemini")
     assert "FRONTEND SPECIALIST" in prompt_gemini
+    assert "Read backend endpoints, server code, and API schemas" in prompt_gemini
+    assert prompt_gemini.count("FRONTEND SPECIALIST") == 1
 
     prompt_codex = get_permission_matrix_prompt("codex")
     assert "BACKEND SPECIALIST" in prompt_codex
+
+    qa_worker = get_permission_matrix_prompt("gemma", phase="implementation")
+    assert "Do not write QA verdicts" in qa_worker
+    qa_review = get_permission_matrix_prompt("gemma", phase="qa_review")
+    assert "read-only" in qa_review.lower()
+    assert "submit_qa_verdict" in qa_review
+    assert "Do not author or edit files" in qa_review
+
+    gitops = get_permission_matrix_prompt("local-llm", phase="release")
+    assert "only release files explicitly assigned" in gitops
 
 
 def test_record_and_retrieve_incidents(tmp_path: Path) -> None:

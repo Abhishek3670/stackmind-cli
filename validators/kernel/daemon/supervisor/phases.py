@@ -13,7 +13,15 @@ from typing import Any
 from validators.clock import now as _now
 
 from .dependencies import DependencyStatus
-from .attempts import AttemptStatus, BudgetKey, start_attempt
+from .attempts import (
+    AttemptStatus,
+    BudgetKey,
+    FailureClass,
+    RetryContext,
+    RetryOutcome,
+    evaluate_retry_budget,
+    start_attempt,
+)
 from .models import (
     _OPERATION_TERMINAL,
     EXIT_BUDGET_EXHAUSTED,
@@ -82,8 +90,7 @@ class _PhasesMixin:
 
     def _advance_planning(self, state: RunState) -> AdvanceResult:
         """PLANNING: dispatch Architecture planning turn if not already running."""
-        # If workers are already authored / pending, planning is done: advance to dispatching
-        from .models import resolve_next_execution_phase
+        # Existing work orders still need the readiness and budget gates before dispatch.
         ws_path = Path(state.workspace)
         active_wos = [
             f.stem for f in (ws_path / ".sync" / "work-orders" / "ACTIVE").glob("*.yaml")
@@ -92,8 +99,7 @@ class _PhasesMixin:
         if state.worker_wo_ids or active_wos:
             if not state.worker_wo_ids and active_wos:
                 state.worker_wo_ids = sorted(active_wos)
-            next_p = resolve_next_execution_phase(state)
-            self._transition(state, next_p)
+            self._transition(state, Phase.AUTHORING_READINESS_GATE)
             return AdvanceResult.TRANSITIONED
 
         if not state.planning_operation_id:
@@ -147,6 +153,51 @@ class _PhasesMixin:
                     # with the original planning error evidence.
                     state.plan_repair_attempt = None
                 err_detail = _extract_op_error(op) or op.get("error") or "unknown"
+                result = op.get("result") or {}
+                failure = result.get("failure") if isinstance(result, dict) else None
+                failure_code = (
+                    (failure.get("failure_code") if isinstance(failure, dict) else None)
+                    or (result.get("failure_code") if isinstance(result, dict) else None)
+                )
+                if str(failure_code or "").upper() == "PROVIDER_STREAM_INTERRUPTED":
+                    retry = evaluate_retry_budget(
+                        state,
+                        RetryContext(
+                            budget=BudgetKey.PLANNING_REPAIR,
+                            scope="RUN",
+                            failure_class=FailureClass.TRANSIENT,
+                            failure_code="PROVIDER_STREAM_INTERRUPTED",
+                            operation_id=planning_op_id,
+                            run_id=state.run_id,
+                            metadata={"subsystem": "planning", "reason": "incomplete_provider_stream"},
+                        ),
+                        reserve=True,
+                    )
+                    if retry.outcome is RetryOutcome.ALLOW_ATTEMPT:
+                        state.ignored_operation_ids.append(planning_op_id)
+                        state.planning_operation_id = None
+                        state.error = (
+                            f"PROVIDER_STREAM_INTERRUPTED: retrying planning "
+                            f"({retry.usage}/{retry.limit}); prior output was incomplete and discarded"
+                        )
+                        logger.warning(
+                            "Retrying planning after incomplete provider stream",
+                            extra={
+                                "run_id": state.run_id,
+                                "operation_id": planning_op_id,
+                                "retry": retry.usage,
+                                "retry_limit": retry.limit,
+                            },
+                        )
+                        self._transition(state, Phase.BLOCKED)
+                        return AdvanceResult.BLOCKED
+                    state.error = (
+                        f"MAX_PLANNING_RETRIES_EXHAUSTED: Provider stream remained incomplete "
+                        f"({retry.usage}/{retry.limit}); {err_detail}"
+                    )
+                    state.exit_code = EXIT_RETRIES_EXHAUSTED
+                    self._transition(state, Phase.WAITING_FOR_HUMAN)
+                    return AdvanceResult.WAITING_FOR_HUMAN
                 state.error = f"Planning turn failed ({status.lower()}): {err_detail}"
                 self._transition(state, Phase.FAILED)
                 return AdvanceResult.FAILED
@@ -1133,9 +1184,8 @@ class _PhasesMixin:
                             f"execute it end-to-end with the run_tests tool (pytest), and immediately "
                             f"after run_tests run the run_security_scan tool over the deliverables. "
                             f"If the tests fail because an application deliverable is defective, do NOT "
-                            f"rewrite the suite repeatedly: write a NEEDS_CHANGES verdict to "
-                            f".sync/inbox/claude/<TARGET-WORK-ORDER-ID>-qa-verdict.md (e.g. WO-001-qa-verdict.md) naming the defective "
-                            f"deliverable, then finalize declaring status 'blocked' with a blocker "
+                            f"rewrite the suite repeatedly: do not write a verdict or inbox file; name the defective "
+                            f"deliverable and failing assertion in the blocked HarnessDecision, then finalize declaring status 'blocked' with a blocker "
                             f"naming that deliverable path"
                         )
                     return prompt

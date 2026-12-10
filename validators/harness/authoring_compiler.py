@@ -7,7 +7,6 @@ artifact set and classifies anything it refuses to normalize as
 ARCHITECT-DECISION-REQUIRED for a targeted repair turn.
 
 Invariants injected here (from validators/harness/authoring_policy.py):
-- QA verdict channel authorization on gemma (QA) contracts
 - milestone_id linkage on work orders matched to the approved plan
 
 Semantic decisions (budgets, deliverables, dependencies, scope, test
@@ -26,10 +25,7 @@ import yaml
 
 from validators.harness.authoring_policy import (
     POLICY_VERSION,
-    QA_VERDICT_CHANNEL,
-    QA_VERDICT_PROBE_PATH,
     TEST_PLAN_FIELD,
-    qa_verdict_channel_required,
 )
 from validators.harness.authoring_readiness import (
     ReadinessIssue,
@@ -554,7 +550,7 @@ def compile_authoring_artifacts(
             data["test_plan"] = [{"sources": [deliv_path_str], "tests": [suite]}]
             _mark(rel, f"+test_plan (consolidated default -> {suite})", data, wo_path)
 
-    # ── Contracts: identity normalization + QA verdict channel + deliverable scope ────────
+    # ── Contracts: identity normalization + deliverable scope ────────
     wo_assignees: dict[str, str] = {}
     wo_deliverables: dict[str, str] = {}
     for sub in ("ACTIVE", "COMPLETED", "BLOCKED"):
@@ -610,13 +606,19 @@ def compile_authoring_artifacts(
             scope = {}
             data["scope"] = scope
 
-        if qa_verdict_channel_required(data.get("agent_id")) and not _scope_allows(data, QA_VERDICT_PROBE_PATH):
-            allow = scope.get("allow")
-            if not isinstance(allow, list):
-                allow = []
-                scope["allow"] = allow
-            allow.append({"module": QA_VERDICT_CHANNEL})
-            _mark(rel, f"+scope.allow: {QA_VERDICT_CHANNEL}", data, contract_path)
+        # QA workers report findings in their HarnessDecision; retire legacy
+        # inbox write grants when normalizing older contracts.
+        if str(data.get("agent_id") or "").strip().lower() in ("gemma", "qa"):
+            old_allow = scope.get("allow")
+            if isinstance(old_allow, list):
+                filtered_allow = [
+                    item for item in old_allow
+                    if str(item.get("module") if isinstance(item, dict) else item)
+                    .replace("\\", "/").strip("/").lower() != ".sync/inbox/claude/**"
+                ]
+                if len(filtered_allow) != len(old_allow):
+                    scope["allow"] = filtered_allow
+                    _mark(rel, "-scope.allow: legacy QA inbox verdict channel", data, contract_path)
 
         deliv_path = wo_deliverables.get(wo_ref)
         if deliv_path and not _scope_allows(data, deliv_path):

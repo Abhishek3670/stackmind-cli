@@ -106,21 +106,19 @@ def write_plan_v2(ws: Path) -> None:
     ws.joinpath("PLAN.md").write_text(PLAN_MD_V2, encoding="utf-8")
 
 
-# ─── QA verdict channel injection ─────────────────────────────────────
+# ─── QA verdict routing is supervisor-owned ──────────────────────────
 
 class TestQaVerdictChannelInjection:
-    def test_gemma_contract_without_channel_gets_it(self, tmp_path: Path) -> None:
+    def test_gemma_contract_does_not_get_inbox_write_grant(self, tmp_path: Path) -> None:
         write_wo(tmp_path, make_wo("WO-001", "gemma", "tests/test_auth.py"))
         contract_rel = write_contract(tmp_path, make_contract("WO-001", "gemma", [{"module": "tests/**"}]))
 
         result = compile_authoring_artifacts(tmp_path)
 
         assert not result.decision_required
-        assert contract_rel in result.normalized_paths
-        assert f"+scope.allow: .sync/inbox/claude/**" in result.injections[contract_rel]
+        assert contract_rel not in result.normalized_paths
         saved = yaml.safe_load((tmp_path / contract_rel).read_text(encoding="utf-8"))
-        assert {"module": ".sync/inbox/claude/**"} in saved["scope"]["allow"]
-        assert saved["normalized_by"].startswith("authoring-compiler/")
+        assert not any(".sync/inbox/claude/" in str(rule) for rule in saved["scope"]["allow"])
 
     def test_injection_is_idempotent(self, tmp_path: Path) -> None:
         write_wo(tmp_path, make_wo("WO-001", "gemma", "tests/test_auth.py"))
@@ -129,7 +127,8 @@ class TestQaVerdictChannelInjection:
         first = compile_authoring_artifacts(tmp_path)
         second = compile_authoring_artifacts(tmp_path)
 
-        assert first.normalized_paths
+        assert not first.injections
+        assert first.normalized_paths == ()
         assert second.normalized_paths == ()  # nothing left to normalize
         assert second.decision_required == ()
 
@@ -145,7 +144,7 @@ class TestQaVerdictChannelInjection:
         saved = yaml.safe_load((tmp_path / contract_rel).read_text(encoding="utf-8"))
         assert not any(".sync/inbox" in str(rule) for rule in saved["scope"]["allow"])
 
-    def test_explicit_channel_is_not_duplicated(self, tmp_path: Path) -> None:
+    def test_explicit_legacy_channel_is_removed(self, tmp_path: Path) -> None:
         write_wo(tmp_path, make_wo("WO-001", "gemma", "tests/test_auth.py"))
         contract_rel = write_contract(tmp_path, make_contract(
             "WO-001", "gemma", [{"module": "tests/**"}, {"module": ".sync/inbox/claude/**"}],
@@ -153,9 +152,9 @@ class TestQaVerdictChannelInjection:
 
         result = compile_authoring_artifacts(tmp_path)
 
-        assert contract_rel not in result.normalized_paths
+        assert contract_rel in result.normalized_paths
         saved = yaml.safe_load((tmp_path / contract_rel).read_text(encoding="utf-8"))
-        assert sum(1 for r in saved["scope"]["allow"] if r.get("module") == ".sync/inbox/claude/**") == 1
+        assert not any(r.get("module") == ".sync/inbox/claude/**" for r in saved["scope"]["allow"])
 
 
 # ─── Milestone identity injection ─────────────────────────────────────
@@ -389,9 +388,8 @@ class TestContractIdentityNormalization:
         saved = yaml.safe_load((tmp_path / contract_rel).read_text(encoding="utf-8"))
         assert saved["agent_id"] == "codex"
 
-    def test_contradictory_deny_rules_are_sanitized(self, tmp_path: Path) -> None:
-        """When a contract has allow: .sync/inbox/claude/** and broad deny: .sync/**,
-        the compiler drops the conflicting .sync/** deny rule."""
+    def test_qa_contract_keeps_broad_sync_deny_after_legacy_channel_removal(self, tmp_path: Path) -> None:
+        """Legacy inbox grants are removed; the broad governance deny stays in force."""
         write_wo(tmp_path, make_wo("WO-004", "gemma", "tests/test_visuals.py"))
         raw = make_contract("WO-004", "gemma", [{"module": "tests/**"}, {"module": ".sync/inbox/claude/**"}])
         raw["scope"]["deny"] = [{"module": ".git/**"}, {"module": ".sync/**"}]
@@ -403,8 +401,8 @@ class TestContractIdentityNormalization:
         saved = yaml.safe_load((tmp_path / contract_rel).read_text(encoding="utf-8"))
         denied = [r["module"] for r in saved["scope"]["deny"]]
         assert ".git/**" in denied
-        assert ".sync/**" not in denied
-        assert any("-scope.deny: .sync/**" in item for item in result.injections[contract_rel])
+        assert ".sync/**" in denied
+        assert not any(r.get("module") == ".sync/inbox/claude/**" for r in saved["scope"]["allow"])
 
     def test_specific_deny_rules_are_preserved(self, tmp_path: Path) -> None:
         """Specific deny exclusions inside an allow pattern (e.g. src/secret.py inside src/**)

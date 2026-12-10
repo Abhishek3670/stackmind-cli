@@ -1233,15 +1233,7 @@ class WorkOrderGraph:
                             n = self.nodes[o_id]
                             order["status"] = n.status
                             order["dependencies"] = list(n.dependencies)
-                    index_data["total_active"] = sum(
-                        1 for n in self.nodes.values() if n.bucket == "ACTIVE" and not n.is_terminal
-                    )
-                    index_data["total_completed"] = sum(
-                        1 for n in self.nodes.values() if n.is_completed
-                    )
-                    index_data["total_blocked"] = sum(
-                        1 for n in self.nodes.values() if n.bucket == "BLOCKED" and not n.is_terminal
-                    )
+                    sync_work_order_index_counts(self.root, index_data)
                     index_data["last_updated"] = utc_now()
                     durable_write_yaml(index_path, index_data)
             except Exception:
@@ -1617,6 +1609,19 @@ def scan_canonical_work_orders(root: Path | str) -> CanonicalWorkOrderRegistry:
     )
 
 
+def sync_work_order_index_counts(root: Path | str, index_data: dict[str, Any]) -> dict[str, int]:
+    """Keep INDEX totals aligned with canonical bucket membership, including PENDING orders in ACTIVE."""
+    counts = scan_canonical_work_orders(root).bucket_counts
+    for field, bucket in (
+        ("total_active", "ACTIVE"),
+        ("total_blocked", "BLOCKED"),
+        ("total_completed", "COMPLETED"),
+        ("total_cancelled", "CANCELLED"),
+    ):
+        index_data[field] = counts[bucket]
+    return counts
+
+
 def reconcile_run_state_work_orders(ws: Path | str, state: Any) -> dict[str, Any]:
     """Deterministically reconcile RunState IDs against canonical buckets before dispatch/recovery."""
     root = Path(ws)
@@ -1824,6 +1829,7 @@ __all__ = [
     "reconcile_operations",
     "reconcile_run_state_work_orders",
     "scan_canonical_work_orders",
+    "sync_work_order_index_counts",
     "sha256_bytes",
     "sha256_file",
     "sha256_text",

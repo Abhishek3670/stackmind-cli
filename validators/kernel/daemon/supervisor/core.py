@@ -821,30 +821,32 @@ class LifecycleSupervisor(
 
     def _sync_budget_file(self, state: RunState) -> None:
         """Persist remaining and initial turn budget to external checkpoint and shadow file."""
-        if hasattr(self, "state_manager") and self.state_manager is not None:
+        with _budget_lock_for(state):
+            if hasattr(self, "state_manager") and self.state_manager is not None:
+                try:
+                    self.state_manager.create_checkpoint(state, workspace=state.workspace)
+                except Exception:
+                    pass
             try:
-                self.state_manager.create_checkpoint(state, workspace=state.workspace)
+                from validators.kernel.io import durable_write_text
+
+                ws = Path(state.workspace)
+                b_file = ws / ".sync" / "runtime" / "supervisor" / "budget.json"
+                b_data = {
+                    "_comment": "SHADOW READ-ONLY COPY -- NOT AN INPUT TO SUPERVISOR ADVANCE LOOP",
+                    "remaining_turn_budget": state.global_turn_budget,
+                    "initial_turn_budget": state.initial_turn_budget,
+                    "budget_cap": getattr(state, "budget_cap", 0),
+                    "protected_verification_reserve": getattr(state, "protected_verification_reserve", 0),
+                    "stage_allocations": dict(getattr(state, "stage_allocations", {}) or {}),
+                    "stage_remaining": dict(getattr(state, "stage_remaining", {}) or {}),
+                    "budget_estimate": dict(getattr(state, "budget_estimate", {}) or {}),
+                    "budget_exhausted": bool(state.budget_exhausted),
+                    "updated_at": _now(),
+                }
+                durable_write_text(b_file, json.dumps(b_data, indent=2))
             except Exception:
-                pass
-        try:
-            ws = Path(state.workspace)
-            b_file = ws / ".sync" / "runtime" / "supervisor" / "budget.json"
-            b_file.parent.mkdir(parents=True, exist_ok=True)
-            b_data = {
-                "_comment": "SHADOW READ-ONLY COPY -- NOT AN INPUT TO SUPERVISOR ADVANCE LOOP",
-                "remaining_turn_budget": state.global_turn_budget,
-                "initial_turn_budget": state.initial_turn_budget,
-                "budget_cap": getattr(state, "budget_cap", 0),
-                "protected_verification_reserve": getattr(state, "protected_verification_reserve", 0),
-                "stage_allocations": dict(getattr(state, "stage_allocations", {}) or {}),
-                "stage_remaining": dict(getattr(state, "stage_remaining", {}) or {}),
-                "budget_estimate": dict(getattr(state, "budget_estimate", {}) or {}),
-                "budget_exhausted": bool(state.budget_exhausted),
-                "updated_at": _now(),
-            }
-            b_file.write_text(json.dumps(b_data, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+                logger.exception("Failed to persist budget projection for run_id=%s workspace=%s", state.run_id, state.workspace)
 
     # ── Lifecycle entry point ─────────────────────────────────────────
 
@@ -1099,6 +1101,24 @@ class LifecycleSupervisor(
                     state.stall_ticks += 1
                     state.zero_turn_phase_count = 0
                     if state.stall_ticks >= state.max_stall_ticks:
+                        if (
+                            state.phase == Phase.ARCHITECT_REPAIR
+                            and not state.repair_context.get("stalled_phase_recheck")
+                            and state.global_turn_budget > 0
+                            and state.authoring_repair_attempts < state.max_authoring_repairs
+                        ):
+                            # A lost/finished repair operation must not strand the run.
+                            # Revalidate the repaired artifacts once before asking for a
+                            # human; this can clear a transient provider failure without
+                            # spending another model turn when the files already pass.
+                            state.repair_context["stalled_phase_recheck"] = True
+                            state.architect_repair_operation_id = None
+                            state.stall_ticks = 0
+                            retry_result = handler(state)
+                            if self._has_active_operations(state):
+                                state.repair_context.pop("stalled_phase_recheck", None)
+                            return _finish(retry_result)
+
                         # Attempt autonomous Architect recovery escalation if retry budget remains
                         recovery_attempts = state.recovery_attempts.get("IDLE_STALL", 0)
                         if (
@@ -1482,6 +1502,10 @@ class LifecycleSupervisor(
 
         if getattr(state, "workspace", None):
             self.sync_tree_state(state)
+        if new_phase == Phase.WAITING_FOR_HUMAN:
+            if state.global_turn_budget <= 0:
+                state.budget_exhausted = True
+            self._sync_budget_file(state)
 
     def _notify_waiting_for_human(self, state: RunState, reason: str) -> None:
         """Active multi-channel notification and state reconciliation when supervisor halts."""

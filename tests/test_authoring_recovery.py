@@ -1599,9 +1599,8 @@ class TestLazyTurnNudge:
         assert state.phase in (Phase.BLOCKED, Phase.WAITING_FOR_HUMAN, Phase.ARCHITECT_RECOVERY_DECISION)
 
 
-def test_readiness_requires_qa_verdict_channel(tmp_path: Path) -> None:
-    """A QA contract without the Architect-inbox verdict channel fails
-    readiness — the QA worker is instructed to write its verdict there."""
+def test_readiness_does_not_require_qa_inbox_verdict_channel(tmp_path: Path) -> None:
+    """QA reports evidence in its HarnessDecision; inbox verdict files are legacy only."""
     write_wo(tmp_path, make_wo("WO-005", agent="gemma", deliv_path="tests/test_auth.py"))
     contract = make_contract("WO-005", agent="gemma", extra_allow=["tests/test_auth.py"])
     contract["scope"]["allow"] = [
@@ -1611,14 +1610,34 @@ def test_readiness_requires_qa_verdict_channel(tmp_path: Path) -> None:
     write_contract(tmp_path, contract)
 
     result = validate_authoring_readiness(tmp_path)
-    assert not result.ready
-    assert "QA_VERDICT_CHANNEL_MISSING" in result.issue_codes()
+    assert result.ready, [i.message for i in result.issues]
+    assert "QA_VERDICT_CHANNEL_MISSING" not in result.issue_codes()
 
-    # With the channel authorized, readiness passes
-    contract["scope"]["allow"].append({"module": ".sync/inbox/claude/**"})
-    write_contract(tmp_path, contract)
-    result2 = validate_authoring_readiness(tmp_path)
-    assert result2.ready, [i.message for i in result2.issues]
+
+def test_stalled_architect_repair_retries_phase_handler_once(tmp_path: Path) -> None:
+    _, supervisor, state = setup_executing_state(tmp_path)
+    state.phase = Phase.ARCHITECT_REPAIR
+    state.architect_repair_operation_id = "lost-repair-operation"
+    state.max_stall_ticks = 1
+    calls = 0
+
+    def repair_or_recheck(run_state: RunState) -> AdvanceResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return AdvanceResult.WAITING_FOR_OPERATION
+        assert run_state.architect_repair_operation_id is None
+        run_state.phase = Phase.DISPATCHING
+        return AdvanceResult.TRANSITIONED
+
+    supervisor._advance_architect_repair = repair_or_recheck
+    supervisor._has_active_operations = lambda _state: False
+
+    result = supervisor.advance(state)
+
+    assert result == AdvanceResult.TRANSITIONED
+    assert calls == 2
+    assert state.phase == Phase.DISPATCHING
 
 
 # ─── Worker declaration direction (write-all-declared; extras scope-gated) ──

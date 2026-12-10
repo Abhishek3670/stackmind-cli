@@ -48,6 +48,7 @@ from .models import (
     RunState,
 )
 from .release import (
+    archive_blocked_work_orders,
     _current_contract_revision,
     archive_completed_work_orders,
     completion_record_for,
@@ -1031,7 +1032,7 @@ class _ExecutionMixin:
                 f"5. Run the run_security_scan tool over the deliverables and triage the output; "
                 f"report every unresolved finding as a blocker.\n"
                 f"6. Do not modify application code; if the suite or the scan exposes defects, report them as blockers.\n"
-                f"7. If you write a QA verdict file to .sync/inbox/claude/ (e.g. .sync/inbox/claude/{wo_id}-verdict.txt) with write_file, declare it along with '{deliv_path}' in modified_files. Declare in modified_files ONLY files you actually wrote with write_file.\n"
+                f"7. Do not write verdict or inbox files. If a correct test exposes an application defect, return a blocked HarnessDecision naming the failing assertion and deliverable; the supervisor owns verdict routing. Declare in modified_files ONLY files you actually wrote with write_file.\n"
                 "Review against the security checklist: no hardcoded secrets or env-fallback defaults, "
                 "debug flags disabled, authentication logic free of obvious flaws, and forms protected "
                 "against CSRF/replay where applicable."
@@ -1206,9 +1207,8 @@ class _ExecutionMixin:
                         f"deliverables; never defer or skip the scan because tests failed. "
                         f"If the tests fail because an application deliverable is defective "
                         f"(the test itself is correct), do NOT rewrite or re-run the suite "
-                        f"more than once: write a NEEDS_CHANGES verdict to "
-                        f".sync/inbox/claude/<TARGET-WORK-ORDER-ID>-qa-verdict.md (e.g. WO-001-qa-verdict.md) naming the "
-                        f"defective deliverable, then finalize declaring status 'blocked' "
+                        f"more than once: do not write a verdict or inbox file; name the "
+                        f"defective deliverable and failing assertion in the blocked HarnessDecision, then finalize declaring status 'blocked' "
                         f"with a blocker naming that deliverable path — the supervisor "
                         f"routes the fix to the developer. Declare in modified_files ONLY "
                         f"files you actually wrote with write_file."
@@ -1384,15 +1384,8 @@ class _ExecutionMixin:
                         o["status"] = target_status
                         o["file"] = f"work-orders/ACTIVE/{wo_id}.yaml"
                         o["updated"] = data["updated"]
-                idx_data["total_active"] = sum(
-                    1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-                )
-                idx_data["total_completed"] = sum(
-                    1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-                )
-                idx_data["total_blocked"] = sum(
-                    1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "BLOCKED"
-                )
+                from validators.kernel.work_order_ops import sync_work_order_index_counts
+                sync_work_order_index_counts(ws, idx_data)
                 idx_data["last_updated"] = data["updated"]
                 durable_write_yaml(index_file, idx_data)
                 tree_file = ws / ".sync" / "runtime" / "TREE.yaml"
@@ -1437,6 +1430,12 @@ class _ExecutionMixin:
                 continue
             seen.add(wo_id)
             self._mark_wo_status_on_disk(ws, wo_id, target_status, error=error)
+
+        # Status-only ACTIVE files make canonical bucket counts lie after a
+        # terminal run. Move every run-owned failed/blocked order into the
+        # BLOCKED bucket so INDEX and TREE agree with the durable file layout.
+        if target_status in ("BLOCKED", "FAILED"):
+            archive_blocked_work_orders(ws, candidate_ids)
 
     def _get_operation(self, operation_id: str) -> dict[str, Any] | None:
         """Safe operation lookup that returns None instead of raising."""
@@ -2448,7 +2447,6 @@ class _ExecutionMixin:
             or "- (derive from the approved PLAN.md scope and contract)"
         )
         deliv_text = "\n".join(f"- {p}" for p in deliverables) or "- (no declared deliverable)"
-        current_hash = review_gate.subject_hash(ws, wo_id)
         wo_rev = int(data.get("revision") or 1) if isinstance(data, dict) else 1
         c_rev = 1
         contract_file = ws / ".sync" / "contracts" / f"{wo_id}.yaml"
@@ -2458,15 +2456,6 @@ class _ExecutionMixin:
                 c_rev = int(cdata.get("schema_version") or cdata.get("revision") or 1)
             except Exception:
                 c_rev = 1
-        source_hashes = {
-            rel: review_gate.file_sha256(ws / rel)
-            for rel in deliverables
-        }
-        verdict_path = review_gate.qa_verdict_path(ws, wo_id)
-        try:
-            rel_verdict = verdict_path.relative_to(ws).as_posix()
-        except Exception:
-            rel_verdict = str(verdict_path)
         attempt = state.qa_review_attempts.get(wo_id, 0)
         budget = state.max_qa_reworks
 
@@ -2501,42 +2490,12 @@ class _ExecutionMixin:
             "backend logic, or test modules) owned by OTHER work orders do not yet exist on disk. "
             "Downstream files will be built by companion workers in subsequent work orders. "
             "Do NOT demand creation of files outside this work order's declared scope in required_actions.\n\n"
-            "RECOMMENDED: Persist the verdict directly using the first-class `submit_qa_verdict` tool:\n"
-            f"  submit_qa_verdict(wo_id='{wo_id}', verdict='PASS'|'FAIL'|'NO_TEST_EVIDENCE', summary='...')\n"
-            "The `submit_qa_verdict` tool automatically derives the authoritative subject_hash and stamps the UTC timestamp.\n\n"
-
-            f"Alternatively, you may persist the structured verdict as JSON to `{rel_verdict}` using write_file. "
-            "The verdict MUST be exactly this shape:\n"
-            "{\n"
-            f'  "schema": "{review_gate.QA_VERDICT_SCHEMA}",\n'
-            f'  "run_id": "{state.run_id}",\n'
-            f'  "work_order_id": "{wo_id}",\n'
-            f'  "work_order_revision": {wo_rev},\n'
-            f'  "contract_revision": {c_rev},\n'
-            f'  "revision": {attempt + 1},\n'
-            '  "reviewer": "gemma",\n'
-            '  "reviewer_role": "qa",\n'
-            f'  "timestamp": "<ISO-8601 UTC>",\n'
-            '  "verdict": "PASS" | "FAIL" | "NO_TEST_EVIDENCE",\n'
-            f'  "subject_hash": "{current_hash}",\n'
-            f'  "source_hashes": {json.dumps(source_hashes)},\n'
-            '  "test_command": "<executed command>",\n'
-            '  "exit_code": 0,\n'
-            '  "criteria": [{"id": "...", "description": "...", '
-            '"outcome": "PASS|FAIL", "evidence": "..."}],\n'
-            '  "evidence": [{"kind": "test|build|inspection", "command": "...", '
-            '"result": "...", "passed": true}],\n'
-            '  "findings": [{"severity": "critical|major|minor", '
-            '"detail": "...", "reproduce": "..."}],\n'
-            '  "required_actions": ["..."],\n'
-            f'  "rework_attempt": {attempt},\n'
-            f'  "rework_budget": {budget}\n'
-            "}\n\n"
-            "Rules: if any mandatory check fails, set verdict FAIL, list reproducible "
-            "findings and the corrective actions the owning worker must perform. Do NOT "
-            "modify application code or the work-order state; you are an independent "
-            "reviewer. Do not claim PASS without test/build "
-            "evidence. Finish your turn by declaring status 'completed' after writing the verdict."
+            f"Review attempt: {attempt + 1} of {state.max_qa_review_attempts}; prior repairs allowed: {budget}.\n"
+            "Submit exactly one verdict using `submit_qa_verdict` with this work-order ID. "
+            "Pass the observed criteria, executed evidence, findings, and required actions as tool arguments. "
+            "The tool stamps run/work-order/contract revisions, subject hash, reviewer identity, and timestamp. "
+            "Do not write a verdict file or use inbox/approval tools. If a required check cannot be completed, "
+            "submit NO_TEST_EVIDENCE; if any check fails, submit FAIL. Never claim PASS without observed passing evidence."
         )
 
     def _synthesize_authoritative_qa_verdict(
@@ -2861,8 +2820,28 @@ class _ExecutionMixin:
         return None
 
     def _escalate_qa_or_halt(self, state: RunState, wo_id: str, reason: str) -> AdvanceResult:
-        """Escalate QA failure to Architect recovery, or halt for human once max_retries is reached."""
+        """Route code defects to recovery and halt when bounded QA verification cannot complete."""
         state.exit_code = 3
+        qa_packet = (getattr(state, "qa_feedback_packets", None) or {}).get(wo_id) or {}
+        qa_failure = str(qa_packet.get("failure_class") or "").lower()
+        if (
+            qa_failure in ("provider_failure", "missing_evidence")
+            or "exhausted its bounded review attempts" in reason.lower()
+        ):
+            failure_code = "QA_VERDICT_MISSING" if qa_failure else "QA_REVIEW_BUDGET_EXHAUSTED"
+            blocker = state.worker_blockers.setdefault(wo_id, {})
+            blocker.update({
+                "failure_code": failure_code,
+                "work_order_id": wo_id,
+                "canonical_message": reason,
+                "qa_feedback_packet": qa_packet,
+            })
+            state.error = (
+                f"{reason}; no application repair was dispatched because QA could not produce "
+                "a valid verdict after its bounded review attempts"
+            )
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
         if state.recovery_attempts.get(wo_id, 0) >= state.max_retries:
             state.error = (
                 f"{reason}; recovery attempts exhausted "
@@ -2913,11 +2892,20 @@ class _ExecutionMixin:
             if decision.verdict is None:
                 # Separate QA provider/operation failures from missing verdicts.
                 op_st = str((ongoing or {}).get("status") or "").upper()
-                op_err = str(((ongoing or {}).get("result") or {}).get("error") or (ongoing or {}).get("error") or "")
+                op_result = (ongoing or {}).get("result") or {}
+                op_err = str(op_result.get("error") or (ongoing or {}).get("error") or "")
                 qa_cls = review_gate.classify_qa_failure(decision, None, op_status=op_st, op_error=op_err, workspace=ws)
-                if qa_cls == review_gate.QAFailureClass.PROVIDER_FAILURE:
+                if qa_cls in (review_gate.QAFailureClass.PROVIDER_FAILURE, review_gate.QAFailureClass.MISSING_EVIDENCE):
                     pkt = review_gate.build_qa_feedback_packet(wo_id, None, decision, failure_class=qa_cls, workspace=ws)
-                    pkt["failing_output"] = op_err or f"QA operation ended with status {op_st}"
+                    # Keep the verifier's actual response with the blocker. A status-only
+                    # placeholder loses the evidence needed for a useful human recovery.
+                    raw_output = (
+                        op_result.get("report_markdown")
+                        or op_result.get("summary")
+                        or op_result.get("output")
+                        or op_err
+                    )
+                    pkt["failing_output"] = str(raw_output or f"QA operation ended with status {op_st}")[:4000]
                     state.qa_feedback_packets[wo_id] = pkt
                     state.worker_blockers.setdefault(wo_id, {})["qa_feedback_packet"] = pkt
                 if state.qa_review_attempts.get(wo_id, 0) >= state.max_qa_review_attempts:
@@ -2941,7 +2929,14 @@ class _ExecutionMixin:
             review_gate.QAFailureClass.STALE_SUBJECT,
             review_gate.QAFailureClass.MISSING_EVIDENCE,
         )
-        if verdict is not None and (stale_or_missing_ev or str(verdict.get("verdict", "")).upper() == "FAIL" or qa_class == review_gate.QAFailureClass.SCOPE_VIOLATION):
+        if verdict is not None and (
+            stale_or_missing_ev
+            or str(verdict.get("verdict", "")).upper() == "FAIL"
+            or qa_class in (
+                review_gate.QAFailureClass.SCOPE_VIOLATION,
+                review_gate.QAFailureClass.PRODUCT_FAILURE,
+            )
+        ):
             review_gate.archive_qa_verdict(
                 ws,
                 wo_id,
@@ -3054,6 +3049,7 @@ class _ExecutionMixin:
                 self._qa_review_prompt(state, ws, wo_id),
                 role="qa",
                 agent_id="gemma",
+                is_qa_review=True,
                 parent_operation_id=state.batch_operation_id,
             )
             op_id = op.get("operation_id") if isinstance(op, dict) else None

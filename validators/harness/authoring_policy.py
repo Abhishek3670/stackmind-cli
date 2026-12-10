@@ -12,22 +12,12 @@ preserve their intended semantics.
 
 from __future__ import annotations
 
-POLICY_VERSION = "1.0.0"
-
-# ── QA verdict channel ────────────────────────────────────────────────
-# The QA worker (gemma) is instructed by its dispatch prompt to deliver its
-# verdict into the architect's inbox; the QA contract must therefore authorize
-# that write.  Other roles have their inbox notices written by the harness
-# itself, so only QA contracts require this channel.
-QA_AGENT = "gemma"
-QA_VERDICT_CHANNEL = ".sync/inbox/claude/**"
-QA_VERDICT_PROBE_PATH = ".sync/inbox/claude/qa-verdict.md"
+POLICY_VERSION = "1.1.0"
 
 
 def qa_verdict_channel_required(agent_id: str | None) -> bool:
-    """True when the contract for this agent must authorize the QA verdict channel."""
-    return str(agent_id or "").strip().lower() == QA_AGENT
-
+    """Legacy compatibility: QA verdict files are no longer worker-owned."""
+    return False
 
 # ── Milestone identity ────────────────────────────────────────────────
 # Work orders link to their approved plan milestone by stable id
@@ -57,18 +47,6 @@ RULES: tuple[dict[str, str], ...] = (
         "rationale": (
             "Milestone coverage is validated by stable identity; lexical title "
             "similarity is only a fallback diagnostic."
-        ),
-    },
-    {
-        "id": "qa.verdict_channel",
-        "requirement": (
-            "Contracts for gemma (QA) work orders MUST authorize the QA verdict "
-            f"channel `{QA_VERDICT_CHANNEL}` in scope.allow."
-        ),
-        "rationale": (
-            "The QA dispatch prompt instructs the QA worker to deliver its verdict "
-            "to the architect inbox; an unauthorized write would fail the contract "
-            "gate mid-execution."
         ),
     },
     {
@@ -115,11 +93,12 @@ def authoring_prompt_digest() -> str:
     for index, rule_def in enumerate(RULES, start=1):
         lines.append(f"{index}. [{rule_def['id']}] {rule_def['requirement']}")
     lines.append(
-        "The deterministic contract compiler auto-injects the QA verdict channel, "
-        "missing milestone_ids, and a consolidated test_plan default (when a single "
+        "The deterministic contract compiler auto-injects missing milestone_ids "
+        "and a consolidated test_plan default (when a single "
         "QA suite is planned) after you finish; semantic decisions (budgets, "
         "deliverables, dependencies, scope) are yours and are never auto-filled."
     )
+    lines.append("QA workers return test evidence in their HarnessDecision; the supervisor owns canonical QA verdict routing.")
     return "\n".join(lines)
 
 
@@ -130,12 +109,6 @@ def repair_action(rule_id: str) -> str:
             "Set `milestone_id` on the work order to the id of the plan milestone "
             "it implements (the compiler injects it automatically when the title "
             "matches exactly one plan milestone)."
-        ),
-        "qa.verdict_channel": (
-            "Add `{\"module\": \""
-            + QA_VERDICT_CHANNEL
-            + "\"}` to the contract's scope.allow (the compiler injects this "
-            "automatically when normalizing)."
         ),
         "test.companion_coverage": (
             "Declare a `test_plan` entry mapping this deliverable to test "

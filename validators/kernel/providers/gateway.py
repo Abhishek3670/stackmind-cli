@@ -1463,7 +1463,6 @@ ARCHITECTURE_INVESTIGATION_TOOL_NAMES = (
     "web_fetch",
     "git_log",
     "git_diff",
-    "run_command",
     "run_tests",
     "run_lint",
     "verify_deliverable",
@@ -1533,6 +1532,23 @@ WORKER_QA_CORE_TOOL_NAMES = (
     "run_security_scan",
     "verify_deliverable",
 )
+QA_REVIEW_CORE_TOOL_NAMES = (
+    # Independent QA review is read-only except for the canonical verdict
+    # submission. In particular, omit shell commands and file-writing tools so
+    # a weak reviewer cannot create ad-hoc fixtures in the product workspace.
+    "read_file",
+    "list_directory",
+    "glob",
+    "query_graph",
+    "git_diff",
+    "git_changed_files",
+    "verify_diff",
+    "run_tests",
+    "run_lint",
+    "run_security_scan",
+    "verify_deliverable",
+    "submit_qa_verdict",
+)
 WORKER_GITOPS_CORE_TOOL_NAMES = (
     "read_file",
     "write_file",
@@ -1585,7 +1601,9 @@ def get_curated_tools_for_phase(
     # supply role-specific core tool sets (5-8 tools) + request_tools for on-demand discovery.
     is_local_backend = backend_id in ("ollama", "local", "local-llm")
     if is_local_backend or phase is not None:
-        if norm_role in ("gemma", "qa"):
+        if norm_role in ("gemma", "qa") and phase == "qa_review":
+            wanted = set(QA_REVIEW_CORE_TOOL_NAMES)
+        elif norm_role in ("gemma", "qa"):
             wanted = set(WORKER_QA_CORE_TOOL_NAMES)
         elif norm_role in ("local-llm", "gitops"):
             wanted = set(WORKER_GITOPS_CORE_TOOL_NAMES)
@@ -1593,7 +1611,7 @@ def get_curated_tools_for_phase(
             wanted = set(WORKER_CODE_CORE_TOOL_NAMES)
 
         curated = [t for t in all_permitted if t.name in wanted]
-        if request_tools_def and request_tools_def not in curated:
+        if phase != "qa_review" and request_tools_def and request_tools_def not in curated:
             curated.append(request_tools_def)
         return curated
 
@@ -1608,17 +1626,15 @@ DEFAULT_MAX_TOOL_OUTPUT_CHARS: int = 16_000
 DEFAULT_MAX_CONSECUTIVE_IDENTICAL_CALLS: int = 3
 DEFAULT_MAX_CONSECUTIVE_FAILURES: int = 3
 DEFAULT_MAX_TOTAL_IDENTICAL_CALLS: int = 3
-# A streaming provider must keep producing. These bounds guarantee every turn
-# reaches a terminal state even when the transport never closes: silence longer
-# than the idle timeout aborts the stream, and the turn deadline bounds streams
-# that trickle output forever.
+# A streaming provider must keep producing. The idle timeout aborts stalled
+# transports; the optional turn deadline caps total wall-clock generation time.
 DEFAULT_STREAM_IDLE_TIMEOUT: float = float(os.environ.get("PROVIDER_STREAM_IDLE_TIMEOUT", "600"))
 # Prompt prefill for a long planning prompt can legitimately take a couple of
 # minutes before the first token, but 10 minutes silently stalls recovery turns.
 DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT: float = float(
     os.environ.get("PROVIDER_STREAM_FIRST_CHUNK_TIMEOUT", "180")
 )
-DEFAULT_TURN_TIMEOUT: float = float(os.environ.get("PROVIDER_TURN_TIMEOUT", "1800"))
+DEFAULT_TURN_TIMEOUT: float = float(os.environ.get("PROVIDER_TURN_TIMEOUT", "0"))
 _STREAM_POLL_INTERVAL: float = 0.1
 
 
@@ -1680,6 +1696,7 @@ def _iter_stream_bounded(
     deadline: float | None,
     first_chunk_timeout: float | None = None,
     cancellation_token: Any | None = None,
+    rate_limit_backoff_until: Callable[[], float | None] | None = None,
     abort: Callable[[], None] | None = None,
     poll_interval: float | None = None,
 ) -> Iterator[Any]:
@@ -1727,6 +1744,15 @@ def _iter_stream_bounded(
             )
 
         limit = first_chunk_timeout if received == 0 and first_chunk_timeout else idle_timeout
+        if received == 0 and rate_limit_backoff_until is not None:
+            try:
+                backoff_until = rate_limit_backoff_until()
+                if backoff_until is not None:
+                    # Preserve the normal first-token allowance after the
+                    # deliberate five-minute provider cooldown has elapsed.
+                    limit = max(limit or 0.0, max(0.0, backoff_until - now) + (first_chunk_timeout or 0.0))
+            except Exception:
+                pass
         wait = interval
         if limit is not None and limit > 0:
             wait = min(wait, max(0.0, limit - (now - last_chunk_at)))
@@ -2645,6 +2671,7 @@ class ProviderGateway:
                     first_chunk_timeout=first_chunk_to,
                     deadline=stream_deadline,
                     cancellation_token=cancellation_token,
+                    rate_limit_backoff_until=lambda: getattr(self.adapter, "_rate_limit_backoff_until", None),
                     abort=getattr(self.adapter, "abort", None),
                 ):
                     check_cancellation(cancellation_token)
@@ -3010,10 +3037,11 @@ class ProviderGateway:
             READ_TOOLS = {"read_file", "list_directory", "glob", "grep", "read_many_files", "get_symbol"}
             is_audit_or_review = (
                 getattr(self, "is_architecture", False)
+                or getattr(self, "is_qa_review", False)
                 or any(
                     kw in str(getattr(msg, "content", "")).lower()
                     for msg in messages[:4]
-                    for kw in ("final acceptance review", "acceptance audit", "audit the actual implementation", "integration review")
+                    for kw in ("mandatory qa review", "final acceptance review", "acceptance audit", "audit the actual implementation", "integration review")
                 )
             )
             if not is_audit_or_review and len(recent_signatures) >= 4:

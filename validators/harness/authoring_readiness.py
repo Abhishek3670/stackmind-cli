@@ -23,8 +23,6 @@ import yaml
 from validators.harness.authoring_gate import AuthoringGate
 from validators.harness.authoring_policy import (
     MILESTONE_ID_FIELD,
-    QA_VERDICT_CHANNEL,
-    QA_VERDICT_PROBE_PATH,
     TEST_PLAN_FIELD,
     repair_action as policy_repair_action,
 )
@@ -1171,27 +1169,6 @@ def validate_authoring_readiness(
                     work_order_id=wo_id,
                     artifact_path=rel,
                 )
-            # The QA verdict channel must be authorized: gemma delivers its
-            # verdict to the Architect's inbox, and the dispatch prompt
-            # instructs exactly that write.  The contract compiler injects
-            # this authorization automatically; a residual failure here means
-            # the contract could not be normalized.
-            if contract is not None and not _scope_allows(contract.data, QA_VERDICT_PROBE_PATH):
-                _issue(
-                    issues,
-                    "QA_VERDICT_CHANNEL_MISSING",
-                    "scope",
-                    f"Contract '{contract.path}' does not authorize the QA verdict channel " f"'.sync/inbox/claude/**' — the QA worker is instructed to deliver its " f"verdict there and the write would be blocked",
-                    why="QA must publish its verdict to the architect channel.",
-                    actual_state=f"contract '{contract.path}' does not grant {QA_VERDICT_CHANNEL}",
-                    expected_state="contract scope.allow includes the canonical QA verdict destination",
-                    required_action=policy_repair_action("qa.verdict_channel"),
-                    canonical_rule="qa.verdict_channel",
-                    work_order_id=wo_id,
-                    artifact_path=contract.path,
-                    affected_artifacts=(contract.path,),
-                )
-
         # Contract scope must authorize the deliverable path
         if contract is not None and deliv_path:
             if not _scope_allows(contract.data, deliv_path):

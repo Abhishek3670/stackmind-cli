@@ -5,6 +5,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.22.0] - 2026-12-10
+
+### Added
+- **Delivery Recovery, Protected Verification Reserves & Coordination Envelopes**:
+  - Added staged budget allocations (`planning`, `implementation`, `verification_reserve`, `transport`) and `protected_verification_reserve` in `validators/kernel/daemon/supervisor/`, ensuring atomic lock-serialized reservations with rollback on rejected starts (`reserve_operation_turn`).
+  - Added run/session-scoped budget resolution (`_resolve_state_for_turn` in `validators/kernel/daemon/supervisor/core.py`) so unrelated workspace sessions and new `:goal` runs do not inherit exhausted budgets from other runs.
+  - Added `handoff_envelope` metadata and `AttemptLedger` accounting across `SessionManager` (`validators/kernel/daemon/manager.py`) and supervisor phases.
+- **Provider Timeouts, Rate-Limit Backoff & Supervisor-Owned QA Reviews**:
+  - Added configurable `provider_turn_timeout` (default `0` / unlimited wall-clock cap, with stream inactivity/cancellation watchdogs active) exposed via `:config provider-timeout <sec|unlimited>` and the TUI Settings panel (`cli/tui/commands.py`, `cli/tui/settings_panel.py`, `validators/kernel/settings.py`).
+  - Added cancellable 5-minute 429 rate-limit retry backoff across provider adapters (`validators/kernel/providers/adapter.py`) with stream watchdog first-chunk deadline extension (`validators/kernel/providers/gateway.py`).
+  - Separated independent read-only `qa_review` turns (`submit_qa_verdict`, `QA_REVIEW_SYSTEM_PROMPT`, `QA_REVIEW_CORE_TOOL_NAMES`) from QA test-authoring turns, retiring legacy worker `.sync/inbox/claude/**` verdict write grants (`validators/harness/authoring_compiler.py`, `authoring_policy.py`, `authoring_readiness.py`).
+- **Authoring Idempotency, Ledger Migration & Final-Review Budgeting**:
+  - Fingerprinted full work-order execution/verification metadata in `validators/kernel/daemon/authoring.py`, verified stored work-order digests before serving idempotency cache hits, added deterministic legacy batch ledger migration, and rolled back partial authoring batches cleanly.
+  - Bounded `final_review_rounds` / `max_final_review_rounds` and reset `gitops_retries` cleanly on resume (`validators/kernel/daemon/supervisor/review.py`, `validators/kernel/daemon/supervisor/gitops.py`), while cancelling stranded duplicate planning WOs and architect delegation WOs.
+
+### Fixed
+- **Secret-Path Filtering & Supervisor-Owned QA Verdict Routing**:
+  - Replaced the broad `*token*` pattern in `ContractEvaluator._is_secret_path` (`validators/kernel/contract.py`) with explicit `_SECRET_DIRECTORY_NAMES` and `_SECRET_NAME_PATTERNS` so source modules such as `calc/engine/tokens.py` and `tokenizer.py` are readable while `.sync/runtime`, `.git`, `.env`, and secret token/key files stay denied.
+  - Updated `_handle_qa_gate_pending` and `_escalate_qa_or_halt` (`validators/kernel/daemon/supervisor/execution.py`, `recovery.py`, `manager.py`) to route invalid `PASS` verdicts classified as `QAFailureClass.PRODUCT_FAILURE` to worker rework, halt deterministically on `QA_VERDICT_MISSING` / `QA_REVIEW_BUDGET_EXHAUSTED` for human intervention, and allow explicit `:resume` (`reset_transient_qa=True`) to renew QA review budgets.
+- **Role Boundaries, Loop-Guard Diagnostics & Canonical Index Counts**:
+  - Removed arbitrary `run_command` access from Architect policies (`validators/kernel/identity.py`, `permission_matrix.py`, `validators/harness/task_contract.py`), tightened repair/planning prompts with canonical work-order inventories to prevent duplicate batch cloning, and surfaced `guard_error` / `guard_tool_errors` on loop-guard stops (`validators/harness/runner/completion.py`, `staging.py`).
+  - Extracted shared `sync_work_order_index_counts` (`validators/kernel/work_order_ops.py`) across authoring, reconciliation, bootstrap, and archival so `INDEX.yaml` counts stay aligned with canonical `ACTIVE` (including `PENDING`), `COMPLETED`, `BLOCKED`, and `CANCELLED` buckets.
+  - Added `PROVIDER_STREAM_INTERRUPTED` transient classification (`attempts.py`, `models.py`), retried interrupted planning turns once (`phases.py`), and added a recheck retry for stalled `ARCHITECT_REPAIR` operations.
+- **Coordinator FIFO Contention Queue Cleanup & Recovery Diagnostics**:
+  - Added `SessionManager._prune_stale_contention_queue` (`validators/kernel/daemon/manager.py`) and invoked it across `complete_operation`, `force_clear_active_operation`, `begin_operation`, startup recovery, resume/re-attest recovery, and `cancel_session` so terminal or unowned slot entries no longer block later dispatches.
+  - Updated `_advance_recovery_decision` and `_architect_turn` (`validators/kernel/daemon/supervisor/recovery.py`) to clear stale contention state on fallback cleanup and surface `OperationContentionError` causes in `state.error` rather than masking them.
+- **TUI Error Preservation, Streaming Timeouts & Daemon Port Checks**:
+  - Stopped `AutonomousDeliveryState.add_message` (`cli/tui/state.py`) duplicate suppression at non-command `user` prompt boundaries and marked turn submission `[ERROR]` entries with `is_error=True` (`cli/tui/commands.py`) so repeated errors or replies on subsequent turns remain visible.
+  - Updated `stackmind daemon start` (`cli/daemon.py`) to fail fast with a `ClickException` when the target port is already served by another daemon, honored `client_timeout=0` in interactive TUI sessions, preserved `TREE.yaml` live operation snapshots across lookup errors, and retained queued FIFO prompts across transient failures.
+
 ## [3.21.0] - 2026-12-03
 
 ### Added

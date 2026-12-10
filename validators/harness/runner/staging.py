@@ -456,6 +456,8 @@ class _StagingMixin:
                 for node_id, reason in (stage_inputs.get('scope_skips', ()) or ())
             ],
             'guard_trip': completion.meta.get('guard_trip') if hasattr(completion, 'meta') else None,
+            'guard_error': completion.meta.get('guard_error') if hasattr(completion, 'meta') else None,
+            'guard_tool_errors': completion.meta.get('guard_tool_errors', []) if hasattr(completion, 'meta') else [],
             'decision_source': (
                 completion.meta.get('decision_source', 'model')
                 if hasattr(completion, 'meta')
@@ -533,9 +535,15 @@ class _StagingMixin:
             if gt:
                 gt_low = str(gt).lower()
                 fcode = 'NO_PROGRESS_LOOP' if ('noprogress' in gt_low or 'no progress' in gt_low) else 'LOOP_GUARD_TRIPPED'
+                guard_error = str(completion.meta.get('guard_error') or gt)
+                tool_errors = completion.meta.get('guard_tool_errors') or []
+                detail = "; ".join(str(item) for item in tool_errors if item)
+                canonical_message = f"{gt}: {guard_error}"
+                if detail:
+                    canonical_message += f"; recent tool errors: {detail}"
                 meta_out['failure'] = {
                     'failure_code': fcode,
-                    'canonical_message': str(gt),
+                    'canonical_message': canonical_message[:4000],
                     'artifact_hashes': stage_inputs.get('artifact_hashes', {}),
                 }
             elif stage_inputs.get('failure'):

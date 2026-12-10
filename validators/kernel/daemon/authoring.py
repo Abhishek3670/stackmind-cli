@@ -701,8 +701,6 @@ def build_child_contract(
         ])
     elif role_norm in ("qa", "gemma"):
         allow_rules.extend([
-            # QA verdict channel: gemma delivers verdicts to the Architect
-            {"module": ".sync/inbox/claude/**"},
             {"module": "tests/**"},
             {"module": "test/**"},
             {"module": "src/**"},
@@ -791,8 +789,6 @@ def build_child_contract(
         if other_agent == agent_id:
             continue
         # Exclude permitted protocol routing channels
-        if role_norm in ("qa", "gemma") and other_agent in ("claude", "codex", "gemini"):
-            continue
         if role_norm in ("backend", "frontend", "codex", "gemini") and other_agent in ("gemma", "claude"):
             continue
         if role_norm in ("architecture", "claude"):
@@ -1614,7 +1610,8 @@ def synthesize_child_work_orders(
             ]
             if existing_owners and not wo.get("supersedes") and not wo.get("replaces"):
                 raise PlanValidationError(
-                    f"Deliverable '{norm_dp}' for {wo_id} overlaps existing work order(s): {', '.join(sorted(set(existing_owners)))}"
+                    f"Deliverable '{norm_dp}' for {wo_id} is already owned by existing work order(s): "
+                    f"{', '.join(sorted(set(existing_owners)))}"
                 )
 
         rel_wo_path = f".sync/work-orders/ACTIVE/{wo_id}.yaml"
@@ -1796,18 +1793,8 @@ def reconcile_active_work_orders_with_plan(workspace: Path | str) -> list[str]:
                     if isinstance(ord_entry, dict) and ord_entry.get("id") == wo_id:
                         ord_entry["status"] = new_status
                         ord_entry["updated"] = ts
-                index_data["total_active"] = sum(
-                    1 for o in index_data["orders"]
-                    if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-                )
-                index_data["total_completed"] = sum(
-                    1 for o in index_data["orders"]
-                    if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-                )
-                index_data["total_blocked"] = sum(
-                    1 for o in index_data["orders"]
-                    if isinstance(o, dict) and str(o.get("status", "")).upper() == "BLOCKED"
-                )
+                from validators.kernel.work_order_ops import sync_work_order_index_counts
+                sync_work_order_index_counts(ws, index_data)
                 durable_write_yaml(index_path, index_data)
         except Exception:
             pass

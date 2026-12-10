@@ -840,6 +840,7 @@ def classify_supervisor_outcome(
                 "TRANSIENT_PROVIDER_FAILURE",
                 "DISPATCH_TIMEOUT",
                 "PROVIDER_NO_OUTPUT",
+                "PROVIDER_STREAM_INTERRUPTED",
                 "PROVIDER_TIMEOUT",
                 "PROVIDER_RATE_LIMITED",
                 "PROVIDER_UNAVAILABLE",

@@ -148,16 +148,15 @@ class TestRepairTurnTaskDiscovery:
 # ─── The clean_tui_test failure, end to end ───────────────────────────
 
 class TestCleanTuiTestRegression:
-    def test_raw_authored_set_fails_with_actionable_diagnostics(self, tmp_path: Path) -> None:
+    def test_raw_authored_set_is_not_blocked_by_legacy_qa_verdict_channel(self, tmp_path: Path) -> None:
         build_clean_tui_test_artifacts(tmp_path)
         refs = load_plan_milestones(tmp_path)
 
         result = validate_authoring_readiness(tmp_path, expected_milestones=refs)
 
-        assert not result.ready
+        assert result.ready, [i.message for i in result.issues]
         codes = result.issue_codes()
-        assert "QA_VERDICT_CHANNEL_MISSING" in codes
-        assert [i.code for i in result.issues].count("TEST_COVERAGE_UNPLANNED") == 2
+        assert "QA_VERDICT_CHANNEL_MISSING" not in codes
         # The matcher fix means the annotated milestone now matches by title…
         assert "MILESTONE_UNCOVERED" not in codes
         # …and every diagnostic is actionable without inferring anything.
@@ -180,7 +179,7 @@ class TestCleanTuiTestRegression:
         contract004 = yaml.safe_load(
             (tmp_path / ".sync/contracts/WO-004.yaml").read_text(encoding="utf-8")
         )
-        assert {"module": ".sync/inbox/claude/**"} in contract004["scope"]["allow"]
+        assert not any(".sync/inbox/claude/" in str(rule) for rule in contract004["scope"]["allow"])
 
         # 2. The consolidated QA suite is declared explicitly (what the
         #    repair turn would produce under the explicit-test-plan policy).
@@ -231,12 +230,12 @@ class TestCleanTuiTestRegression:
 
         result = supervisor._run_readiness_gate(state, tmp_path)
         assert result.ready, [i.message for i in result.issues]
-        # The compiler normalized the authored set on disk: QA channel injected
-        # and provenance recorded (a second compile pass is a no-op).
+        # The compiler normalized the authored set and recorded provenance
+        # without granting QA an inbox verdict write path.
         contract004 = yaml.safe_load(
             (tmp_path / ".sync/contracts/WO-004.yaml").read_text(encoding="utf-8")
         )
-        assert {"module": ".sync/inbox/claude/**"} in contract004["scope"]["allow"]
+        assert not any(".sync/inbox/claude/" in str(rule) for rule in contract004["scope"]["allow"])
         assert contract004["normalized_by"].startswith("authoring-compiler/")
         assert compile_authoring_artifacts(tmp_path, load_plan_milestones(tmp_path)).normalized_paths == ()
 
@@ -321,15 +320,6 @@ class TestRepairPromptAccuracy:
         supervisor, state = self._supervisor_and_state(tmp_path)
         state.readiness_issues = [
             {
-                "code": "QA_VERDICT_CHANNEL_MISSING",
-                "category": "scope",
-                "message": "Contract '.sync/contracts/WO-004.yaml' does not authorize the QA verdict channel",
-                "work_order_id": "WO-004",
-                "artifact_path": ".sync/contracts/WO-004.yaml",
-                "required_action": "Add the canonical QA verdict permission.",
-                "affected_artifacts": [".sync/contracts/WO-004.yaml"],
-            },
-            {
                 "code": "MILESTONE_UNCOVERED",
                 "category": "coverage",
                 "message": "Expected implementation milestone 'Frontend Scaffolding' has no authored work order",
@@ -341,9 +331,8 @@ class TestRepairPromptAccuracy:
 
         prompt = supervisor._authoring_repair_prompt(state)
 
-        assert "required_action: Add the canonical QA verdict permission." in prompt
         assert "required_action: Set milestone_id on the work order." in prompt
-        assert ".sync/contracts/WO-004.yaml" in prompt
+        assert ".sync/contracts/WO-004.yaml" not in prompt
         # The old contradiction — "affected: (none)" alongside demanded fixes — is gone.
         assert "(none)" not in prompt
         assert "Correct ONLY the affected governed artifacts" not in prompt

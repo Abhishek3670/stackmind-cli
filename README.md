@@ -2,7 +2,7 @@
 
 Compiler-backed multi-agent engineering runtime — governed CLI, local JSON-RPC daemon, and deterministic knowledge compiler. One engine repo, many project instances via `.sync/`.
 
-> **Version:** `3.21.0` · Python `>=3.10` · License MIT · See [`STACKMIND-CLI.md`](docs/governance/STACKMIND-CLI.md), [`docs/STACKMIND_ARCHITECTURE.md`](docs/architectures/STACKMIND_ARCHITECTURE.md), [`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md)
+> **Version:** `3.22.0` · Python `>=3.10` · License MIT · See [`STACKMIND-CLI.md`](docs/governance/STACKMIND-CLI.md), [`docs/STACKMIND_ARCHITECTURE.md`](docs/architectures/STACKMIND_ARCHITECTURE.md), [`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md)
 
 ## Install
 
@@ -149,6 +149,7 @@ The TUI (`cli/tui/`) is a control surface over daemon+supervisor — `:goal`, `:
 - **Safe Scratch Isolation & Fail-Loudly Stubs**: Eliminated live `node_modules` directory junctions via Python `>=3.10` `safe_rmtree` / `safe_temp_dir` (`validators/kernel/workspace.py`), raised default sandbox memory caps to `4096` MB (`validators/harness/sandbox.py`), made unimplemented `browser_*` stubs raise `NotImplementedError`, and removed synthesized `FINAL_REVIEW` passes.
 - **Timeout Semantics & Bounded Change-Aware Auto-Resume**: Turn timeouts stamp `BLOCKED_TIMEOUT` (escalating via contract amendment or task split rather than cancelling downstream edges), repair WOs targeting `COMPLETED` files survive reconciliation, and `BLOCKED` auto-resume preserves failure counters while checking normalized mtime-independent workspace fingerprints (`_compute_resume_fingerprint`).
 - **Strict Runtime & Final Acceptance Gates (`STACKMIND_STRICT_GATES_MODE`)**: Deterministic runtime checks in `validators/harness/strict_runtime_gate.py` (`shadow` mode default, `enforce` to block) validate `node_modules` package manifests, undeclared JS/TS imports, HTML/JS local asset references, loopback HTTP `/api/health` boot probes, explicit command `returncode == 0` integration evidence, and final-review `NO_TEST_EVIDENCE` rejection for code deliverables.
+- **Staged Delivery Recovery, Verification Reserve & Coordinator Hardening**: Staged turn budget reserves (`protected_verification_reserve`) with atomic lock-serialized reservation and session/run-scoped turn budget lookup (`_resolve_state_for_turn`), `handoff_envelope` + `AttemptLedger` accounting, supervisor-owned QA verdict routing (`submit_qa_verdict` + rework dispatch for contradictory `PASS` verdicts), precise secret-path filtering (`_is_secret_path`) that avoids false-positive blocks on source filenames containing `token`, and FIFO `contention_queue` pruning when slot owners complete or clear.
 
 ## Docs
 
@@ -160,6 +161,6 @@ The TUI (`cli/tui/`) is a control surface over daemon+supervisor — `:goal`, `:
 
 ## Versioning
 
-- Package/release: `VERSION` / `pyproject.toml` / `cli/__init__.py` — currently `3.21.0`
+- Package/release: `VERSION` / `pyproject.toml` / `cli/__init__.py` — currently `3.22.0`
 - Runtime protocol: `.sync/RUNTIME_VERSION` — currently `3.1.0` (separate from package version)
 - `stackmind migrate --check` / `stackmind graph versions` to inspect

@@ -14,7 +14,7 @@ from typing import Any
 
 import yaml
 
-from validators.kernel.work_order_ops import scan_canonical_work_orders
+from validators.kernel.work_order_ops import scan_canonical_work_orders, sync_work_order_index_counts
 
 logger = logging.getLogger("stackmind.supervisor")
 
@@ -473,15 +473,7 @@ def archive_completed_work_orders(
                     o["status"] = "COMPLETED"
                     o["file"] = f"work-orders/COMPLETED/{o.get('id')}.yaml"
                     o["updated"] = now_iso
-            index_data["total_active"] = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-            )
-            index_data["total_completed"] = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-            )
-            index_data["total_blocked"] = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "BLOCKED"
-            )
+            sync_work_order_index_counts(ws, index_data)
             index_data["last_updated"] = now_iso
             durable_write_yaml(index_file, index_data)
         except Exception:
@@ -608,15 +600,7 @@ def archive_blocked_work_orders(
                     o["status"] = archived_status_map.get(o.get("id"), "BLOCKED")
                     o["file"] = f"work-orders/BLOCKED/{o.get('id')}.yaml"
                     o["updated"] = now_iso
-            index_data["total_active"] = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-            )
-            index_data["total_completed"] = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-            )
-            index_data["total_blocked"] = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "BLOCKED"
-            )
+            sync_work_order_index_counts(ws, index_data)
             index_data["last_updated"] = now_iso
             durable_write_yaml(index_file, index_data)
         except Exception:

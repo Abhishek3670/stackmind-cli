@@ -253,6 +253,14 @@ def render_stackmind_settings_str(
         Text("Governance response timeout threshold", style="dim #94a3b8"),
     )
 
+    provider_to = int(getattr(settings, "provider_turn_timeout", 0) or 0)
+    provider_to_str = f"[{provider_to}s]" if provider_to > 0 else "[UNLIMITED]"
+    table.add_row(
+        Text("Provider Turn Deadline", style="bold white"),
+        Text(provider_to_str, style="bold #f59e0b" if provider_to else "dim #94a3b8"),
+        Text("Set with :config provider-timeout <seconds|unlimited>", style="dim #94a3b8"),
+    )
+
     # 3. Decision Engine
     laya_m = getattr(settings, "laya_mode", "active").upper()
     table.add_row(

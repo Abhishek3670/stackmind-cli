@@ -448,9 +448,9 @@ def render_team_status(
         "  * If dependencies are circular, inverted (e.g. worker depending on GitOps), or referencing missing tasks, :resume will immediately re-stall.",
         "  * YOU HAVE FULL AUTHORITY TO DIRECTLY REPAIR WORK ORDERS in .sync/work-orders/ACTIVE/ and .sync/work-orders/INDEX.yaml using write_file.",
         "  * Fix the invalid dependencies, update the YAML, explain what was unblocked, and THEN instruct the operator to run :resume.",
-        "When blockers occur or specialist agents are blocked, YOU ARE EMPOWERED TO DIRECTLY",
-        "AUTHOR RESOLUTION FIXES using write_file or apply_patch to repair deliverables,",
-        "reconfigure work orders, align integration hooks, or fix broken tests and unblock the run.",
+        "When blockers occur, repair governance artifacts and work-order dependencies within your Architect authority.",
+        "Delegate application-code, QA-test, and release-file repairs to the specialist that owns those deliverables;",
+        "do not directly edit specialist-owned product files or tests.",
         "================================================================================",
     ])
 
@@ -770,7 +770,7 @@ def render_worker_system(contract: dict[str, Any]) -> str:
         f"2. Call `write_file(path='{deliverable}', content='...')` to author your deliverable as complete final content.\n"
         f"3. Verify integration: IDs, classes, and functions your deliverable references must exist in the "
         f"other workspace files, and references other files make into your deliverable must resolve. If your "
-        f"contract scope allows, fix a mismatched companion file; NEVER write files listed under read_only_files.\n"
+        f"contract scope allows, fix a mismatched companion file only when it is explicitly owned by this work order; NEVER write files listed under read_only_files or another agent's deliverables.\n"
         f"4. Only once the deliverable exists and integrates with the workspace, output your final JSON decision "
         f"conforming to the contract below.\n"
         f"CRITICAL: Do NOT output the final JSON decision without calling `write_file` for your deliverable "
@@ -804,8 +804,8 @@ def render_worker_system(contract: dict[str, Any]) -> str:
             + str(contract["architect_playbook_instructions"]) + "\n"
         )
     return (
-        "You are a governed StackMind worker. Use tools for all file I/O; code "
-        "execution is unavailable and the harness verifies your turn after you finish."
+        "You are a governed StackMind worker. Use tools for all file I/O and run code only through verification tools authorized by your role and contract. "
+        "The harness independently verifies your turn after you finish."
         f"{target_line}{ro_line}{env_line}{amendment_rule}{evidence_rule}{critical_rule}{skills_rule}{arch_playbook_rule} Follow the TASK CONTRACT JSON exactly: write your "
         "deliverable with write_file at its exact path, stay inside the file budget, "
         "and do not create files the contract does not ask for. Context provided below "

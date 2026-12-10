@@ -636,6 +636,7 @@ def get_help_str() -> str:
         "  :roles            Interactive Agent Roles & Execution Backend bindings panel (preferred)\n"
         "  :rebind [r] [b]   [DEPRECATED] Rebind agent role to backend (use :roles instead)\n"
         "  :config           StackMind system settings, execution profiles, governance & policies\n"
+        "  :config provider-timeout <sec|unlimited> Set provider wall-clock turn deadline (default: unlimited)\n"
         "  :provider         Configure cloud and local LLM providers, API keys & endpoints (alias: :providers)\n"
         "  :providers        Alias for :provider\n"
         "  :wo               Display Work Orders table and progress\n"
@@ -2556,6 +2557,41 @@ def dispatch_delivery_command(
                         output_str = f"[SUCCESS] Client turn timeout set to {t_val}s."
                     else:
                         output_str = f"Current client turn timeout: {getattr(settings_obj, 'client_timeout', 0)}s"
+                elif scmd in ("provider-timeout", "provider-turn-timeout", "turn-deadline"):
+                    if len(parts) >= 2:
+                        raw_timeout = parts[1].lower()
+                        if raw_timeout in {"unlimited", "off", "none", "0"}:
+                            t_val = 0
+                        elif raw_timeout.isdigit():
+                            t_val = int(raw_timeout)
+                        else:
+                            t_val = -1
+                        if t_val < 0:
+                            output_str = "[ERROR] Use :config provider-timeout <seconds|unlimited>. Seconds must be a non-negative integer."
+                        else:
+                            settings_obj.provider_turn_timeout = t_val
+                            save_settings(settings_obj, ws)
+                            state.provider_turn_timeout = t_val
+                            if client and hasattr(client, "settings_update"):
+                                try:
+                                    client.settings_update(
+                                        settings_obj.to_dict(),
+                                        workspace=str(ws) if ws else None,
+                                    )
+                                except Exception:
+                                    pass
+                            output_str = (
+                                "[SUCCESS] Provider turn deadline set to unlimited. Stream inactivity/cancellation safeguards remain active."
+                                if t_val == 0
+                                else f"[SUCCESS] Provider turn deadline set to {t_val}s."
+                            )
+                    else:
+                        t_val = int(getattr(settings_obj, "provider_turn_timeout", 0) or 0)
+                        output_str = (
+                            "Current provider turn deadline: unlimited (stream inactivity watchdog remains active)"
+                            if t_val == 0
+                            else f"Current provider turn deadline: {t_val}s"
+                        )
                 elif scmd in ("stream-idle-timeout", "stream_idle_timeout", "stream-timeout", "stream_timeout", "idle-timeout"):
                     if len(parts) >= 2 and parts[1].isdigit():
                         s_val = int(parts[1])

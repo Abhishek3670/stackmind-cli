@@ -2647,14 +2647,8 @@ class ToolGateway:
         if not found:
             return
         if status is not None:
-            index_data["total_active"] = sum(
-                1 for o in orders
-                if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-            )
-            index_data["total_completed"] = sum(
-                1 for o in orders
-                if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-            )
+            from .work_order_ops import sync_work_order_index_counts
+            sync_work_order_index_counts(root, index_data)
             index_data["last_updated"] = wo_data.get("updated")
         from validators.kernel.io import durable_write_yaml
         durable_write_yaml(index_file, index_data)

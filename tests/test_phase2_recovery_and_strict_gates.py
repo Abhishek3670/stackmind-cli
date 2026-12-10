@@ -1479,6 +1479,9 @@ def test_sandbox_utf8_subprocess_capture_and_qa_prompt(tmp_path: Path):
     prompt = sup._qa_review_prompt(state, ws, "WO-008")
     assert "exit codes" in prompt
     assert "target implementation/CLI source" in prompt
+    assert "submit_qa_verdict" in prompt
+    assert "Alternatively" not in prompt
+    assert "write_file" not in prompt
 
 
 def test_harness_empty_diff_no_progress_preserves_scope_verified(tmp_path: Path):

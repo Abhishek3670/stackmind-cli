@@ -653,6 +653,16 @@ class _RecoveryMixin:
         if require_recorded_blocker and not ev and not f_code and not reason:
             return False, f"No matching blocker reason or failure code for {wo_key}"
 
+        if str(f_code or "").upper() in {
+            "QA_VERDICT_MISSING",
+            "QA_REVIEW_BUDGET_EXHAUSTED",
+            "QA_DISPATCH_FAILED",
+        }:
+            return False, (
+                f"Deterministic policy halt for {wo_key} ({f_code}): QA could not provide "
+                "valid verification evidence; human intervention is required"
+            )
+
         f_class = classify_failure(f_code)
         if f_class in (FailureClass.HUMAN_APPROVAL_WAIT, FailureClass.BUDGET_EXHAUSTED):
             return (
@@ -921,6 +931,7 @@ class _RecoveryMixin:
             if self._has_live_turn_thread():
                 return AdvanceResult.WAITING_FOR_OPERATION
             # Clean contention fallback: clear session active_operation and retry once before failing
+            fallback_err: str | None = getattr(state, "last_dispatch_error", None)
             try:
                 if hasattr(self.manager, "force_clear_active_operation"):
                     self.manager.force_clear_active_operation(
@@ -940,13 +951,27 @@ class _RecoveryMixin:
                             if hasattr(self.manager, "_active"):
                                 self.manager._active.pop(act_op, None)
                             sess["active_operation"] = None
+                        sess["contention_queue"] = []
+                        sess.pop("contention_state", None)
                 new_op = self._dispatch_recovery_decision(state, ws, str(wo_id), None)
                 if new_op is not None:
                     state.recovery_decision_operation_id = new_op.get("operation_id")
                     return AdvanceResult.WAITING_FOR_OPERATION
-            except Exception:
-                pass
-        state.error = "Recovery decision operation was lost and could not be re-dispatched"
+                fallback_err = getattr(state, "last_dispatch_error", None) or fallback_err
+            except Exception as exc:
+                fallback_err = f"{type(exc).__name__}: {exc}"
+                state.last_dispatch_error = fallback_err
+            detail = getattr(state, "last_dispatch_error", None) or fallback_err
+        else:
+            detail = getattr(state, "last_dispatch_error", None)
+        if detail and "OperationContentionError" in str(detail):
+            state.error = (
+                f"Recovery decision for {wo_id} could not be dispatched due to session contention: {detail}"
+            )
+        elif detail:
+            state.error = f"Recovery decision operation was lost and could not be re-dispatched ({detail})"
+        else:
+            state.error = "Recovery decision operation was lost and could not be re-dispatched"
         self._transition(state, Phase.BLOCKED)
         return AdvanceResult.BLOCKED
 
@@ -1183,6 +1208,8 @@ class _RecoveryMixin:
             pass
 
         dag_tree_block = ""
+        existing_work_order_block = ""
+        allocated_repair_wo_id = ""
         try:
             from validators.kernel.work_order_ops import WorkOrderGraph
 
@@ -1190,6 +1217,35 @@ class _RecoveryMixin:
             dag_tree = graph.to_ascii_tree()
             if dag_tree:
                 dag_tree_block = f"{dag_tree}\n\n"
+        except Exception:
+            pass
+
+        # Give the repair turn a compact inventory and one safe ID for the
+        # exceptional case where a plan milestone is genuinely uncovered.
+        # Without this, weak models tend to clone the whole batch under new IDs.
+        try:
+            ws = Path(state.workspace)
+            from ..authoring import get_next_work_order_int
+            from validators.kernel.work_order_ops import scan_canonical_work_orders
+
+            allocated_repair_wo_id = f"WO-{get_next_work_order_int(ws):03d}"
+            inventory: list[str] = []
+            registry = scan_canonical_work_orders(ws)
+            for wo_id, ref in sorted(registry.records.items()):
+                data = ref.data
+                deliverable = data.get("deliverable")
+                deliverable_path = deliverable.get("path") if isinstance(deliverable, dict) else "(unset)"
+                inventory.append(
+                    f"- {wo_id} [{ref.bucket}]: {data.get('title', '(untitled)')}"
+                    f"; milestone={data.get('milestone_id') or '(unset)'}"
+                    f"; deliverable={deliverable_path or '(unset)'}"
+                )
+            if inventory:
+                existing_work_order_block = (
+                    "Current canonical work-order inventory across all buckets (do not clone ACTIVE or COMPLETED orders):\n"
+                    + "\n".join(inventory[:40])
+                    + "\n\n"
+                )
         except Exception:
             pass
 
@@ -1240,6 +1296,7 @@ class _RecoveryMixin:
             f"{collision_directive}"
             f"{ownership_directive}"
             f"{milestone_table_block}"
+            f"{existing_work_order_block}"
             f"{dag_tree_block}"
             f"Readiness diagnostics (bounded):\n{issue_lines or '- (operation-level failure; no artifact diagnostics)'}\n\n"
             f"{affected_intro}\n{affected_lines}\n\n"
@@ -1277,7 +1334,8 @@ class _RecoveryMixin:
             f"4. Every code deliverable must declare a `test_plan` mapping it to test "
             f"artifact(s) (e.g. tests/test_<stem>.py, or a consolidated suite listing "
             f"the sources it covers).\n"
-            f"5. Return your final completion verdict as a JSON object directly in your response text (e.g. {{\"status\": \"completed\", \"modified_files\": [...]}}). Do not call write_file to save the decision."
+            f"5. MINIMAL REPAIR ONLY: Do not re-author the batch, duplicate a milestone, or create a new work order to resolve a file-ownership overlap. Amend only the exact affected ACTIVE work orders/contracts named above; preserve every unaffected order. For a genuinely uncovered approved milestone, create exactly one work order and contract using ID {allocated_repair_wo_id or 'the next globally unused WO-NNN ID'}, and verify no existing ACTIVE or terminal order already covers that milestone.\n"
+            f"6. Return your final completion verdict as a JSON object directly in your response text (e.g. {{\"status\": \"completed\", \"modified_files\": [...]}}). Do not call write_file to save the decision."
         )
 
     def _architect_turn(
@@ -1343,6 +1401,8 @@ class _RecoveryMixin:
                             if hasattr(self.manager, "_active"):
                                 self.manager._active.pop(act_op, None)
                             sess["active_operation"] = None
+                        sess["contention_queue"] = []
+                        sess.pop("contention_state", None)
                 return self.manager.start_turn(
                     state.session_id,
                     prompt,
@@ -1625,13 +1685,13 @@ class _RecoveryMixin:
             f".sync/decisions/recovery/{wo_id}.decision.json conforming to "
             "schemas/recovery-decision.schema.json (fields: work_order, action, reason, plus "
             "failure_code/transient/replacement_work_orders/contract_revision as applicable).\n"
-            "2. Permitted actions: architect_fix (RECOMMENDED for defects, failing deliverables, broken tests, OR when the deliverable is already complete/verified on disk and needs to be marked COMPLETED without re-running workers — the Architect resolves it in the follow-up repair turn by authoring governed artifacts only (work orders, contract amendments, acceptance criteria, decisions); the Architect can NOT write application source or test files, so code defects are fixed by re-dispatching the owning worker), "
+            "2. Permitted actions: architect_fix (for structural defects or to prepare a work order for its owning worker to retry; the Architect resolves it in the follow-up repair turn by authoring governed artifacts only (work orders, contract amendments, acceptance criteria, decisions), and cannot write application source or test files), "
             f"retry_unchanged (ONLY for transient failures with an unchanged contract), "
             f"amend_contract (set contract_revision to {current_rev + 1} or higher; current revision is {current_rev}; the amended contract is authored in the follow-up repair turn), "
             "split_work_order (list replacement_work_orders child IDs), create_dependency_work_order (list new prerequisite WO IDs), "
             "cancel_work_order (cancel invalid or orphaned work order), escalate_human, "
-            "terminal_block (CRITICAL: Permanently ABORTS and halts the entire project run into a fatal BLOCKED state; NEVER use when a work order is already completed, satisfied, or needs no more work — if the work is already done or only needs status/bookkeeping updates, use architect_fix instead).\n"
-            "If the deliverable already exists, is complete, or was already verified on disk, choose 'architect_fix' so you can mark the work order as COMPLETED in the repair turn without re-running workers! Do NOT choose 'terminal_block'.\n"
+            "terminal_block (CRITICAL: Permanently aborts the run; use only when the goal or work order is irrecoverably invalid, never for missing QA evidence, provider failures, or ordinary repair work).\n"
+            "Never mark a work order COMPLETED or claim that QA passed. Keep it ACTIVE until the supervisor validates current deliverable evidence, required QA, and dependencies. If QA cannot produce a valid verdict, escalate for human intervention; do not treat that as an application-code defect.\n"
             "3. Budget, scope, and schema failures must NOT use retry_unchanged.\n"
             "4. Declare the decision file path in modified_files and return the final "
             "HarnessDecision JSON with status 'completed'."

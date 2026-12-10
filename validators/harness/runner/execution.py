@@ -49,6 +49,7 @@ class _ExecutionMixin:
         is_authoring: bool = False,
         is_delivery_status: bool = False,
         is_final_review: bool = False,
+        is_qa_review: bool = False,
         final_review_path: str | None = None,
         session_history: Sequence[dict[str, str]] | None = None,
     ) -> HarnessRunResult:
@@ -80,7 +81,11 @@ class _ExecutionMixin:
                 m_tf = re.search(r"Target files?:\s*\n?\s*[-*]?\s*([a-zA-Z0-9_./\\-]+)", prompt)
                 deliv_path = m_tf.group(1).strip() if m_tf else None
                 task = HarnessTask(
-                    kind='delivery_status' if is_delivery_status else 'adhoc',
+                    kind=(
+                        'validation' if is_qa_review
+                        else 'delivery_status' if is_delivery_status
+                        else 'adhoc'
+                    ),
                     is_delivery_status=is_delivery_status,
                     identifier=operation_id or 'adhoc',
                     path=adhoc_file,
@@ -88,13 +93,14 @@ class _ExecutionMixin:
                     body=prompt.strip() or 'User Prompt',
                     query=prompt.strip() or 'User Prompt',
                     is_authoring=False,
-                    work_order_type=None,
+                    work_order_type='VALIDATION' if is_qa_review else None,
                     deliverable_type='code' if deliv_path else None,
                     deliverable_path=deliv_path,
+                    is_qa_review=is_qa_review,
                 )
             else:
                 task = self.discover_next_task(tree_data, work_order_id=work_order_id)
-                if task is not None and is_authoring:
+                if task is not None and (is_authoring or is_qa_review):
                     task = HarnessTask(
                         kind=task.kind,
                         identifier=task.identifier,
@@ -108,6 +114,7 @@ class _ExecutionMixin:
                         work_order_type=task.work_order_type,
                         deliverable_type=task.deliverable_type,
                         deliverable_paths=(),
+                        is_qa_review=is_qa_review,
                     )
             if task is None and is_authoring and prompt and prompt.strip():
                 authoring_id = work_order_id or "WO-000"

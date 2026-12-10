@@ -615,15 +615,8 @@ def synthesize_bootstrap_planning(
     if not found:
         index_data["orders"].append(target_entry)
 
-    index_data["total_active"] = sum(
-        1 for o in index_data["orders"] if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-    )
-    index_data["total_completed"] = sum(
-        1 for o in index_data["orders"] if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-    )
-    index_data["total_blocked"] = sum(
-        1 for o in index_data["orders"] if isinstance(o, dict) and str(o.get("status", "")).upper() == "BLOCKED"
-    )
+    from validators.kernel.work_order_ops import sync_work_order_index_counts
+    sync_work_order_index_counts(ws, index_data)
     index_path.parent.mkdir(parents=True, exist_ok=True)
     from validators.kernel.io import durable_write_yaml
     durable_write_yaml(index_path, index_data)
@@ -803,6 +796,7 @@ class SessionManager:
                         r["completed_at"] = _now()
                         break
                 session["active_operation"] = None
+            self._prune_stale_contention_queue(session)
             records = {
                 r["operation_id"]: r
                 for r in session.get("journal", [])
@@ -1030,7 +1024,14 @@ class SessionManager:
                 provider_adapter = GeminiAdapter(base_url=base_url, api_key=api_key, model=m, default_timeout=float(t_val) if t_val else None)
 
             exec_prof = getattr(app_settings, 'execution_profile', 'medium') if app_settings else 'medium'
-            return AgentRunner(Path(workspace), agent, backend=backend, provider_adapter=provider_adapter, execution_profile=exec_prof)
+            return AgentRunner(
+                Path(workspace),
+                agent,
+                backend=backend,
+                provider_adapter=provider_adapter,
+                execution_profile=exec_prof,
+                turn_timeout=(float(app_settings.provider_turn_timeout) if app_settings else None),
+            )
         return AgentRunner(Path(workspace), agent, execution_profile='medium')
 
     def get_settings(self, workspace: str | None = None) -> dict[str, Any]:
@@ -1878,9 +1879,22 @@ class SessionManager:
         ws: Path,
         *,
         preserve_counters: bool = False,
+        reset_transient_qa: bool = False,
     ) -> Any:
         """Reset failed/blocked run state, unblock work orders on disk, and invalidate stale operations."""
         from .supervisor import Phase
+
+        qa_retry_scopes = []
+        if reset_transient_qa and not preserve_counters:
+            completed = set(getattr(state, "completed_wo_ids", []) or [])
+            for wo_id, blocker in (getattr(state, "worker_blockers", {}) or {}).items():
+                if wo_id in completed or not isinstance(blocker, dict):
+                    continue
+                if str(blocker.get("failure_code") or "").upper() in {
+                    "QA_VERDICT_MISSING",
+                    "QA_REVIEW_BUDGET_EXHAUSTED",
+                }:
+                    qa_retry_scopes.append(str(wo_id))
 
         state.contention_count = 0
         state.batch_operation_id = None
@@ -1927,6 +1941,19 @@ class SessionManager:
             if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
                 for k in ("FINAL_REVIEW", "final_review", "GITOPS", "gitops"):
                     state.budget_usage.pop(k, None)
+        for wo_id in qa_retry_scopes:
+            from .supervisor.attempts import BudgetKey, renew_budget
+
+            renew_budget(
+                state,
+                BudgetKey.QA_REVIEW,
+                wo_id,
+                reason="explicit resume after QA review failed without a valid verdict",
+                renewal_kind="human_resume",
+                allow_unchanged_input=True,
+            )
+            state.qa_feedback_packets.pop(wo_id, None)
+            state.qa_review_operations.pop(wo_id, None)
         if session.get("state") != "COMPLETED":
             session["state"] = "RUNNING"
             session["updated_at"] = _now()
@@ -1997,6 +2024,8 @@ class SessionManager:
                 t = self._turn_threads.get(active_op_id)
                 if t is None or not t.is_alive():
                     session["active_operation"] = None
+        if not session.get("active_operation"):
+            self._prune_stale_contention_queue(session)
 
         # Clean up any stale active duplicates for work orders that are already completed
         # and populate state.completed_wo_ids from disk before unblocking in-flight work orders
@@ -2318,6 +2347,8 @@ class SessionManager:
                 t = self._turn_threads.get(active_op_id)
                 if t is None or not t.is_alive():
                     session["active_operation"] = None
+        if not session.get("active_operation"):
+            self._prune_stale_contention_queue(session)
 
         # Only clear phase operation ID if it is dead or ignored, never if actively running
         for attr in (
@@ -2443,7 +2474,9 @@ class SessionManager:
             if registry_conflicts:
                 self._cleanup_orphaned_operations(state, session)
             elif state.phase != Phase.COMPLETE:
-                target_phase = self._prepare_run_for_resume(state, session, ws)
+                target_phase = self._prepare_run_for_resume(
+                    state, session, ws, reset_transient_qa=True
+                )
             else:
                 self._cleanup_orphaned_operations(state, session)
 
@@ -2628,6 +2661,7 @@ class SessionManager:
                                 status="CANCELLED" if is_cancel_req else "FAILED",
                             )
                         session["active_operation"] = None
+                        self._prune_stale_contention_queue(session, cleared_op_id=active_op_id)
                     else:
                         slot_owner = active_rec or {}
                         owner_wo = slot_owner.get("work_order_id")
@@ -2663,6 +2697,8 @@ class SessionManager:
                             f"session already has an active operation (owner={active_op_id}, queue_pos={existing_pos})"
                         )
 
+            if parent_operation_id is None:
+                self._prune_stale_contention_queue(session)
             queue = session.setdefault("contention_queue", [])
             req_role = self._canonical_role(
                 role or agent_id or (session.get("agent") if parent_operation_id is None else "backend")
@@ -2870,6 +2906,49 @@ class SessionManager:
                 if rec.get("operation_id") == active_id:
                     return dict(rec)
             return {"operation_id": active_id}
+
+    def _prune_stale_contention_queue(
+        self,
+        session: dict[str, Any],
+        *,
+        cleared_op_id: str | None = None,
+        clear_all: bool = False,
+    ) -> int:
+        """Drop stale contention_queue entries whose slot owner is no longer active."""
+        queue = session.get("contention_queue")
+        if not isinstance(queue, list) or not queue:
+            if not session.get("active_operation"):
+                session.pop("contention_state", None)
+            return 0
+        if clear_all:
+            removed = len(queue)
+            session["contention_queue"] = []
+            session.pop("contention_state", None)
+            return removed
+
+        active_op_id = session.get("active_operation")
+        terminal_ops = {
+            r.get("operation_id")
+            for r in session.get("journal", [])
+            if isinstance(r, dict) and r.get("status") in _OPERATION_TERMINAL
+        }
+        kept = [
+            entry
+            for entry in queue
+            if isinstance(entry, dict)
+            and (owner_id := entry.get("slot_owner_operation_id"))
+            and owner_id != cleared_op_id
+            and owner_id not in terminal_ops
+            and owner_id == active_op_id
+        ]
+        removed = len(queue) - len(kept)
+        if removed:
+            session["contention_queue"] = kept
+            if not kept:
+                session.pop("contention_state", None)
+        elif not active_op_id and not kept:
+            session.pop("contention_state", None)
+        return removed
 
     def get_contention_queue(self, session_id: str) -> list[dict[str, Any]]:
         """Return a snapshot of queued contenders waiting on the session slot in FIFO order."""
@@ -3127,6 +3206,8 @@ class SessionManager:
                                 self._active.pop(parent_id, None)
                                 if session.get("active_operation") == parent_id:
                                     session["active_operation"] = None
+                                    session.pop("contention_state", None)
+                                self._prune_stale_contention_queue(session, cleared_op_id=parent_id)
                                 parent_event = "operation.failed" if parent_status == "FAILED" else "operation.completed"
                                 self.events.publish(
                                     parent_event,
@@ -3152,6 +3233,7 @@ class SessionManager:
             if session.get("active_operation") == target_op_id:
                 session["active_operation"] = None
                 session.pop("contention_state", None)
+            self._prune_stale_contention_queue(session, cleared_op_id=target_op_id)
             if isinstance(record.get("handoff_envelope"), dict):
                 record["handoff_envelope"]["progress_timestamp"] = _now()
                 if isinstance(record.get("result"), dict):
@@ -3204,6 +3286,8 @@ class SessionManager:
                 return None
             active_op_id = session.get("active_operation")
             if not active_op_id:
+                if self._prune_stale_contention_queue(session, clear_all=True):
+                    self._save()
                 return None
             cancel = self._active.pop(active_op_id, None)
             if cancel:
@@ -3221,6 +3305,7 @@ class SessionManager:
                     status=status,
                 )
             session["active_operation"] = None
+            self._prune_stale_contention_queue(session, clear_all=True)
             self._save()
             return active_rec
 
@@ -3239,6 +3324,8 @@ class SessionManager:
                         session["active_operation"] = None
                 except KeyError:
                     session["active_operation"] = None
+                self._prune_stale_contention_queue(session, clear_all=True)
+                self._save()
                 return self._view(session)
             return self._set_state(session_id, "CANCELLED", "session.cancelled")
 
@@ -3910,9 +3997,10 @@ class SessionManager:
             is_authoring_param = bool(op_rec.get("metadata", {}).get("is_authoring"))
             is_delivery_status_param = bool(op_rec.get("metadata", {}).get("is_delivery_status"))
             is_final_review_param = bool(op_rec.get("metadata", {}).get("is_final_review"))
+            is_qa_review_param = bool(op_rec.get("metadata", {}).get("is_qa_review"))
             final_review_path_param = op_rec.get("metadata", {}).get("final_review_path")
             session_history: list[dict[str, str]] = []
-            if not wo_id_param and not is_authoring_param:
+            if not wo_id_param and not is_authoring_param and not is_qa_review_param:
                 # Conversational / ad-hoc turn: inherit chat history
                 client_hist = (op_rec.get("metadata") or {}).get("chat_history") or (op_rec.get("metadata") or {}).get("session_history")
                 if isinstance(client_hist, list) and client_hist:
@@ -3958,6 +4046,7 @@ class SessionManager:
                     is_authoring=is_authoring_param,
                     is_delivery_status=is_delivery_status_param,
                     is_final_review=is_final_review_param,
+                    is_qa_review=is_qa_review_param,
                     final_review_path=final_review_path_param,
                     session_history=session_history,
                 )

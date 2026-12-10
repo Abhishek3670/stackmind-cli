@@ -420,15 +420,11 @@ class _ReconciliationMixin:
                 orders.clear()
                 orders.extend(valid_orders)
 
-            tot_active = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "ACTIVE"
-            )
-            tot_completed = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "COMPLETED"
-            )
-            tot_blocked = sum(
-                1 for o in orders if isinstance(o, dict) and str(o.get("status", "")).upper() == "BLOCKED"
-            )
+            from validators.kernel.work_order_ops import sync_work_order_index_counts
+            bucket_counts = sync_work_order_index_counts(base_dir, index_data)
+            tot_active = bucket_counts["ACTIVE"]
+            tot_completed = bucket_counts["COMPLETED"]
+            tot_blocked = bucket_counts["BLOCKED"]
             if index_data.get("total_active") != tot_active:
                 index_data["total_active"] = tot_active
                 updated_index = True

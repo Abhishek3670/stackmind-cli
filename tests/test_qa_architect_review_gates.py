@@ -292,7 +292,7 @@ def test_failing_evidence_cannot_be_reported_as_pass(tmp_path: Path) -> None:
 
 def test_worker_contracts_do_not_authorize_the_qa_verdict_channel() -> None:
     """Backing invariant for 'a worker cannot self-approve'."""
-    assert qa_verdict_channel_required("gemma") is True
+    assert qa_verdict_channel_required("gemma") is False
     for worker in ("codex", "gemini", "claude", "local-llm"):
         assert qa_verdict_channel_required(worker) is False
 
@@ -367,6 +367,39 @@ def test_qa_failure_prevents_acceptance_and_routes_bounded_rework(tmp_path: Path
     assert rework_turn is not None
     assert "mandatory QA review" in rework_turn["prompt"] or "QA feedback" in rework_turn["prompt"]
     # The failed verdict is archived so repair must earn a fresh review.
+    assert review_gate.load_qa_verdict(ws, "WO-001") is None
+
+
+def test_invalid_pass_verdict_with_failing_evidence_routes_worker_rework(tmp_path: Path) -> None:
+    """Contradictory PASS verdicts with failing evidence must route rework instead of looping QA."""
+    ws = make_workspace(tmp_path)
+    write_wo(ws)
+    manager = FakeManager(ws)
+    sup = LifecycleSupervisor(manager)
+    state = make_state(ws)
+    developer_op(manager)
+    review_gate.persist_qa_verdict(
+        ws,
+        qa_verdict(
+            ws,
+            verdict="PASS",
+            evidence=[
+                {
+                    "kind": "test_execution",
+                    "command": "pytest tests/test_constants_verify.py",
+                    "result": "4 of 5 tests failed",
+                    "passed": False,
+                }
+            ],
+        ),
+    )
+
+    result = sup._advance_executing(state)
+
+    assert result == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.qa_reworks["WO-001"] == 1
+    assert state.qa_review_attempts.get("WO-001", 0) == 0
+    assert manager.last_turn_for_role("backend") is not None
     assert review_gate.load_qa_verdict(ws, "WO-001") is None
     assert list((ws / ".sync" / "reviews" / "qa").glob("WO-001-rejected-*.json"))
 

@@ -212,6 +212,56 @@ def test_p0a_dispatching_ineligible_wo_halts_without_recovery_loop(tmp_path: Pat
     assert "DISPATCH_NO_EXECUTABLE_WORK" in str(state.error)
 
 
+def test_existing_active_orders_pass_through_readiness_gate_before_dispatch(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    _write_wo_yaml(ws, "WO-001", deliv="src/app.py")
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-existing-orders", "Goal", ws, sess["session_id"])
+
+    assert sup._advance_planning(state) == AdvanceResult.TRANSITIONED
+    assert state.phase == Phase.AUTHORING_READINESS_GATE
+    assert state.worker_wo_ids == ["WO-001"]
+
+
+def test_missing_qa_evidence_halts_with_packet_for_human(tmp_path: Path) -> None:
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(tmp_path))
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-qa-missing", "Goal", tmp_path, sess["session_id"])
+    packet = {"failure_class": "missing_evidence", "failing_output": "unstructured verifier response"}
+    state.qa_feedback_packets["WO-001"] = packet
+
+    result = sup._escalate_qa_or_halt(state, "WO-001", "QA produced no usable verdict")
+
+    assert result == AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase == Phase.WAITING_FOR_HUMAN
+    assert state.worker_blockers["WO-001"]["failure_code"] == "QA_VERDICT_MISSING"
+    assert state.worker_blockers["WO-001"]["qa_feedback_packet"] == packet
+    assert state.recovery_wo_id is None
+
+
+def test_index_counts_include_pending_records_in_active_bucket(tmp_path: Path) -> None:
+    from validators.kernel.work_order_ops import sync_work_order_index_counts
+
+    ws = _make_workspace(tmp_path)
+    _write_wo_yaml(ws, "WO-001", deliv="src/a.py")
+    _write_wo_yaml(ws, "WO-002", deliv="src/b.py")
+    wo_path = ws / ".sync" / "work-orders" / "ACTIVE" / "WO-002.yaml"
+    wo_data = yaml.safe_load(wo_path.read_text(encoding="utf-8"))
+    wo_data["status"] = "PENDING"
+    wo_path.write_text(yaml.safe_dump(wo_data), encoding="utf-8")
+    index_data: dict[str, Any] = {"total_active": 0, "total_completed": 99}
+
+    counts = sync_work_order_index_counts(ws, index_data)
+
+    assert counts["ACTIVE"] == 2
+    assert index_data["total_active"] == 2
+    assert index_data["total_completed"] == 0
+    assert index_data["total_cancelled"] == 0
+
+
 # ── P0-B: QA Binding, Contradictory Findings & Release Gate ─────────────────
 
 
@@ -693,6 +743,8 @@ def test_p2_disposable_workspace_simulated_repair_to_release_complete(tmp_path: 
     sup._advance_executing(state)  # dispatches QA review turn
     qa_op_id = state.qa_review_operations.get("WO-001")
     assert qa_op_id
+    qa_op = mgr.get_operation(qa_op_id)
+    assert qa_op["metadata"].get("is_qa_review") is True
     fail_v = _qa_verdict(
         ws,
         run_id=state.run_id,
@@ -822,3 +874,80 @@ def test_p2_disposable_workspace_simulated_repair_to_release_complete(tmp_path: 
     assert tree["progress"]["completed_count"] >= 2
     assert "WO-001" in state.completed_wo_ids and "WO-002" in state.completed_wo_ids
     assert tree["budget"]["remaining"] == state.global_turn_budget
+
+
+def test_complete_operation_and_force_clear_prune_stale_contention_queue(tmp_path: Path) -> None:
+    """Terminal operations and force_clear_active_operation must clear stale FIFO contention entries."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess = mgr.create_session("codex", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sid = sess["session_id"]
+
+    _, op_qa = mgr.begin_operation(sid, "turn", {"prompt": "qa"}, work_order_id="WO-008", role="qa", agent_id="gemma")
+    for wo_id, role, agent in (("WO-004", "backend", "codex"), ("WO-026", "architecture", "claude")):
+        with pytest.raises(Exception, match=op_qa):
+            mgr.begin_operation(sid, "turn", {"prompt": wo_id}, work_order_id=wo_id, role=role, agent_id=agent)
+
+    assert len(mgr.get_contention_queue(sid)) == 2
+    mgr.complete_operation(sid, op_qa, {"error": "inline -c denied"}, status="FAILED")
+    assert mgr.get_contention_queue(sid) == []
+
+    # Recovery for WO-026 must start cleanly instead of waiting behind stale FIFO head
+    _, op_rec = mgr.begin_operation(sid, "turn", {"prompt": "recover"}, work_order_id="WO-026", role="architecture", agent_id="claude")
+    assert op_rec
+    mgr.complete_operation(sid, op_rec, {"status": "completed"})
+
+    # Persisted/idle session with active_operation=None + stale queue entries:
+    # force_clear_active_operation must still clear them, and begin_operation also self-prunes.
+    raw_sess = mgr._sessions[sid]
+    raw_sess["active_operation"] = None
+    raw_sess["contention_queue"] = [
+        {"queue_key": "WO-008:qa:gemma", "slot_owner_operation_id": op_qa},
+        {"queue_key": "WO-004:backend:codex", "slot_owner_operation_id": op_qa},
+        {"queue_key": "WO-026:architecture:claude", "slot_owner_operation_id": op_qa},
+    ]
+    mgr.force_clear_active_operation(sid, status="CANCELLED", reason="cleanup")
+    assert mgr.get_contention_queue(sid) == []
+
+    raw_sess["contention_queue"] = [
+        {"queue_key": "WO-008:qa:gemma", "slot_owner_operation_id": op_qa},
+        {"queue_key": "WO-026:architecture:claude", "slot_owner_operation_id": op_qa},
+    ]
+    _, op_after_prune = mgr.begin_operation(sid, "turn", {"prompt": "recover"}, work_order_id="WO-026", role="architecture", agent_id="claude")
+    assert op_after_prune
+    assert mgr.get_contention_queue(sid) == []
+
+
+def test_recovery_dispatch_preserves_contention_error_instead_of_lost_message(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Actionable OperationContentionError must surface in state.error if fallback dispatch fails."""
+    from validators.kernel.daemon.supervisor.models import OperationContentionError
+
+    ws = tmp_path / "ws"
+    (ws / ".sync" / "decisions" / "recovery").mkdir(parents=True)
+    (ws / ".sync" / "contracts").mkdir(parents=True)
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sup = LifecycleSupervisor(mgr)
+
+    def _always_contend(*_args, **_kwargs):
+        raise OperationContentionError("session contention FIFO wait (head=WO-008:qa:gemma, queue_pos=2)")
+
+    monkeypatch.setattr(mgr, "start_turn", _always_contend)
+
+    state = RunState(
+        run_id="run-rec-err",
+        product_goal="Goal",
+        workspace=str(ws),
+        session_id=sess["session_id"],
+        phase=Phase.ARCHITECT_RECOVERY_DECISION,
+        recovery_wo_id="WO-026",
+        worker_blockers={"WO-026": {"failure_code": "WORKER_FAILURE", "canonical_message": "blocked"}},
+    )
+    res = sup._advance_recovery_decision(state)
+    assert res == AdvanceResult.BLOCKED
+    assert "OperationContentionError" in (state.error or "")
+    assert "was lost" not in (state.error or "")

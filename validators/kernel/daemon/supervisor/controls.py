@@ -295,6 +295,9 @@ class _ControlsMixin:
                     state.infra_retries.clear()
             elif c == "qa_review_attempts":
                 state.qa_review_attempts.clear()
+                if hasattr(state, "budget_usage") and isinstance(state.budget_usage, dict):
+                    for k in ("QA_REVIEW", "qa_review"):
+                        state.budget_usage.pop(k, None)
 
         # If no specific reset_counters declared (and no scoped target_stage/budget extension only),
         # reset the breaker for the interrupted phase without wiping unrelated per-WO usage.
