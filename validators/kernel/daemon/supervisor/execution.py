@@ -2035,23 +2035,6 @@ class _ExecutionMixin:
                                     rewired_any = True
                             except Exception:
                                 continue
-
-                elif code == "DEPENDENCY_MISSING":
-                    # Missing prerequisite: check if the missing prerequisite was compacted/archived
-                    # or if its expected deliverable is already satisfied on disk
-                    for wo_file in active_dir.glob("*.yaml"):
-                        try:
-                            wo_data = yaml.safe_load(wo_file.read_text(encoding="utf-8")) or {}
-                            deps = wo_data.get("dependencies")
-                            if isinstance(deps, list) and dep_id in [str(d) for d in deps]:
-                                new_deps = [d for d in deps if str(d) != dep_id]
-                                wo_data["dependencies"] = new_deps
-                                wo_data["updated"] = _now()
-                                wo_file.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
-                                rewired_any = True
-                                logger.info(f"Auto-healed missing dependency '{dep_id}' for work order '{wo_file.stem}'")
-                        except Exception:
-                            continue
         if rewired_any:
             new_res = self._dependency_result(state, wo_id, ws)
             if new_res.status is not DependencyStatus.INVALID:

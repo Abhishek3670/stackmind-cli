@@ -233,7 +233,7 @@ The CLI exposes 19 top-level commands. This count comes from `python -m cli.main
 - The knowledge compiler has a Python front end and polyglot tree-sitter front ends. Coverage of each language is not equal.
 - No CI pipeline is present in the repository.
 - No container definition is present in the repository.
-- The test suite is large. A full run was not executed during this review.
+- The test suite is large. The full run has 165 failures in the current tree.
 - Provider behavior depends on external services and credentials.
 
 ### 3.5 Planned features
@@ -1641,12 +1641,12 @@ Verified during this review:
 - `python -m cli.main memory --help` works.
 - `python -m cli.main skill --help` works.
 - `python -m pytest --collect-only -q` collects 4,117 tests.
+- `python -m pytest` runs the full suite. The result is 3,949 passed, 165 failed, 4 skipped, and 1 xfailed.
 
 Not verified during this review:
 
 - A fresh `pip install -e .` in a clean environment.
 - A fresh `stackmind init` and `stackmind validate` run.
-- A full test suite run.
 - A live provider call.
 - A migration apply and rollback.
 - TUI visual behavior.
@@ -1841,9 +1841,20 @@ No coverage run was executed during this review.
 
 ### 17.10 Test status
 
-The full suite was not executed during this review.
-Only collection was verified.
-A historical note in `Stackmind.md` reports one failing test, but the named file is not present in the current tree. Treat that note as **Requires verification**.
+The full suite was executed on 2026-12-10.
+
+```text
+165 failed, 3949 passed, 4 skipped, 1 xfailed in 1071.97s (0:17:51)
+```
+
+The process exit code was 1.
+The suite is not green.
+The largest failure groups were in `tests/test_lifecycle_supervisor.py` (17), `tests/test_p0_6_timeouts_and_liveness.py` (15), `tests/test_interactive_chat_ux.py` (10), and `tests/test_bootstrap_planning.py` (9).
+
+This review did not triage each failure.
+Some failures may come from the four source and test files that were already modified in the working tree.
+
+A historical note in `Stackmind.md` reports one failing test, but the named file is not present in the current tree. Treat that old note as superseded by the current full-suite result.
 
 ---
 
@@ -2326,7 +2337,7 @@ The deterministic core does not require a cloud service.
 
 ### 26.3 Unverified implementation details
 
-- Full test suite status.
+- Failing test triage. The full suite has 165 failures.
 - Fresh install from a clean environment.
 - Fresh `init` and `validate` behavior.
 - Migration apply and rollback.
@@ -2348,7 +2359,7 @@ The deterministic core does not require a cloud service.
 
 ### 26.5 Recommended investigations
 
-1. Run the full test suite and record failures.
+1. Triage and fix the 165 failing tests.
 2. Add CI for lint, tests, and schema checks.
 3. Measure full and incremental compile time on a large repository.
 4. Measure daemon throughput and state save cost.
