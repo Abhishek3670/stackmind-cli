@@ -4169,7 +4169,13 @@ class SessionManager:
                                         data = yaml.safe_load(f.read_text(encoding="utf-8"))
                                         if isinstance(data, dict) and data.get("id"):
                                             st = str(data.get("status", "")).upper()
-                                            if st not in ("CANCELLED", "CANCELED"):
+                                            wo_id_str = str(data.get("id", "")).upper()
+                                            op_wo_id = str(op_rec.get("work_order_id") or "").upper()
+                                            if (
+                                                st not in ("CANCELLED", "CANCELED")
+                                                and wo_id_str != "WO-000"
+                                                and (not op_wo_id or wo_id_str != op_wo_id)
+                                            ):
                                                 existing_active_wos.append(data)
                                     except Exception:
                                         pass
@@ -4198,10 +4204,11 @@ class SessionManager:
                             allocated_idx = 1
                             for offset, m in enumerate(parsed_plan.milestones):
                                 # Check if an existing active work order authored by the architect matches this milestone
+                                m_ref = m.to_dict() if hasattr(m, "to_dict") else m
                                 matched_wo = next(
                                     (
                                         w for w in existing_active_wos
-                                        if str(w.get("id")) not in claimed_wo_ids and _wo_matches_milestone(w, m)
+                                        if str(w.get("id")) not in claimed_wo_ids and _wo_matches_milestone(w, m_ref)
                                     ),
                                     None
                                 )
@@ -4479,8 +4486,8 @@ class SessionManager:
                             f"   ['PHASE', 'FEATURE', 'BUGFIX', 'HOTFIX', 'REFACTOR', 'RESEARCH', 'AUDIT', 'VALIDATION', 'FIX']\n"
                             f"   *GUIDANCE: For QA/verification tasks, declare type: 'VALIDATION' (NEVER 'QA' or 'TEST'). QA is an assigned agent/role, not a work-order type.*\n"
                             f"2. Allowed 'deliverable.type' enums for Work Orders:\n"
-                            f"   ['code', 'doc', 'config', 'module', 'test']\n"
-                            f"   *GUIDANCE: For test suites use deliverable.type: 'test' or 'code' (with path under tests/); for reviews/reports use deliverable.type: 'doc'.*\n"
+                            f"   ['code', 'doc', 'config', 'module']\n"
+                            f"   *GUIDANCE: For test suites use deliverable.type: 'code' (with path under tests/); for reviews/reports use deliverable.type: 'doc'.*\n"
                             f"3. Priorities and Statuses:\n"
                             f"   - priority must be 'P0', 'P1', 'P2', or 'P3'\n"
                             f"   - status must be 'ACTIVE', 'PENDING', 'READY', 'BLOCKED', or 'COMPLETED'\n"

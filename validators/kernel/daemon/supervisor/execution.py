@@ -1435,7 +1435,9 @@ class _ExecutionMixin:
         # terminal run. Move every run-owned failed/blocked order into the
         # BLOCKED bucket so INDEX and TREE agree with the durable file layout.
         if target_status in ("BLOCKED", "FAILED"):
-            archive_blocked_work_orders(ws, candidate_ids)
+            completed_set = set(state.completed_wo_ids)
+            uncompleted_ids = [w for w in candidate_ids if w not in completed_set]
+            archive_blocked_work_orders(ws, uncompleted_ids)
 
     def _get_operation(self, operation_id: str) -> dict[str, Any] | None:
         """Safe operation lookup that returns None instead of raising."""

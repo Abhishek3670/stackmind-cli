@@ -554,6 +554,8 @@ def archive_blocked_work_orders(
             wo_data = {}
 
         st = str(wo_data.get("status", "")).upper()
+        if st == "COMPLETED":
+            continue
         is_blocked = (
             wo_id in target_ids
             or st in ("BLOCKED", "FAILED", "CANCELLED")

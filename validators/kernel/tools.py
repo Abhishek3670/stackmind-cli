@@ -4456,7 +4456,14 @@ class ToolGateway:
             if valid_files:
                 primary_deliv = valid_files[0]
                 if canonical_role == "qa":
-                    deliv_type = "test" if "test" in primary_deliv.lower() else "report"
+                    deliv_type = (
+                        "code"
+                        if (
+                            "test" in primary_deliv.lower()
+                            or not primary_deliv.lower().endswith(".md")
+                        )
+                        else "doc"
+                    )
                 else:
                     deliv_type = "doc" if primary_deliv.endswith(".md") else "code"
                 deliv_spec = {
@@ -4465,12 +4472,12 @@ class ToolGateway:
                     "description": f"Deliverables for {canonical_role}: {', '.join(valid_files)}",
                 }
                 deliv_list = [
-                    {"path": f, "type": ("test" if canonical_role == "qa" else ("doc" if f.endswith(".md") else "code"))}
+                    {"path": f, "type": ("doc" if f.lower().endswith(".md") else "code")}
                     for f in valid_files
                 ] if len(valid_files) > 1 else None
             else:
                 primary_deliv = None
-                deliv_type = "report" if canonical_role == "qa" else "code"
+                deliv_type = "doc" if canonical_role == "qa" else "code"
                 deliv_spec = {
                     "type": deliv_type,
                     "description": str(instructions).strip()[:120] or f"{canonical_role.title()} task deliverable",

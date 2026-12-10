@@ -94,7 +94,7 @@ class _PhasesMixin:
         ws_path = Path(state.workspace)
         active_wos = [
             f.stem for f in (ws_path / ".sync" / "work-orders" / "ACTIVE").glob("*.yaml")
-            if f.stem != "WO-000" and f.name != ".gitkeep"
+            if f.stem not in ("WO-000", getattr(state, "planning_wo_id", None)) and f.name != ".gitkeep"
         ] if (ws_path / ".sync" / "work-orders" / "ACTIVE").is_dir() else []
         if state.worker_wo_ids or active_wos:
             if not state.worker_wo_ids and active_wos:

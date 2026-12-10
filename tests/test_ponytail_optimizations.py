@@ -93,13 +93,6 @@ def test_ephemeral_test_files_ignored_in_contract_scope():
     assert _is_ephemeral_test_file("styles.css") is False
 
 
-def test_work_order_schema_allows_report_type():
-    schema_path = Path("schemas/work-order.schema.json")
-    data = json.loads(schema_path.read_text(encoding="utf-8"))
-    enums = data["properties"]["deliverable"]["properties"]["type"]["enum"]
-    assert "report" in enums, f"Expected 'report' in deliverable.type enum, got {enums}"
-
-
 def test_default_max_tool_calls_headroom():
     from validators.kernel.providers.gateway import DEFAULT_MAX_TOOL_CALLS, DEFAULT_MAX_TURNS
 
@@ -140,24 +133,6 @@ def test_evaluate_final_acceptance_defaults_plan_id_when_plan_exists(tmp_path, m
     report = review_gate.evaluate_final_acceptance(state, tmp_path)
     assert "no user-approved plan is recorded for this run" not in report.reasons
     assert state.plan_id == "PLAN-001"
-
-def test_authoring_gate_allows_qa_report_deliverable_without_role_mismatch():
-    from validators.harness.authoring_gate import AuthoringGate
-
-    gate = AuthoringGate()
-    wo_data = {
-        "id": "WO-012",
-        "type": "VALIDATION",
-        "assigned_agents": ["gemma"],
-        "deliverable": {
-            "type": "report",
-            "description": "Run automated test suite and report evidence."
-        }
-    }
-    errors = []
-    gate._validate_work_order("work-orders/WO-012.yaml", wo_data, errors)
-    mismatch_errors = [e for e in errors if "Role-deliverable mismatch" in e]
-    assert not mismatch_errors, f"Unexpected role-deliverable mismatch error: {mismatch_errors}"
 
 
 def test_prepare_run_for_resume_clears_final_review_budget_and_routes_to_dispatching(tmp_path):

@@ -287,7 +287,7 @@ def test_planning_turn_synthesizes_plan_deliverable(tmp_path: Path):
 
 def test_resume_run_with_worker_wos_advances_to_dispatching(tmp_path: Path):
     from unittest.mock import MagicMock
-    from validators.kernel.daemon.supervisor.models import RunState, Phase
+    from validators.kernel.daemon.supervisor.models import AdvanceResult, Phase, RunState
     from validators.kernel.daemon.supervisor.phases import _PhasesMixin
     from validators.kernel.daemon.supervisor.controls import _ControlsMixin
 
@@ -316,9 +316,10 @@ def test_resume_run_with_worker_wos_advances_to_dispatching(tmp_path: Path):
         worker_wo_ids=["WO-001"],
     )
 
-    # When advancing planning with worker WOs already present, advances directly to DISPATCHING
+    # When advancing planning with worker WOs already present, validates via AUTHORING_READINESS_GATE before dispatching
     res = sup._advance_planning(state)
-    assert state.phase == Phase.DISPATCHING
+    assert res == AdvanceResult.TRANSITIONED
+    assert state.phase == Phase.AUTHORING_READINESS_GATE
 
     # Re-attest also honors DISPATCHING rather than reverting to stale interrupted_phase PLANNING
     sup.re_attest_run(state, human_signature="operator", confirmed_budget=100)

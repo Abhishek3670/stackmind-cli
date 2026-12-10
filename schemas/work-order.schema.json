@@ -207,9 +207,7 @@
             "code",
             "doc",
             "config",
-            "module",
-            "test",
-            "report"
+            "module"
           ]
         },
         "path": {
