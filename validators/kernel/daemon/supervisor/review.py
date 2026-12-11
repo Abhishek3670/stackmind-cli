@@ -201,19 +201,27 @@ class _ReviewMixin:
             # Rework phase grants a fresh retry budget for fixing defects
             state.retry_counts[target_id] = 0
             target_op = self._find_latest_wo_operation(state, target_id)
+            target_op_id = None
             if target_op and target_op.get("operation_id"):
                 target_op_id = str(target_op["operation_id"])
-                if target_op_id not in state.ignored_operation_ids:
-                    state.ignored_operation_ids.append(target_op_id)
             self._unarchive_work_order(ws, target_id)
             if target_id not in state.worker_wo_ids:
                 state.worker_wo_ids.append(target_id)
             if state.published_wo_ids and target_id not in state.published_wo_ids:
                 state.published_wo_ids.append(target_id)
 
+            prev_tx_raw = (getattr(state, "repair_transactions", None) or {}).get(target_id)
+            prev_tx = dict(prev_tx_raw) if isinstance(prev_tx_raw, dict) else None
+            had_prev_tx = target_id in (getattr(state, "repair_transactions", None) or {})
             tx = None
             if hasattr(self, "_freeze_repair_transaction"):
-                tx, tx_halt = self._freeze_repair_transaction(state, ws, target_id, finding_text=finding or feedback)
+                tx, tx_halt = self._freeze_repair_transaction(
+                    state,
+                    ws,
+                    target_id,
+                    finding_text=finding or feedback,
+                    pre_repair_operation_id=target_op_id,
+                )
                 if tx_halt is not None:
                     return tx_halt
 
@@ -227,6 +235,12 @@ class _ReviewMixin:
                     f"test suite (QA owns it):\n{_f}\n\nQA finding context:\n{feedback}"
                 )
 
+            def _rollback_review_tx() -> None:
+                if prev_tx is not None and had_prev_tx:
+                    state.repair_transactions[target_id] = prev_tx
+                elif not had_prev_tx and isinstance(getattr(state, "repair_transactions", None), dict):
+                    state.repair_transactions.pop(target_id, None)
+
             try:
                 if self._retry_worker(
                     state,
@@ -235,10 +249,16 @@ class _ReviewMixin:
                     _rework_prompt,
                     idempotency_key=(tx or {}).get("idempotency_key"),
                 ):
+                    if target_op_id and target_op_id not in state.ignored_operation_ids:
+                        state.ignored_operation_ids.append(target_op_id)
+                    if tx is not None and getattr(self, "_last_dispatched_op_id", None):
+                        tx["repair_operation_id"] = self._last_dispatched_op_id
                     dispatched.append(target_id)
                     self._archive_verdicts_for_wo(target_id, ws)
+                else:
+                    _rollback_review_tx()
             except OperationContentionError:
-                pass
+                _rollback_review_tx()
 
         # Consume the verdict files that named or contributed to the targets so the stale
         # NEEDS_CHANGES cannot re-trigger rework or poison D024's

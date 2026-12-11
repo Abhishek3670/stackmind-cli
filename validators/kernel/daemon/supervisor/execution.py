@@ -937,6 +937,7 @@ class _ExecutionMixin:
                     turn_kwargs["idempotency_key"] = idempotency_key
             except (TypeError, ValueError):
                 pass
+        self._last_dispatched_op_id = None
         try:
             op = self.manager.start_turn(
                 state.session_id,
@@ -945,6 +946,7 @@ class _ExecutionMixin:
             )
             # Attempt boundary reached: the worker turn actually started.
             op_id = op.get("operation_id") if isinstance(op, dict) else None
+            self._last_dispatched_op_id = str(op_id) if op_id else None
             start_attempt(
                 state,
                 subsystem="worker",
@@ -2643,6 +2645,7 @@ class _ExecutionMixin:
         *,
         feedback_packet: dict[str, Any] | None = None,
         finding_text: str = "",
+        pre_repair_operation_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, AdvanceResult | None]:
         """Freeze QA failure evidence, validate reserves, and prevent identical-evidence repair loops."""
         from validators.harness import review_gate
@@ -2718,6 +2721,7 @@ class _ExecutionMixin:
             "wo_id": wo_id,
             "evidence_fingerprint": ev_fp,
             "pre_repair_subject_hash": pre_hash,
+            "pre_repair_operation_id": str(pre_repair_operation_id).strip() if pre_repair_operation_id else None,
             "work_order_revision": wo_rev,
             "contract_revision": c_rev,
             "allowed_files": allowed_files,
@@ -2764,6 +2768,13 @@ class _ExecutionMixin:
         tx = (getattr(state, "repair_transactions", None) or {}).get(wo_id)
         if not isinstance(tx, dict) or tx.get("status") != "DISPATCHED":
             return None
+        op_id = str(op.get("operation_id") or "").strip() if isinstance(op, dict) else ""
+        pre_repair_op = str(tx.get("pre_repair_operation_id") or "").strip()
+        expected_repair_op = str(tx.get("repair_operation_id") or "").strip()
+        if pre_repair_op and op_id == pre_repair_op:
+            return None
+        if expected_repair_op and op_id and op_id != expected_repair_op:
+            return None
 
         post_hash = review_gate.subject_hash(ws, wo_id)
         op_res = op.get("result") if isinstance(op.get("result"), dict) else {}
@@ -2803,6 +2814,90 @@ class _ExecutionMixin:
             if ev_status not in ("PASS", "QA_PASS") or (post_hash and ev_hash and ev_hash != post_hash):
                 review_gate.archive_qa_verdict(ws, wo_id, suffix="pre_repair")
         return None
+
+    def _dispatch_qa_repair_rework(
+        self,
+        state: RunState,
+        ws: Path,
+        wo_id: str,
+        make_prompt_from_tx: Callable[[dict[str, Any] | None, int, str], str],
+        *,
+        feedback_packet: dict[str, Any] | None = None,
+        finding_text: str = "",
+        pre_repair_operation_id: str | None = None,
+        archive_on_dispatch: bool = True,
+    ) -> tuple[bool, AdvanceResult | None]:
+        """Freeze a repair transaction and dispatch worker rework atomically across contention deferrals."""
+        from validators.harness import review_gate
+
+        prev_reworks = state.qa_reworks.get(wo_id, 0)
+        had_prev_rework = wo_id in state.qa_reworks
+        prev_tx_raw = (state.repair_transactions or {}).get(wo_id)
+        prev_tx = dict(prev_tx_raw) if isinstance(prev_tx_raw, dict) else None
+        had_prev_tx = wo_id in (state.repair_transactions or {})
+
+        def _rollback_tx() -> None:
+            if had_prev_rework:
+                state.qa_reworks[wo_id] = prev_reworks
+            else:
+                state.qa_reworks.pop(wo_id, None)
+            if prev_tx is not None and had_prev_tx:
+                state.repair_transactions[wo_id] = prev_tx
+            elif not had_prev_tx and isinstance(getattr(state, "repair_transactions", None), dict):
+                state.repair_transactions.pop(wo_id, None)
+
+        state.qa_reworks[wo_id] = prev_reworks + 1
+        pre_op = str(pre_repair_operation_id).strip() if pre_repair_operation_id else None
+        if not pre_op:
+            latest_wo_op = self._find_latest_wo_operation(state, wo_id)
+            if isinstance(latest_wo_op, dict) and latest_wo_op.get("operation_id"):
+                pre_op = str(latest_wo_op["operation_id"]).strip()
+
+        tx, tx_halt = self._freeze_repair_transaction(
+            state,
+            ws,
+            wo_id,
+            feedback_packet=feedback_packet,
+            finding_text=finding_text,
+            pre_repair_operation_id=pre_op,
+        )
+        if tx_halt is not None:
+            if archive_on_dispatch:
+                review_gate.archive_qa_verdict(ws, wo_id, suffix="rejected")
+            return False, tx_halt
+
+        if wo_id in state.completed_wo_ids:
+            state.completed_wo_ids.remove(wo_id)
+        if (ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml").is_file():
+            self._unarchive_work_order(ws, wo_id)
+            if wo_id not in state.worker_wo_ids:
+                state.worker_wo_ids.append(wo_id)
+
+        try:
+            dispatched = self._retry_worker(
+                state,
+                ws,
+                wo_id,
+                lambda n, agent, _tx=tx: make_prompt_from_tx(_tx, n, agent),
+                idempotency_key=(tx or {}).get("idempotency_key"),
+            )
+        except OperationContentionError:
+            _rollback_tx()
+            raise
+
+        if not dispatched:
+            _rollback_tx()
+            return False, None
+
+        if tx is not None:
+            repair_op_id = getattr(self, "_last_dispatched_op_id", None)
+            if repair_op_id:
+                tx["repair_operation_id"] = repair_op_id
+        if pre_op and pre_op not in state.ignored_operation_ids:
+            state.ignored_operation_ids.append(pre_op)
+        if archive_on_dispatch:
+            review_gate.archive_qa_verdict(ws, wo_id, suffix="rejected")
+        return True, None
 
     def _escalate_qa_or_halt(self, state: RunState, wo_id: str, reason: str) -> AdvanceResult:
         """Route code defects to recovery and halt when bounded QA verification cannot complete."""
@@ -2922,11 +3017,12 @@ class _ExecutionMixin:
                 review_gate.QAFailureClass.PRODUCT_FAILURE,
             )
         ):
-            review_gate.archive_qa_verdict(
-                ws,
-                wo_id,
-                suffix="stale" if qa_class == review_gate.QAFailureClass.STALE_SUBJECT else "rejected",
-            )
+            if qa_class != review_gate.QAFailureClass.PRODUCT_FAILURE:
+                review_gate.archive_qa_verdict(
+                    ws,
+                    wo_id,
+                    suffix="stale" if qa_class == review_gate.QAFailureClass.STALE_SUBJECT else "rejected",
+                )
             if qa_class == review_gate.QAFailureClass.SCOPE_VIOLATION:
                 return self._escalate_qa_or_halt(
                     state,
@@ -2936,6 +3032,7 @@ class _ExecutionMixin:
             if qa_class == review_gate.QAFailureClass.PRODUCT_FAILURE:
                 reworks = state.qa_reworks.get(wo_id, 0)
                 if reworks >= state.max_qa_reworks:
+                    review_gate.archive_qa_verdict(ws, wo_id, suffix="rejected")
                     return self._escalate_qa_or_halt(
                         state,
                         wo_id,
@@ -2945,7 +3042,6 @@ class _ExecutionMixin:
                             + "; ".join(decision.findings or (decision.detail or "",))
                         ),
                     )
-                state.qa_reworks[wo_id] = reworks + 1
                 findings_items = list(decision.findings or ())
                 if not findings_items and decision.verdict:
                     v_summ = decision.verdict.get("summary") or decision.verdict.get("detail")
@@ -2963,32 +3059,18 @@ class _ExecutionMixin:
                             findings_items.append(f"Test `{cmd}` failed: {res_txt}")
                 findings_summary = "; ".join(findings_items)
                 pkt_info = state.qa_feedback_packets.get(wo_id) or {}
-                tx, tx_halt = self._freeze_repair_transaction(
+                dispatched, tx_halt = self._dispatch_qa_repair_rework(
                     state,
                     ws,
                     wo_id,
+                    lambda _tx, n, agent: self._build_focused_repair_prompt(_tx, n, agent),
                     feedback_packet=pkt_info,
                     finding_text=findings_summary,
+                    archive_on_dispatch=True,
                 )
                 if tx_halt is not None:
                     return tx_halt
-
-                def _qa_rework_prompt(n: int, agent: str, _tx=tx) -> str:
-                    return self._build_focused_repair_prompt(_tx, n, agent)
-
-                if wo_id in state.completed_wo_ids:
-                    state.completed_wo_ids.remove(wo_id)
-                if (ws / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml").is_file():
-                    self._unarchive_work_order(ws, wo_id)
-                    if wo_id not in state.worker_wo_ids:
-                        state.worker_wo_ids.append(wo_id)
-                if self._retry_worker(
-                    state,
-                    ws,
-                    wo_id,
-                    _qa_rework_prompt,
-                    idempotency_key=(tx or {}).get("idempotency_key"),
-                ):
+                if dispatched:
                     return None
 
         # No usable verdict yet → dispatch an independent QA review turn,

@@ -979,3 +979,137 @@ def test_architect_repair_prompt_explains_async_delegation_and_forbids_polling(t
     assert "work_order_id='WO-002'" in prompt
     assert "asynchronously AFTER this repair turn ends" in prompt
     assert "NEVER wait or call `read_file`/`list_directory`" in prompt
+
+
+def test_qa_fail_verdict_while_qa_turn_inflight_does_not_trigger_premature_empty_diff(
+    tmp_path: Path,
+) -> None:
+    """Supervisor must wait for in-flight QA op to finish instead of freezing a repair
+    transaction early, hitting OperationContentionError, and validating REPAIR_EMPTY_DIFF
+    against the pre-repair worker op on the next tick.
+    """
+    ws = _make_workspace(tmp_path)
+    _write_wo_yaml(ws, "WO-001", deliv="src/calc.py")
+    (ws / "src").mkdir(exist_ok=True)
+    (ws / "src" / "calc.py").write_text("def add(a, b): return a - b\n", encoding="utf-8")
+
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sid = sess["session_id"]
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-inflight-qa", "Fix calc", ws, sid)
+    state.protected_verification_reserve = 2
+    state.global_turn_budget = 10
+    state.phase = Phase.EXECUTING
+    state.worker_wo_ids = ["WO-001"]
+    state.published_wo_ids = ["WO-001"]
+
+    _, op1 = mgr.begin_operation(sid, "turn", {"prompt": "build"}, work_order_id="WO-001", role="backend", agent_id="codex")
+    mgr.complete_operation(sid, op1, {"status": "completed"}, status="COMPLETED")
+
+    # Dispatch QA review op (remains RUNNING)
+    res_qa = sup._advance_executing(state)
+    assert res_qa == AdvanceResult.WAITING_FOR_OPERATION
+    qa_op_id = state.qa_review_operations.get("WO-001")
+    assert qa_op_id
+
+    # QA writes FAIL verdict while qa_op_id is still wrapping up
+    review_gate.persist_qa_verdict(
+        ws,
+        _qa_verdict(
+            ws,
+            run_id=state.run_id,
+            wo_id="WO-001",
+            verdict="FAIL",
+            criteria_outcome="FAIL",
+            findings=[{"severity": "critical", "detail": "add() subtracts", "reproduce": "pytest tests/test_calc.py"}],
+            required_actions=["Change '-' to '+'"],
+        ),
+    )
+
+    # Tick while QA op is still in-flight: must stay WAITING_FOR_OPERATION without REPAIR_EMPTY_DIFF
+    res_wait = sup._advance_executing(state)
+    assert res_wait == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.phase == Phase.EXECUTING
+    assert "WO-001" not in state.repair_transactions
+    assert state.qa_reworks.get("WO-001", 0) == 0
+
+    # Complete QA op -> next tick dispatches focused repair op != op1
+    mgr.complete_operation(sid, qa_op_id, {"status": "completed"}, status="COMPLETED")
+    res_rep = sup._advance_executing(state)
+    assert res_rep == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.phase == Phase.EXECUTING
+    tx = state.repair_transactions["WO-001"]
+    assert tx["status"] == "DISPATCHED"
+    assert tx["pre_repair_operation_id"] == op1
+    assert tx["repair_operation_id"] != op1
+    assert op1 in state.ignored_operation_ids
+
+
+def test_repair_dispatch_contention_rolls_back_transaction_and_retries_cleanly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If starting the repair turn raises OperationContentionError, repair_transactions
+    and qa_reworks roll back so the next tick does not verify op1 as an empty repair diff.
+    """
+    from validators.kernel.daemon.supervisor.models import OperationContentionError
+
+    ws = _make_workspace(tmp_path)
+    _write_wo_yaml(ws, "WO-001", deliv="src/calc.py")
+    (ws / "src").mkdir(exist_ok=True)
+    (ws / "src" / "calc.py").write_text("def add(a, b): return a - b\n", encoding="utf-8")
+
+    mgr = SessionManager(DaemonStorage(tmp_path / ".daemon"))
+    mgr._run_turn = lambda *a, **kw: None
+    sess = mgr.create_session("claude", "ollama", {"allow": ["*"], "deny": []}, str(ws))
+    sid = sess["session_id"]
+    sup = LifecycleSupervisor(mgr)
+    state = sup.start_run("r-contend-tx", "Fix calc", ws, sid)
+    state.protected_verification_reserve = 2
+    state.global_turn_budget = 10
+    state.phase = Phase.EXECUTING
+    state.worker_wo_ids = ["WO-001"]
+    state.published_wo_ids = ["WO-001"]
+
+    _, op1 = mgr.begin_operation(sid, "turn", {"prompt": "build"}, work_order_id="WO-001", role="backend", agent_id="codex")
+    mgr.complete_operation(sid, op1, {"status": "completed"}, status="COMPLETED")
+
+    review_gate.persist_qa_verdict(
+        ws,
+        _qa_verdict(
+            ws,
+            run_id=state.run_id,
+            wo_id="WO-001",
+            verdict="FAIL",
+            criteria_outcome="FAIL",
+            findings=[{"severity": "critical", "detail": "add() subtracts"}],
+            required_actions=["Change '-' to '+'"],
+        ),
+    )
+
+    real_start_turn = mgr.start_turn
+    fail_once = {"active": True}
+
+    def _contend_first(*args, **kwargs):
+        if fail_once["active"]:
+            fail_once["active"] = False
+            raise OperationContentionError("session busy")
+        return real_start_turn(*args, **kwargs)
+
+    monkeypatch.setattr(mgr, "start_turn", _contend_first)
+
+    # First tick encounters contention while trying to start repair turn -> rolled back cleanly
+    with pytest.raises(OperationContentionError):
+        sup._advance_executing(state)
+    assert "WO-001" not in state.repair_transactions
+    assert state.qa_reworks.get("WO-001", 0) == 0
+
+    # Second tick (after contention clears) dispatches actual repair turn instead of hitting REPAIR_EMPTY_DIFF
+    res_ok = sup._advance_executing(state)
+    assert res_ok == AdvanceResult.WAITING_FOR_OPERATION
+    assert state.phase == Phase.EXECUTING
+    assert state.qa_reworks["WO-001"] == 1
+    tx = state.repair_transactions["WO-001"]
+    assert tx["status"] == "DISPATCHED"
+    assert tx["repair_operation_id"] != op1

@@ -1912,6 +1912,8 @@ class SessionManager:
             state.recovery_attempts.clear()
             state.worker_retries.clear()
             state.qa_reworks.clear()
+            if isinstance(getattr(state, "repair_transactions", None), dict):
+                state.repair_transactions.clear()
             state.gitops_retries = 0
             state.planning_retries = 0
             state.daemon_restarts = 0
