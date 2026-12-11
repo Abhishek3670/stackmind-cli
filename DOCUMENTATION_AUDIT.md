@@ -519,6 +519,24 @@ The failure list also includes supervisor, daemon, MCP, TUI, provider streaming,
 This review did not triage each failure.
 The four source and test files that were already modified in the working tree may contribute to some failures.
 
+#### Targeted verification update — 2026-12-11
+
+Two supervisor regressions were fixed in `validators/kernel/daemon/supervisor/dependencies.py` and `validators/kernel/daemon/supervisor/execution.py`.
+
+| Check | Result |
+|---|---|
+| `tests/test_sdp_fix_008b_dependency_integrity.py` | 45 passed |
+| `tests/test_sdp_fix_008b_hf1_integrity.py` and `tests/test_sdp_fix_008a_dispatch_reliability.py` | 75 passed |
+| Remaining seven largest failing suites from the table above | 66 failed, 172 passed at the time of the combined run |
+| Related dependency freshness, auto-rewire, and manifest suites | 35 passed, 1 failed |
+| `tests/test_authoring_collision_resolution.py` after a later uncommitted change | 4 failed, 11 passed |
+
+The one related failure is `test_missing_manifest_external_modules_escalates_to_architecture`.
+It fails identically at `HEAD`, so it is not caused by the supervisor fix.
+The 66 failures in the other seven largest suites are the same failures recorded in the baseline run.
+A later uncommitted change to `validators/kernel/daemon/authoring.py` reduced the authoring suite from 5 failures to 4, but the seven suites were not rerun together after that change.
+The full suite was not rerun after the fix, so the total pass and fail counts in Section 2.1 remain the baseline counts.
+
 ### 7.4 Command caveats
 
 - `python -m build` requires the `build` package. It is not a declared dependency.
@@ -630,7 +648,7 @@ It refers to `docs/roadmap/` and `docs/rfcs/` as design sources only.
 
 | ID | Item | Why it matters | Suggested check |
 |---|---|---|---|
-| V-01 | Failing test triage | The suite has 165 failures, so it is not a release gate | Triage failures by module, fix or document them, and rerun the suite |
+| V-01 | Failing test triage | The suite has 165 baseline failures; 008b integrity is now green, but about 65 failures remain in the other seven largest suites | Triage the remaining failures, rerun the full suite, and update the counts |
 | V-02 | Fresh install | The setup commands are documented but not executed | Create a clean venv and run `pip install -e ".[dev]"` |
 | V-03 | Fresh init and validate | The init workflow is central | Run `stackmind init` in a temporary directory and `stackmind validate` |
 | V-04 | Migration apply and rollback | Runtime upgrades depend on it | Copy a runtime instance and run `migrate`, `--check`, `--rollback` |

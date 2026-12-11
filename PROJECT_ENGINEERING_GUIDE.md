@@ -1854,6 +1854,12 @@ The largest failure groups were in `tests/test_lifecycle_supervisor.py` (17), `t
 This review did not triage each failure.
 Some failures may come from the four source and test files that were already modified in the working tree.
 
+A targeted verification on 2026-12-11 confirmed that `tests/test_sdp_fix_008b_dependency_integrity.py` now passes all 45 tests after two supervisor fixes.
+The adjacent integrity and dispatch suites also pass (75 tests).
+The other seven largest failing suites had 66 failures in the combined run.
+A later uncommitted change to `authoring.py` reduced the authoring suite from 5 failures to 4; the seven suites were not rerun together after that change.
+The full suite was not rerun after the fix, so the total counts above remain the baseline counts.
+
 A historical note in `Stackmind.md` reports one failing test, but the named file is not present in the current tree. Treat that old note as superseded by the current full-suite result.
 
 ---
