@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -551,7 +552,8 @@ def test_validate_sandbox_backend_surfaces_clear_docker_message(monkeypatch) -> 
     from cli.validate import Severity, ValidationResult, validate_sandbox_backend
 
     monkeypatch.delenv("STACKMIND_INSECURE_NO_SANDBOX", raising=False)
-    monkeypatch.setattr(shutil_which_target := subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="down"))
+    monkeypatch.setattr(shutil, "which", lambda cmd: "docker" if cmd == "docker" else None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="down"))
 
     res_warn = ValidationResult()
     validate_sandbox_backend(res_warn, require_docker=False)
@@ -567,6 +569,13 @@ def test_validate_sandbox_backend_surfaces_clear_docker_message(monkeypatch) -> 
 
     with pytest.raises(HostBoundaryError, match="Sandbox backend unavailable: start Docker Desktop"):
         DockerSandbox.ensure_ready(insecure_no_sandbox=False)
+
+    # Also verify clear messaging when the docker CLI itself is missing from PATH.
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    res_missing = ValidationResult()
+    validate_sandbox_backend(res_missing, require_docker=True)
+    assert len(res_missing.issues) == 1
+    assert "docker CLI not found on PATH; install and start Docker Desktop" in res_missing.issues[0].message
 
 
 # ---------------------------------------------------------------------------
