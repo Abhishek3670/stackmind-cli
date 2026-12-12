@@ -22,21 +22,14 @@ def test_normalize_nodeid_handles_windows_backslashes() -> None:
     )
 
 
-def test_load_quarantine_allowlist_reads_tracked_baseline_79_win32_and_77_linux() -> None:
+def test_load_quarantine_allowlist_reads_tracked_baseline_77() -> None:
     baseline = Path(__file__).resolve().parent / "quarantine-pre-phase1-5ad0775.txt"
     win_entries = load_quarantine_allowlist(baseline, platform="win32")
     linux_entries = load_quarantine_allowlist(baseline, platform="linux")
-    assert len(win_entries) == 79
+    assert len(win_entries) == 77
     assert len(linux_entries) == 77
+    assert win_entries == linux_entries
     assert "tests/test_tool_hardening.py::test_consecutive_tool_failures_halt_loop" in linux_entries
-    assert (
-        "tests/test_tui_alternate_buffer_and_layout.py::test_render_full_screen_workspace_preserves_ansi_styling_and_badges"
-        in win_entries
-    )
-    assert (
-        "tests/test_tui_alternate_buffer_and_layout.py::test_render_full_screen_workspace_preserves_ansi_styling_and_badges"
-        not in linux_entries
-    )
 
 
 def test_load_quarantine_allowlist_platform_filtering_and_unknown_tag(tmp_path: Path) -> None:

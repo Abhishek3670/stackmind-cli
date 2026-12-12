@@ -418,12 +418,16 @@ def _make_capture_console(
     buf = io.StringIO()
     use_ansi = should_render_ansi(force_color=force_color, no_color=no_color)
     if use_ansi:
+        capture_env = dict(os.environ)
+        if capture_env.get("TERM", "").strip().lower() in ("", "dumb"):
+            capture_env["TERM"] = "xterm-256color"
         console = Console(
             file=buf,
             record=True,
             width=width,
             force_terminal=True,
             color_system="truecolor",
+            _environ=capture_env,
         )
     else:
         console = Console(
