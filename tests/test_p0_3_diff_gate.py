@@ -1128,6 +1128,8 @@ def test_persistent_service_writing_between_turns_flagged_by_comparing_against_p
 
 def test_violation_reparse_point_junction_rejected(gate_env):
     """Agent planting a directory junction triggers REPARSE_POINT violation and rollback."""
+    if sys.platform != "win32":
+        pytest.skip("Windows NTFS junction test only")
     ws, store, snapshot_mgr, reaper, git_env = gate_env
     pre_sha = snapshot_mgr.create_turn_snapshot("turn-0")
 
@@ -1213,9 +1215,15 @@ def test_violation_hardlink_creation_rejected(gate_env):
     pre_sha = snapshot_mgr.create_turn_snapshot("turn-0")
 
     hl = ws / "hardlink_alias.py"
-    res = ctypes.windll.kernel32.CreateHardLinkW(str(hl), str(ws / "base.py"), None)
-    if res == 0:
-        check_strict_skip("Hardlink creation denied by OS")
+    if sys.platform == "win32":
+        res = ctypes.windll.kernel32.CreateHardLinkW(str(hl), str(ws / "base.py"), None)
+        if res == 0:
+            check_strict_skip("Hardlink creation denied by OS")
+    else:
+        try:
+            os.link(str(ws / "base.py"), str(hl))
+        except OSError as exc:
+            check_strict_skip(f"Hardlink creation denied by OS: {exc}")
 
     contract = AgentContract(agent_id="be", work_order="WO-001", allow=("*",), deny=(), write_mode="read-write")
     gate = DiffGate(workspace=ws, snapshot_manager=snapshot_mgr, role="Backend", contract=contract, reaper=reaper)
@@ -1307,6 +1315,8 @@ def test_violation_forged_mtime_and_size_detected_via_sha(gate_env):
 
 def test_violation_ntfs_alternate_data_stream_rejected(gate_env):
     """Attaching an alternate data stream triggers ADS_STREAM_DETECTED."""
+    if sys.platform != "win32":
+        pytest.skip("Windows NTFS ADS test only")
     ws, store, snapshot_mgr, reaper, git_env = gate_env
 
     target = ws / "clean.py"
@@ -1329,6 +1339,8 @@ def test_violation_ntfs_alternate_data_stream_rejected(gate_env):
 
 def test_directory_ads_violation_recording(gate_env):
     """NTFS Alternate Data Stream attached to a directory triggers ADS_STREAM_DETECTED."""
+    if sys.platform != "win32":
+        pytest.skip("Windows NTFS ADS test only")
     ws, store, snapshot_mgr, reaper, git_env = gate_env
     pre_sha = snapshot_mgr.create_turn_snapshot("turn-0")
 

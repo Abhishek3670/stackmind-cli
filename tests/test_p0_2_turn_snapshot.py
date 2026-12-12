@@ -378,6 +378,8 @@ def test_symlink_traversal_neutralized(test_env):
 
 def test_cleanup_does_not_descend_through_junction(test_env):
     """Untracked-file cleanup and restore do NOT descend through a planted junction."""
+    if sys.platform != "win32":
+        pytest.skip("Windows NTFS junction test only")
     ws, store, manager, head_sha, git_env, reaper = test_env
 
     (ws / "main.py").write_text("main()\n", encoding="utf-8")
@@ -428,6 +430,8 @@ def test_cleanup_does_not_descend_through_junction(test_env):
 def test_replace_tracked_dir_with_junction_restores_cleanly(test_env):
     """Replace a tracked directory with a junction to an outside folder;
     revert removes the junction first, restores a real dir, and writes nothing outside."""
+    if sys.platform != "win32":
+        pytest.skip("Windows NTFS junction test only")
     ws, store, manager, head_sha, git_env, reaper = test_env
 
     # 1. Pre-turn: create tracked directory with file

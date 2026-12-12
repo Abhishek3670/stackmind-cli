@@ -386,7 +386,7 @@ def test_terminal_state_restorer_windows_console_modes():
     state_mouse_on = AutonomousDeliveryState(session_id="test-s1")
     state_mouse_on.mouse_reporting_enabled = True
 
-    with patch("os.name", "nt"), patch("sys.stdin.isatty", return_value=True), patch("ctypes.WinDLL", return_value=mock_kernel32):
+    with patch("os.name", "nt"), patch("sys.stdin.isatty", return_value=True), patch("ctypes.WinDLL", return_value=mock_kernel32, create=True):
         with TerminalStateRestorer(state=state_mouse_on):
             # Check SetConsoleMode was called with ENABLE_MOUSE_INPUT (0x0010) set and QuickEdit (0x0040) cleared
             set_call = mock_kernel32.SetConsoleMode.call_args[0]
@@ -402,7 +402,7 @@ def test_terminal_state_restorer_windows_console_modes():
     state_mouse_off = AutonomousDeliveryState(session_id="test-s2")
     state_mouse_off.mouse_reporting_enabled = False
 
-    with patch("os.name", "nt"), patch("sys.stdin.isatty", return_value=True), patch("ctypes.WinDLL", return_value=mock_kernel32):
+    with patch("os.name", "nt"), patch("sys.stdin.isatty", return_value=True), patch("ctypes.WinDLL", return_value=mock_kernel32, create=True):
         with TerminalStateRestorer(state=state_mouse_off):
             set_call = mock_kernel32.SetConsoleMode.call_args[0]
             new_mode = set_call[1]

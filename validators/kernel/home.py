@@ -280,8 +280,11 @@ def get_project_slug(project_path: Path | str) -> str:
         'W:\\Aatish\\Stuff\\clean_tui_test' -> 'W_Aatish_Stuff_clean_tui_test'
         '/home/user/my_proj' -> 'home_user_my_proj'
     """
-    resolved = Path(project_path).resolve()
-    raw = str(resolved).strip()
+    raw_input = str(project_path).strip()
+    if re.match(r"^[A-Za-z]:[\\/]", raw_input):
+        raw = raw_input
+    else:
+        raw = str(Path(project_path).resolve()).strip()
     slug = re.sub(r"[:\\/]+", "_", raw)
     slug = slug.strip("_")
     slug = re.sub(r"_+", "_", slug)

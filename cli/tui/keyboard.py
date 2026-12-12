@@ -2760,8 +2760,11 @@ def poll_stream_key() -> str | None:
         return read_next_key(timeout=0.01)
     else:
         import select
-        fd = sys.stdin.fileno()
-        r, _, _ = select.select([fd], [], [], 0.0)
+        try:
+            fd = sys.stdin.fileno()
+            r, _, _ = select.select([fd], [], [], 0.0)
+        except Exception:
+            return None
         if not r:
             return None
         ch = os.read(fd, 1).decode("utf-8", errors="replace")
@@ -2795,8 +2798,11 @@ def poll_scroll_key() -> str | None:
         return None
     else:
         import select
-        fd = sys.stdin.fileno()
-        r, _, _ = select.select([fd], [], [], 0.0)
+        try:
+            fd = sys.stdin.fileno()
+            r, _, _ = select.select([fd], [], [], 0.0)
+        except Exception:
+            return None
         if not r:
             return None
         ch = os.read(fd, 1).decode("utf-8", errors="replace")

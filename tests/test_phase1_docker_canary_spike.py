@@ -550,6 +550,7 @@ def test_validate_sandbox_backend_surfaces_clear_docker_message(monkeypatch) -> 
     """cli.validate.validate_sandbox_backend emits clear actionable error/warning when Docker is unavailable."""
     from cli.validate import Severity, ValidationResult, validate_sandbox_backend
 
+    monkeypatch.delenv("STACKMIND_INSECURE_NO_SANDBOX", raising=False)
     monkeypatch.setattr(shutil_which_target := subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="down"))
 
     res_warn = ValidationResult()

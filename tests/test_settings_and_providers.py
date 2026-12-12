@@ -1185,19 +1185,22 @@ def test_read_field_input_raw_mode_windows_console(monkeypatch):
     mock_reader._get_input_handle.return_value = 100
     mock_reader.handle = 100
 
-    monkeypatch.setattr("os.name", "nt")
-    monkeypatch.setattr("sys.stdin.isatty", lambda: False)  # stdin isatty is False, but console handle exists!
-    monkeypatch.setattr("ctypes.WinDLL", lambda lib, **kw: mock_kernel32)
-    monkeypatch.setattr("cli.tui.keyboard._win32_reader", mock_reader)
-    monkeypatch.setattr("cli.tui.settings_panel.read_next_key", lambda: next(mock_events))
-    monkeypatch.setattr("cli.tui.settings_panel.disable_mouse_reporting", lambda s: None)
-    monkeypatch.setattr("cli.tui.settings_panel.enable_mouse_reporting", lambda s: None)
-    monkeypatch.setattr("cli.tui.settings_panel.drain_console_input", lambda: None)
-
     buf = io.StringIO()
     buf.isatty = lambda: True  # type: ignore
 
-    res = _read_field_input("Enter model name to add to Custom (OpenAI-compat): ", key_stream=None, state=state, stream=buf)
+    # Scope os.name='nt' strictly around the call so POSIX pytest failure
+    # formatting never tries to instantiate WindowsPath on Linux.
+    with monkeypatch.context() as mp:
+        mp.setattr("os.name", "nt")
+        mp.setattr("sys.stdin.isatty", lambda: False)  # stdin isatty is False, but console handle exists!
+        mp.setattr("ctypes.WinDLL", lambda lib, **kw: mock_kernel32, raising=False)
+        mp.setattr("cli.tui.keyboard._win32_reader", mock_reader)
+        mp.setattr("cli.tui.settings_panel.read_next_key", lambda: next(mock_events))
+        mp.setattr("cli.tui.settings_panel.disable_mouse_reporting", lambda s: None)
+        mp.setattr("cli.tui.settings_panel.enable_mouse_reporting", lambda s: None)
+        mp.setattr("cli.tui.settings_panel.drain_console_input", lambda: None)
+
+        res = _read_field_input("Enter model name to add to Custom (OpenAI-compat): ", key_stream=None, state=state, stream=buf)
     assert res == "custom-model"
     # Ensure ECHO (0x0004) and LINE_INPUT (0x0002) were disabled during execution
     calls = [c[0][1] for c in mock_kernel32.SetConsoleMode.call_args_list]

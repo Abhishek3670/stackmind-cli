@@ -104,12 +104,20 @@ def test_allowlist_is_tunable_per_sandbox(tmp_path: Path):
     authoritative.mkdir(parents=True, exist_ok=True)
     ws = ScratchWorkspace.create(authoritative, "sandbox-tuned")
     tight = ProcessSandbox(ws, env_allowlist=[])
-    result = run_py(tight, "import os; print(','.join(sorted(os.environ)))")
+    assert set(tight._child_env()) <= {"PATH"}
+    result = run_py(tight, "import os, json; print(json.dumps(dict(os.environ)))")
     assert result.returncode == 0
+    import json
+
+    child_env = json.loads(result.stdout.strip())
+    # On POSIX glibc/CPython (PEP 538), starting Python with no locale vars
+    # synthesizes LC_CTYPE=C.UTF-8 inside the child runtime itself.
+    if os.name != "nt" and child_env.get("LC_CTYPE") == "C.UTF-8":
+        child_env.pop("LC_CTYPE", None)
     # An empty allowlist must leak nothing from the parent environment. The only
     # permitted entry is the sandbox's own PATH (venv Scripts prepended by
     # _child_env), which is injected independently of the allowlist.
-    leaked = {k for k in result.stdout.strip().split(",") if k and k != "PATH"}
+    leaked = {k for k in child_env if k and k != "PATH"}
     assert not leaked, leaked
     # Default allowlist still contains the essentials.
     assert "PATH" in DEFAULT_ENV_ALLOWLIST

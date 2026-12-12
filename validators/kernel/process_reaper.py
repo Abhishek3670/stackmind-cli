@@ -376,6 +376,13 @@ class ServiceJobManager:
                         self._suspended_pids.add(pid)
                     finally:
                         kernel32.CloseHandle(h)
+        else:
+            for pid in self._get_all_service_pids():
+                try:
+                    os.kill(pid, signal.SIGSTOP)
+                    self._suspended_pids.add(pid)
+                except (ProcessLookupError, OSError):
+                    pass
 
     def resume_all(self) -> None:
         """Resume all persistent services after gate evaluation and restore complete."""
@@ -393,6 +400,13 @@ class ServiceJobManager:
                         ntdll.NtResumeProcess(h)
                     finally:
                         kernel32.CloseHandle(h)
+            self._suspended_pids.clear()
+        else:
+            for pid in list(self._suspended_pids):
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except (ProcessLookupError, OSError):
+                    pass
             self._suspended_pids.clear()
 
     def shutdown_services(self) -> list[int]:

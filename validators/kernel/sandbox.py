@@ -92,9 +92,12 @@ _SENTINEL = object()
 # every lock another parent thread held at fork time; it also disables vfork
 # when preexec_fn is set). The shim's own syscalls (getenv/setrlimit/execvp)
 # are async-signal-safe and do not malloc or take locks in glibc.
-_SHIM_SOURCE = r'''#include <sys/resource.h>
-#include <sys/types.h>
+_SHIM_SOURCE = r'''#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/types.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     const char *mem = getenv("STACKMIND_RLIMIT_BYTES");
@@ -111,8 +114,17 @@ int main(int argc, char **argv) {
         rl.rlim_max = (rlim_t)(secs + 1);
         setrlimit(RLIMIT_CPU, &rl);
     }
+    /* Strip wrapper-only env vars before handing off to the sandboxed child. */
+    unsetenv("STACKMIND_RLIMIT_BYTES");
+    unsetenv("STACKMIND_RLIMIT_CPU");
     if (argc < 2) return 125;
     execvp(argv[1], &argv[1]);
+    int saved_errno = errno;
+    if (saved_errno == ENOENT) {
+        fprintf(stderr, "Command execution '%s' failed: executable or file not found.\n", argv[1]);
+    } else {
+        fprintf(stderr, "Command execution '%s' failed: %s.\n", argv[1], strerror(saved_errno));
+    }
     return 127;
 }
 '''
@@ -132,10 +144,13 @@ def _ensure_posix_shim() -> str | None:
     binary = str(_SHIM_PATH)
     try:
         if _SHIM_PATH.exists():
-            # Trust the cached binary ONLY if the on-disk source is untouched:
-            # recompile whenever the source mtime is newer than the binary's,
-            # so a stale/modified source cannot silently keep an old binary.
-            if source_path.exists() and _SHIM_PATH.stat().st_mtime >= source_path.stat().st_mtime:
+            # Trust the cached binary ONLY if the on-disk source matches the
+            # current template and was not updated after the binary was built.
+            if (
+                source_path.exists()
+                and source_path.read_text(encoding="utf-8") == _SHIM_SOURCE
+                and _SHIM_PATH.stat().st_mtime >= source_path.stat().st_mtime
+            ):
                 return binary
         source_path.write_text(_SHIM_SOURCE, encoding="utf-8")
         subprocess.run(

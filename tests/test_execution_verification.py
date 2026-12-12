@@ -198,8 +198,9 @@ class TestWorkingDirectoryIsolation:
         result = runner.verify_contract(contract)
 
         assert result.status == VerificationStatus.PASS
-        # Working directory should be within workspace (not system root)
-        assert "Users" in result.stdout or "Temp" in result.stdout
+        # Working directory should be within isolated exec temp workspace (not system root)
+        out = result.stdout.strip()
+        assert "stackmind-exec-" in out or "Users" in out or "Temp" in out
 
 
 class TestSecretSanitization:

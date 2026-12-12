@@ -451,11 +451,16 @@ def test_keyboard_decodes_page_up_and_page_down():
     from unittest.mock import patch
 
     # Windows: \xe0 followed by 'I' (Page Up) and 'Q' (Page Down)
-    with patch("msvcrt.getwch", side_effect=["\xe0", "I"]):
-        assert _read_raw_key_windows() == Key.PAGE_UP
+    import sys
+    import types
 
-    with patch("msvcrt.getwch", side_effect=["\xe0", "Q"]):
-        assert _read_raw_key_windows() == Key.PAGE_DOWN
+    fake_msvcrt = types.SimpleNamespace(getwch=lambda: None)
+    with patch.dict(sys.modules, {"msvcrt": fake_msvcrt}):
+        with patch("msvcrt.getwch", side_effect=["\xe0", "I"]):
+            assert _read_raw_key_windows() == Key.PAGE_UP
+
+        with patch("msvcrt.getwch", side_effect=["\xe0", "Q"]):
+            assert _read_raw_key_windows() == Key.PAGE_DOWN
 
     # POSIX: \x1b followed by '[5~' (Page Up) and '[6~' (Page Down)
     with patch("os.read", side_effect=[b"\x1b", b"[5~"]):
@@ -767,7 +772,7 @@ def test_win32_reader_escape_sequences():
 
     # 1. SGR Mouse Wheel Up: \x1b followed by [<64;10;20M
     mock_events, mock_read = make_mocks("[<64;10;20M")
-    with patch("ctypes.WinDLL") as mock_dll:
+    with patch("ctypes.WinDLL", create=True) as mock_dll:
         instance = mock_dll.return_value
         instance.GetNumberOfConsoleInputEvents.side_effect = mock_events
         instance.ReadConsoleInputW.side_effect = mock_read
@@ -777,7 +782,7 @@ def test_win32_reader_escape_sequences():
 
     # 2. SGR Mouse Wheel Down: \x1b followed by [<65;10;20M
     mock_events, mock_read = make_mocks("[<65;10;20M")
-    with patch("ctypes.WinDLL") as mock_dll:
+    with patch("ctypes.WinDLL", create=True) as mock_dll:
         instance = mock_dll.return_value
         instance.GetNumberOfConsoleInputEvents.side_effect = mock_events
         instance.ReadConsoleInputW.side_effect = mock_read
@@ -787,7 +792,7 @@ def test_win32_reader_escape_sequences():
 
     # 3. Arrow Up: \x1b followed by [A
     mock_events, mock_read = make_mocks("[A")
-    with patch("ctypes.WinDLL") as mock_dll:
+    with patch("ctypes.WinDLL", create=True) as mock_dll:
         instance = mock_dll.return_value
         instance.GetNumberOfConsoleInputEvents.side_effect = mock_events
         instance.ReadConsoleInputW.side_effect = mock_read
@@ -797,7 +802,7 @@ def test_win32_reader_escape_sequences():
 
     # 4. Page Up: \x1b followed by [5~
     mock_events, mock_read = make_mocks("[5~")
-    with patch("ctypes.WinDLL") as mock_dll:
+    with patch("ctypes.WinDLL", create=True) as mock_dll:
         instance = mock_dll.return_value
         instance.GetNumberOfConsoleInputEvents.side_effect = mock_events
         instance.ReadConsoleInputW.side_effect = mock_read
@@ -816,7 +821,7 @@ def test_win32_reader_default_and_opt_in_flag():
         # 1. Default on interactive console: calls _read_raw_key_windows_v2
         with patch.dict(os.environ, {}, clear=True), \
              patch("cli.tui.keyboard._win32_reader._get_input_handle", return_value=123), \
-             patch("ctypes.WinDLL") as mock_windll, \
+             patch("ctypes.WinDLL", create=True) as mock_windll, \
              patch("cli.tui.keyboard._read_raw_key_windows_v2", return_value="v2_key") as mock_v2, \
              patch("cli.tui.keyboard._read_raw_key_windows", return_value="legacy_key") as mock_legacy:
             mock_windll.return_value.GetConsoleMode.return_value = 1

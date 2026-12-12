@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
@@ -1485,9 +1486,9 @@ class ToolGateway:
         target_path = self.workspace.path_for(target)
         rel_target = target_path.relative_to(self.workspace.root).as_posix() if target_path != self.workspace.root else "."
 
-        # Check if mypy is available in environment
+        # Check if mypy is available in the active Python environment
         mypy_bin = shutil.which("mypy")
-        if mypy_bin:
+        if mypy_bin and importlib.util.find_spec("mypy") is not None:
             try:
                 res = self.sandbox.run([sys.executable, "-m", "mypy", rel_target, "--ignore-missing-imports"], timeout=60)
                 errors = [line for line in res.stdout.splitlines() if ": error:" in line]
