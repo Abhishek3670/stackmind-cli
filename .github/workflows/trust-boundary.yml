@@ -58,7 +58,11 @@ jobs:
 
   full-suite-linux-flags-on:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     env:
       STACKMIND_REQUIRE_HARDLINK_PROBE: "1"
       STACKMIND_SANDBOX_BACKEND: "docker"
@@ -72,9 +76,41 @@ jobs:
         run: |
           TOOLCHAIN_ID=$(docker build -q -f validators/kernel/docker/Dockerfile.toolchain -t stackmind-sandbox-toolchain:py312 validators/kernel/docker)
           echo "STACKMIND_TOOLCHAIN_IMAGE=$TOOLCHAIN_ID" >> "$GITHUB_ENV"
-      - name: Run full non-legacy suite gated on pre-Phase-1 baseline (Linux, both flags ON)
+      - name: Run full non-legacy suite shard ${{ matrix.shard }}/4 (Linux, both flags ON)
         run: |
-          uv run --no-sync python scripts/run_quarantined_pytest.py --baseline tests/quarantine-pre-phase1-5ad0775.txt --strict-stale -- -q --tb=line -m "not v1_legacy"
+          uv run --no-sync python scripts/run_quarantined_pytest.py \
+            --baseline tests/quarantine-pre-phase1-5ad0775.txt \
+            --shard-index "${{ matrix.shard }}" \
+            --shard-count 4 \
+            --report-json "shard-report-${{ matrix.shard }}.json" \
+            -- -q --tb=line -m "not v1_legacy"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-full-suite-shard-${{ matrix.shard }}
+          path: shard-report-${{ matrix.shard }}.json
+
+  full-suite-linux-quarantine-gate:
+    runs-on: ubuntu-latest
+    needs: full-suite-linux-flags-on
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-full-suite-shard-*
+          path: shard-reports
+          merge-multiple: true
+      - name: Enforce full-suite quarantine & --strict-stale across shard union
+        run: |
+          uv run --no-sync python scripts/run_quarantined_pytest.py \
+            --baseline tests/quarantine-pre-phase1-5ad0775.txt \
+            --strict-stale \
+            --platform linux \
+            --aggregate shard-reports/shard-report-*.json
 
   full-suite-windows-flags-off:
     runs-on: windows-latest

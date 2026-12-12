@@ -22,11 +22,44 @@ def test_normalize_nodeid_handles_windows_backslashes() -> None:
     )
 
 
-def test_load_quarantine_allowlist_reads_tracked_baseline_87() -> None:
+def test_load_quarantine_allowlist_reads_tracked_baseline_79_win32_and_77_linux() -> None:
     baseline = Path(__file__).resolve().parent / "quarantine-pre-phase1-5ad0775.txt"
-    entries = load_quarantine_allowlist(baseline)
-    assert len(entries) == 87
-    assert "tests/test_tool_hardening.py::test_consecutive_tool_failures_halt_loop" in entries
+    win_entries = load_quarantine_allowlist(baseline, platform="win32")
+    linux_entries = load_quarantine_allowlist(baseline, platform="linux")
+    assert len(win_entries) == 79
+    assert len(linux_entries) == 77
+    assert "tests/test_tool_hardening.py::test_consecutive_tool_failures_halt_loop" in linux_entries
+    assert (
+        "tests/test_tui_alternate_buffer_and_layout.py::test_render_full_screen_workspace_preserves_ansi_styling_and_badges"
+        in win_entries
+    )
+    assert (
+        "tests/test_tui_alternate_buffer_and_layout.py::test_render_full_screen_workspace_preserves_ansi_styling_and_badges"
+        not in linux_entries
+    )
+
+
+def test_load_quarantine_allowlist_platform_filtering_and_unknown_tag(tmp_path: Path) -> None:
+    cfg = tmp_path / "bl.txt"
+    cfg.write_text(
+        "[win32] tests/a.py::test_win\n"
+        "[linux] tests/a.py::test_lin\n"
+        "tests/a.py::test_all\n",
+        encoding="utf-8",
+    )
+    assert load_quarantine_allowlist(cfg, platform="win32") == {
+        "tests/a.py::test_win",
+        "tests/a.py::test_all",
+    }
+    assert load_quarantine_allowlist(cfg, platform="linux") == {
+        "tests/a.py::test_lin",
+        "tests/a.py::test_all",
+    }
+
+    bad = tmp_path / "bad.txt"
+    bad.write_text("[solaris] tests/a.py::test_x\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown quarantine platform tag"):
+        load_quarantine_allowlist(bad, platform="linux")
 
 
 def test_load_quarantine_allowlist_fails_closed_when_missing_or_empty(tmp_path: Path) -> None:
@@ -144,3 +177,71 @@ def test_runner_fails_on_unexpected_or_stale_and_passes_when_exact_match(tmp_pat
     assert res_stale.returncode == 1
     assert "STALE:" in res_stale.stderr
     assert "test_ok" in res_stale.stderr
+
+
+def test_sharded_reports_and_aggregate_strict_stale(tmp_path: Path) -> None:
+    sample_test = tmp_path / "test_sharded.py"
+    sample_test.write_text(
+        "def test_ok_1():\n    assert True\n\n"
+        "def test_ok_2():\n    assert True\n\n"
+        "def test_known_fail():\n    assert False\n",
+        encoding="utf-8",
+    )
+    script = Path(__file__).resolve().parent.parent / "scripts" / "run_quarantined_pytest.py"
+    baseline = tmp_path / "bl.txt"
+    baseline.write_text("test_sharded.py::test_known_fail\n", encoding="utf-8")
+
+    # Run 2 shards and write JSON reports
+    reports = []
+    for idx in range(2):
+        rep = tmp_path / f"shard-{idx}.json"
+        reports.append(str(rep))
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--baseline",
+                str(baseline),
+                "--shard-index",
+                str(idx),
+                "--shard-count",
+                "2",
+                "--report-json",
+                str(rep),
+                "--",
+                "-q",
+                "--rootdir",
+                str(tmp_path),
+                "-o",
+                "testpaths=.",
+                "test_sharded.py",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+
+    # Aggregate with --strict-stale -> passes because test_known_fail failed in one shard
+    agg_ok = subprocess.run(
+        [sys.executable, str(script), "--baseline", str(baseline), "--strict-stale", "--aggregate", *reports],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert agg_ok.returncode == 0, agg_ok.stderr
+
+    # Extra stale entry in baseline -> aggregate --strict-stale fails closed
+    stale_bl = tmp_path / "stale_bl.txt"
+    stale_bl.write_text("test_sharded.py::test_known_fail\ntest_sharded.py::test_ok_1\n", encoding="utf-8")
+    agg_stale = subprocess.run(
+        [sys.executable, str(script), "--baseline", str(stale_bl), "--strict-stale", "--aggregate", *reports],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert agg_stale.returncode == 1
+    assert "STALE:" in agg_stale.stderr
