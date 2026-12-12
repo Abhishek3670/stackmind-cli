@@ -236,6 +236,7 @@ def test_provider_defaults_are_checked_without_creating_configuration(tmp_path):
 def test_daemon_reuses_healthy_endpoint_without_starting(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(startup, "_wait_for_health", lambda url, timeout: calls.append(url) or True)
+    monkeypatch.setattr("cli.daemon.daemon_trust_status", lambda _url: {"hardened": True})
     daemon, url = startup.ensure_daemon(tmp_path, "http://daemon.test")
     assert daemon is None
     assert url == "http://daemon.test"
