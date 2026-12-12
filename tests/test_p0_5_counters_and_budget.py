@@ -227,7 +227,7 @@ def test_happy_path_reaches_complete_within_default_budget(tmp_path: Path):
     (tmp_path / "PLAN.md").write_text("# Approved Plan\n\nGoal.\n", encoding="utf-8")
     state.plan_id = "PLAN-001"
     state.integration_evidence = {"passed": True}
-    final_pass(tmp_path, "run-test-happy", "PLAN-001", [])
+    final_pass(tmp_path, "run-test-happy", "PLAN-001", [], state=state)
     state.phase = Phase.GITOPS
     state.gitops_operation_id = "op-gitops"
     mgr.operations["op-gitops"] = {"operation_id": "op-gitops", "status": "COMPLETED", "result": {"status": "completed"}}

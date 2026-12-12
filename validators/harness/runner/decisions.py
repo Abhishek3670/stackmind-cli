@@ -196,10 +196,19 @@ class _DecisionsMixin:
                 'entries': [entry.text for entry in bundle.entries],
             }
 
+        from validators.kernel.sandbox import create_execution_sandbox
+
+        try:
+            sandbox = create_execution_sandbox(workspace)
+        except Exception:
+            sandbox = None
+
         gateway = ToolGateway(
             workspace=workspace, boundary=boundary, contract=contract, policy=policy,
             session_id=f'harness-{self.agent}-{task.identifier}', attempt_id=attempt_id,
             actor_id=self.agent, provider_id=self.backend_id, graph_query=graph_query,
+            sandbox=sandbox,
+            operation_id=getattr(task, 'identifier', None),
         )
         return GovernedToolRuntime(workspace=workspace, gateway=gateway)
 

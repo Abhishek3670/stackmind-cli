@@ -9,6 +9,7 @@ Implements four validation layers per D030 §7:
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -1654,7 +1655,7 @@ def auto_fix(sync_path: Path, issues: list[Issue]) -> int:
 # ─── Main Entry Point ────────────────────────────────────────────
 
 
-def validate(project_path: Path, fix: bool = False) -> ValidationResult:
+def validate(project_path: Path, fix: bool = False, check_sandbox: bool | None = None) -> ValidationResult:
     """Run full validation on a stackmind runtime.
 
     Args:
@@ -1700,6 +1701,21 @@ def validate(project_path: Path, fix: bool = False) -> ValidationResult:
     # Layer 5: knowledge registry identity invariants
     validate_knowledge_layer(project_path, result)
 
+    # Layer 6: execution sandbox backend readiness & flag invariants
+    from validators.kernel.control_store import validate_security_flag_combination
+
+    combo_ok, combo_msg = validate_security_flag_combination()
+    if not combo_ok:
+        result.issues.append(Issue(
+            layer="Sandbox",
+            severity=Severity.ERROR,
+            message=combo_msg,
+            path="sandbox",
+        ))
+    docker_requested = os.environ.get("STACKMIND_SANDBOX_BACKEND", "").strip().lower() == "docker"
+    if check_sandbox or (check_sandbox is None and docker_requested):
+        validate_sandbox_backend(result)
+
     # Auto-fix if requested
     if fix:
         fixable = [i for i in result.issues if i.auto_fixable]
@@ -1724,4 +1740,35 @@ def validate_knowledge_layer(project_path: Path, result: ValidationResult) -> No
             severity=Severity.ERROR,
             message=issue.message,
             path=issue.path,
+        ))
+
+
+def validate_sandbox_backend(
+    result: ValidationResult,
+    *,
+    require_docker: bool | None = None,
+) -> None:
+    """Validate DockerSandbox readiness and flag combinations so operators get clear diagnostics."""
+    from validators.kernel.control_store import validate_security_flag_combination
+    from validators.kernel.sandbox import DockerSandbox
+
+    combo_ok, combo_msg = validate_security_flag_combination()
+    if not combo_ok:
+        result.issues.append(Issue(
+            layer="Sandbox",
+            severity=Severity.ERROR,
+            message=combo_msg,
+            path="sandbox",
+        ))
+
+    if require_docker is None:
+        require_docker = os.environ.get("STACKMIND_SANDBOX_BACKEND", "").strip().lower() == "docker"
+    insecure_bypass = os.environ.get("STACKMIND_INSECURE_NO_SANDBOX", "").strip() == "1"
+    ready, msg = DockerSandbox.check_readiness(insecure_no_sandbox=insecure_bypass)
+    if not ready:
+        result.issues.append(Issue(
+            layer="Sandbox",
+            severity=Severity.ERROR if require_docker else Severity.WARN,
+            message=msg,
+            path="docker",
         ))

@@ -110,14 +110,7 @@ class _ReviewMixin:
                 targets.setdefault(target, text)
         if not targets:
             evidence_text = f"{blocker_text}\n{err_msg}"
-            search_dirs = [
-                ws / ".sync" / "reviews" / "qa",
-                ws / ".sync" / "inbox" / "claude",
-                ws / ".sync" / "inbox" / "claude" / "_read",
-                ws / ".sync" / "reviews",
-                ws / ".sync" / "qa" / "verdicts",
-            ]
-            for d in search_dirs:
+            for d in self._verdict_search_dirs(ws):
                 if d.is_dir():
                     for f in d.iterdir():
                         if not f.is_file():
@@ -201,19 +194,27 @@ class _ReviewMixin:
             # Rework phase grants a fresh retry budget for fixing defects
             state.retry_counts[target_id] = 0
             target_op = self._find_latest_wo_operation(state, target_id)
+            target_op_id = None
             if target_op and target_op.get("operation_id"):
                 target_op_id = str(target_op["operation_id"])
-                if target_op_id not in state.ignored_operation_ids:
-                    state.ignored_operation_ids.append(target_op_id)
             self._unarchive_work_order(ws, target_id)
             if target_id not in state.worker_wo_ids:
                 state.worker_wo_ids.append(target_id)
             if state.published_wo_ids and target_id not in state.published_wo_ids:
                 state.published_wo_ids.append(target_id)
 
+            prev_tx_raw = (getattr(state, "repair_transactions", None) or {}).get(target_id)
+            prev_tx = dict(prev_tx_raw) if isinstance(prev_tx_raw, dict) else None
+            had_prev_tx = target_id in (getattr(state, "repair_transactions", None) or {})
             tx = None
             if hasattr(self, "_freeze_repair_transaction"):
-                tx, tx_halt = self._freeze_repair_transaction(state, ws, target_id, finding_text=finding or feedback)
+                tx, tx_halt = self._freeze_repair_transaction(
+                    state,
+                    ws,
+                    target_id,
+                    finding_text=finding or feedback,
+                    pre_repair_operation_id=target_op_id,
+                )
                 if tx_halt is not None:
                     return tx_halt
 
@@ -227,6 +228,12 @@ class _ReviewMixin:
                     f"test suite (QA owns it):\n{_f}\n\nQA finding context:\n{feedback}"
                 )
 
+            def _rollback_review_tx() -> None:
+                if prev_tx is not None and had_prev_tx:
+                    state.repair_transactions[target_id] = prev_tx
+                elif not had_prev_tx and isinstance(getattr(state, "repair_transactions", None), dict):
+                    state.repair_transactions.pop(target_id, None)
+
             try:
                 if self._retry_worker(
                     state,
@@ -235,23 +242,23 @@ class _ReviewMixin:
                     _rework_prompt,
                     idempotency_key=(tx or {}).get("idempotency_key"),
                 ):
+                    if target_op_id and target_op_id not in state.ignored_operation_ids:
+                        state.ignored_operation_ids.append(target_op_id)
+                    if tx is not None and getattr(self, "_last_dispatched_op_id", None):
+                        tx["repair_operation_id"] = self._last_dispatched_op_id
                     dispatched.append(target_id)
                     self._archive_verdicts_for_wo(target_id, ws)
+                else:
+                    _rollback_review_tx()
             except OperationContentionError:
-                pass
+                _rollback_review_tx()
 
         # Consume the verdict files that named or contributed to the targets so the stale
         # NEEDS_CHANGES cannot re-trigger rework or poison D024's
         # rejection-first verdict ordering after the fix lands.
         to_archive = list(verdict_hits)
         if not to_archive:
-            search_dirs = [
-                ws / ".sync" / "inbox" / "claude",
-                ws / ".sync" / "inbox" / "claude" / "_read",
-                ws / ".sync" / "reviews",
-                ws / ".sync" / "qa" / "verdicts",
-            ]
-            for d in search_dirs:
+            for d in self._verdict_search_dirs(ws):
                 if d.is_dir():
                     for f in d.iterdir():
                         if f.is_file() and any(k in f.name.lower() for k in ("verdict", "review")):
@@ -278,6 +285,57 @@ class _ReviewMixin:
         state.qa_rework_targets[qa_wo_id] = dispatched
         return AdvanceResult.WAITING_FOR_OPERATION
 
+    def _verdict_search_dirs(self, ws: Path) -> list[Path]:
+        """Return verdict search paths: strictly ControlStore under v2, .sync/ under legacy v1."""
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+        if is_control_store_v2_enabled():
+            store = ControlStore.for_project(ws)
+            dirs_v2: list[Path] = []
+            verdicts_dir = store.control_root / "verdicts"
+            if verdicts_dir.is_dir():
+                dirs_v2.append(verdicts_dir)
+            inbox_root_v2 = store.control_root / "inbox"
+            if inbox_root_v2.is_dir():
+                for child in sorted(inbox_root_v2.iterdir()):
+                    if child.is_dir() and child.name not in ("CEO", "_read", "_deferred"):
+                        dirs_v2.append(child)
+            return dirs_v2
+
+        dirs: list[Path] = [
+            ws / ".sync" / "reviews" / "qa",
+            ws / ".sync" / "inbox" / "claude",
+            ws / ".sync" / "inbox" / "claude" / "_read",
+            ws / ".sync" / "reviews",
+            ws / ".sync" / "qa" / "verdicts",
+        ]
+        seen: set[Path] = set(dirs)
+        for worker in ("codex", "gemini"):
+            w_inbox = ws / ".sync" / "inbox" / worker
+            if w_inbox not in seen:
+                dirs.append(w_inbox)
+                seen.add(w_inbox)
+        inbox_root = ws / ".sync" / "inbox"
+        if inbox_root.is_dir():
+            for child in sorted(inbox_root.iterdir()):
+                if child.is_dir() and child.name not in ("CEO", "claude", "_read", "_deferred"):
+                    if child not in seen:
+                        dirs.append(child)
+                        seen.add(child)
+        if is_control_store_v2_enabled():
+            store = ControlStore.for_project(ws)
+            v2_verdicts = store.control_root / "verdicts"
+            if v2_verdicts not in seen:
+                dirs.append(v2_verdicts)
+                seen.add(v2_verdicts)
+            v2_inbox = store.control_root / "inbox"
+            if v2_inbox.is_dir():
+                for child in sorted(v2_inbox.iterdir()):
+                    if child.is_dir() and child not in seen:
+                        dirs.append(child)
+                        seen.add(child)
+        return dirs
+
     def _find_qa_defect_verdicts(
         self, ws: Path, qa_wo_id: str, state: RunState | None = None,
     ) -> list[tuple[str, str, Path]]:
@@ -287,14 +345,7 @@ class _ReviewMixin:
         place; the caller archives them only when rework is actually routed.
         """
         hits: list[tuple[str, str, Path]] = []
-        search_dirs = [
-            ws / ".sync" / "reviews" / "qa",
-            ws / ".sync" / "inbox" / "claude",
-            ws / ".sync" / "inbox" / "claude" / "_read",
-            ws / ".sync" / "reviews",
-            ws / ".sync" / "qa" / "verdicts",
-        ]
-        for d in search_dirs:
+        for d in self._verdict_search_dirs(ws):
             if not d.is_dir():
                 continue
             for f in sorted(d.iterdir()):
@@ -404,7 +455,12 @@ class _ReviewMixin:
         """Move consumed NEEDS_CHANGES verdicts out of every verdict search path."""
         import shutil
         import uuid
-        archive = ws / ".sync" / "reviews" / "_consumed"
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+        if is_control_store_v2_enabled():
+            archive = ControlStore.for_project(ws).control_root / "verdicts" / "_consumed"
+        else:
+            archive = ws / ".sync" / "reviews" / "_consumed"
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         for _target, _text, path in hits:
             if not path.is_file():
@@ -424,16 +480,9 @@ class _ReviewMixin:
         import uuid
         archive = ws / ".sync" / "reviews" / "_consumed"
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        search_dirs = [
-            ws / ".sync" / "reviews" / "qa",
-            ws / ".sync" / "inbox" / "claude",
-            ws / ".sync" / "inbox" / "claude" / "_read",
-            ws / ".sync" / "reviews",
-            ws / ".sync" / "qa" / "verdicts",
-        ]
         deliv_path = self._get_wo_deliverable_path(wo_id, ws)
         deliv_name = Path(deliv_path).name if deliv_path else None
-        for d in search_dirs:
+        for d in self._verdict_search_dirs(ws):
             if not d.is_dir():
                 continue
             for f in list(d.iterdir()):
@@ -1954,6 +2003,7 @@ class _ReviewMixin:
             # Any prior QA verdict for a corrected deliverable must be invalidated;
             # the fresh review is the only thing that can re-authorise acceptance.
             review_gate.archive_qa_verdict(ws, wo_id, suffix="invalidated-final-review")
+            state.completed_qa_operations.pop(wo_id, None)
             self._unarchive_work_order(ws, wo_id)
             if wo_id not in state.worker_wo_ids:
                 state.worker_wo_ids.append(wo_id)

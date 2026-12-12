@@ -7,9 +7,10 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Mapping
 
-_SECRET_DIRECTORY_NAMES = {".git", ".sync/runtime", ".sync/snapshots"}
+_SECRET_DIRECTORY_NAMES = {".git", ".sync/runtime", ".sync/snapshots", ".stackmindcli"}
 _SECRET_NAME_PATTERNS = (
     ".git", ".env", ".env.*", "*secret*", "*credential*",
+    ".daemon_token", "daemon.token",
     "token", "token.*", "tokens.json", "tokens.txt", "*.token",
     "access_token", "access_token.*", "api_token", "api_token.*",
     "auth_token", "auth_token.*", "refresh_token", "refresh_token.*",

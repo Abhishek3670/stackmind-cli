@@ -553,6 +553,8 @@ def compile_authoring_artifacts(
     # ── Contracts: identity normalization + deliverable scope ────────
     wo_assignees: dict[str, str] = {}
     wo_deliverables: dict[str, str] = {}
+    wo_deliverable_types: dict[str, str] = {}
+    wo_types: dict[str, str] = {}
     for sub in ("ACTIVE", "COMPLETED", "BLOCKED"):
         sub_d = ws / ".sync" / "work-orders" / sub
         if sub_d.is_dir():
@@ -560,11 +562,13 @@ def compile_authoring_artifacts(
                 wdata = _load_yaml_mapping(p)
                 if isinstance(wdata, dict):
                     wid = str(wdata.get("id") or p.stem)
+                    if wid not in wo_types and wdata.get("type"):
+                        wo_types[wid] = str(wdata.get("type")).strip().upper()
                     if wid not in wo_assignees:
                         ass = wdata.get("assigned_agents")
                         prim = (
                             str(ass[0]).strip().lower()
-                            if isinstance(ass, list) and ass else ""
+                            if isinstance(ass, list) and ass else str(wdata.get("assigned_to") or "").strip().lower()
                         )
                         if prim:
                             wo_assignees[wid] = prim
@@ -574,6 +578,9 @@ def compile_authoring_artifacts(
                             dp = _normalize_rel(deliv.get("path"))
                             if dp:
                                 wo_deliverables[wid] = dp
+                            dt = str(deliv.get("type") or "").strip().lower()
+                            if dt:
+                                wo_deliverable_types[wid] = dt
 
     for contract_path in sorted(contracts_dir.glob("*.yaml")) if contracts_dir.is_dir() else []:
         rel = contract_path.relative_to(ws).as_posix()
@@ -659,8 +666,76 @@ def compile_authoring_artifacts(
                     cur_allow.append({"module": rule})
                     _mark(rel, f"+scope.allow: {rule} (root alias for non-existent src/{rule})", data, contract_path)
 
-        # Sanitize contradictory deny rules: remove broad deny patterns
-        # (e.g. .sync/**) that would negate an explicitly allowed rule.
+        # Enforce structured (role, work_order.type, phase) capability ceiling — never from prose.
+        from validators.kernel.capability_ceilings import (
+            ALWAYS_DENIED_PREFIXES,
+            check_contract_against_ceiling,
+            is_execution_bearing_path,
+            parse_restricted_glob,
+        )
+
+        c_role = (
+            str(data.get("agent_id") or "").strip()
+            or wo_assignees.get(wo_ref, "")
+            or (
+                str((data.get("identity") or {}).get("role") or "")
+                if isinstance(data.get("identity"), dict) else ""
+            )
+        )
+        c_wo_type = wo_types.get(wo_ref, "FEATURE")
+        wo_deliv_path = wo_deliverables.get(wo_ref, "")
+        wo_deliv_type = wo_deliverable_types.get(wo_ref, "")
+
+        cur_allow_raw = scope.get("allow")
+        if isinstance(cur_allow_raw, list):
+            ceiling_kept = []
+            stripped_ceiling: list[str] = []
+            for item in cur_allow_raw:
+                pat = str((item.get("module") or item.get("target") or item.get("path")) if isinstance(item, dict) else item or "").strip()
+                chk = check_contract_against_ceiling(
+                    allow_rules=[pat],
+                    role=str(c_role),
+                    wo_type=c_wo_type,
+                    phase="executing",
+                )
+                # Explicit AUDIT/RESEARCH report deliverable (e.g. GAP_ANALYSIS_UIUX.md, type='doc'):
+                # preserve only its exact declared non-protected, non-execution-bearing doc deliverable.
+                is_declared_audit_doc = False
+                if (
+                    not chk.allowed
+                    and c_wo_type in ("AUDIT", "RESEARCH")
+                    and wo_deliv_type == "doc"
+                    and pat
+                    and wo_deliv_path
+                    and pat.strip().lstrip("./") == wo_deliv_path
+                ):
+                    try:
+                        parsed = parse_restricted_glob(pat)
+                        low_p = parsed.prefix_lower
+                        if (
+                            parsed.kind == "exact"
+                            and not low_p.startswith((".sync/", ".git/", ".env"))
+                            and low_p not in (".sync", ".git", ".env")
+                            and not is_execution_bearing_path(low_p)
+                        ):
+                            is_declared_audit_doc = True
+                    except Exception:
+                        is_declared_audit_doc = False
+                if chk.allowed or is_declared_audit_doc:
+                    ceiling_kept.append(item)
+                elif pat:
+                    stripped_ceiling.append(pat)
+            if stripped_ceiling:
+                scope["allow"] = ceiling_kept
+                _mark(
+                    rel,
+                    f"-scope.allow: {', '.join(stripped_ceiling)} (exceeds structured capability ceiling)",
+                    data,
+                    contract_path,
+                )
+
+        # Sanitize contradictory deny rules WITHOUT ever removing mandatory security boundaries
+        # (.sync/**, .git/**, .env, .env.*).
         deny_list = scope.get("deny")
         allow_list = scope.get("allow")
         if isinstance(deny_list, list) and isinstance(allow_list, list):
@@ -671,12 +746,16 @@ def compile_authoring_artifacts(
                     allow_rules.append(str(p))
 
             from validators.kernel.contract import ContractEvaluator
+            protected_denies = {d.lower() for d in ALWAYS_DENIED_PREFIXES} | {".git", ".sync"}
             filtered_deny = []
             removed_deny: list[str] = []
             for d_item in deny_list:
                 d_pat = (d_item.get("module") or d_item.get("target") or d_item.get("path")) if isinstance(d_item, dict) else d_item
                 d_str = str(d_pat or "")
                 lower_d = d_str.lower().strip().lstrip("./")
+                if lower_d in protected_denies or lower_d.startswith((".git/", ".sync/", ".env")):
+                    filtered_deny.append(d_item)
+                    continue
                 is_deliverable_or_code = (
                     lower_d in ("index.html", "main.js", "style.css", "app.py")
                     or lower_d.endswith(".html")

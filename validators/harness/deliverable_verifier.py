@@ -402,10 +402,12 @@ class DeliverableVerifier:
             node_bin = shutil.which("node")
             if node_bin:
                 try:
-                    proc = subprocess.run(
-                        [node_bin, "--check", str(path)],
-                        capture_output=True,
-                        text=True,
+                    from validators.kernel.sandbox import ProcessSandbox
+                    from validators.kernel.workspace import ScratchWorkspace
+
+                    sb_root = path.parent
+                    proc = ProcessSandbox(ScratchWorkspace(sb_root, sb_root, "js-syntax")).run(
+                        [node_bin, "--check", path.name],
                         timeout=10,
                     )
                     if proc.returncode != 0:

@@ -49,6 +49,8 @@ It does not replace a full test run.
 | Test lines | 110,793 | `wc -l` |
 | Collected tests | 4,117 | `python -m pytest --collect-only -q` |
 | Collection time | 3.36 seconds | Same command |
+| Full suite result | 3,949 passed, 165 failed, 4 skipped, 1 xfailed | `python -m pytest` |
+| Full suite duration | 1,071.97 seconds (17:51) | Same command |
 | Top-level CLI commands | 19 | `python -m cli.main --help` |
 | Package version | 3.22.0 | `pyproject.toml`, `cli/__init__.py` |
 | Runtime version in new instances | 3.1.0 | `cli/init.py` |
@@ -71,6 +73,7 @@ It does not replace a full test run.
 | `python -m cli.main learn --help` | Pass. Listed learn subcommands |
 | `python -m cli.main projects --help` | Pass. Listed project subcommands |
 | `python -m pytest --collect-only -q` | Pass. 4,117 tests collected |
+| `python -m pytest` | Fail. 165 failed, 3,949 passed, 4 skipped, 1 xfailed in 1,071.97s |
 | `python -m pytest tests/test_harness_validation_task_fails_closed_when_unstructured.py` | Fail. File not found |
 | `find` for CI and container files | No files found |
 
@@ -316,7 +319,7 @@ Primary source files:
 
 The guide marks these items as unverified or requires verification:
 
-- Full test suite status.
+- Failing test triage. The suite result is known, but each failure is not triaged.
 - Fresh install in a clean environment.
 - Fresh `init` and `validate` behavior.
 - Migration apply and rollback.
@@ -482,14 +485,59 @@ Windows paths in source code are normalized in the documentation.
 - `stackmind tui`
 - `stackmind graph build`
 - `stackmind harness run-once`
-- `python -m pytest` (full suite)
 - `ruff check .`
 - `python -m build`
 
 These commands match the CLI definitions and `pyproject.toml`.
 They were not executed in this review because they create or modify runtime state.
 
-### 7.3 Command caveats
+### 7.3 Full test suite result
+
+The full suite was executed on 2026-12-10.
+
+```text
+165 failed, 3949 passed, 4 skipped, 1 xfailed in 1071.97s (0:17:51)
+```
+
+The process exit code was 1.
+The suite is not green.
+
+The largest failure groups by file were:
+
+| Test file | Failures |
+|---|---|
+| `tests/test_lifecycle_supervisor.py` | 17 |
+| `tests/test_p0_6_timeouts_and_liveness.py` | 15 |
+| `tests/test_interactive_chat_ux.py` | 10 |
+| `tests/test_bootstrap_planning.py` | 9 |
+| `tests/test_sdp_fix_008b_dependency_integrity.py` | 7 |
+| `tests/test_thinking_delta_formatting.py` | 5 |
+| `tests/test_sdp_fix_009_hf2_integrity.py` | 5 |
+| `tests/test_authoring_collision_resolution.py` | 5 |
+
+The failure list also includes supervisor, daemon, MCP, TUI, provider streaming, authoring, and tool-hardening tests.
+This review did not triage each failure.
+The four source and test files that were already modified in the working tree may contribute to some failures.
+
+#### Targeted verification update — 2026-12-11
+
+Two supervisor regressions were fixed in `validators/kernel/daemon/supervisor/dependencies.py` and `validators/kernel/daemon/supervisor/execution.py`.
+
+| Check | Result |
+|---|---|
+| `tests/test_sdp_fix_008b_dependency_integrity.py` | 45 passed |
+| `tests/test_sdp_fix_008b_hf1_integrity.py` and `tests/test_sdp_fix_008a_dispatch_reliability.py` | 75 passed |
+| Remaining seven largest failing suites from the table above | 66 failed, 172 passed at the time of the combined run |
+| Related dependency freshness, auto-rewire, and manifest suites | 35 passed, 1 failed |
+| `tests/test_authoring_collision_resolution.py` after a later uncommitted change | 4 failed, 11 passed |
+
+The one related failure is `test_missing_manifest_external_modules_escalates_to_architecture`.
+It fails identically at `HEAD`, so it is not caused by the supervisor fix.
+The 66 failures in the other seven largest suites are the same failures recorded in the baseline run.
+A later uncommitted change to `validators/kernel/daemon/authoring.py` reduced the authoring suite from 5 failures to 4, but the seven suites were not rerun together after that change.
+The full suite was not rerun after the fix, so the total pass and fail counts in Section 2.1 remain the baseline counts.
+
+### 7.4 Command caveats
 
 - `python -m build` requires the `build` package. It is not a declared dependency.
 - `stackmind tui` starts a daemon and changes terminal state. It was not run in this review.
@@ -600,7 +648,7 @@ It refers to `docs/roadmap/` and `docs/rfcs/` as design sources only.
 
 | ID | Item | Why it matters | Suggested check |
 |---|---|---|---|
-| V-01 | Full test suite status | The guide cannot claim a passing suite | Run `python -m pytest` and record failures |
+| V-01 | Failing test triage | The suite has 165 baseline failures; 008b integrity is now green, but about 65 failures remain in the other seven largest suites | Triage the remaining failures, rerun the full suite, and update the counts |
 | V-02 | Fresh install | The setup commands are documented but not executed | Create a clean venv and run `pip install -e ".[dev]"` |
 | V-03 | Fresh init and validate | The init workflow is central | Run `stackmind init` in a temporary directory and `stackmind validate` |
 | V-04 | Migration apply and rollback | Runtime upgrades depend on it | Copy a runtime instance and run `migrate`, `--check`, `--rollback` |
@@ -647,6 +695,7 @@ It refers to `docs/roadmap/` and `docs/rfcs/` as design sources only.
 | Separation of facts and assumptions | Pass |
 | Readability for a new engineer | Pass with the recommended reading order |
 | Absence of unsupported claims | Pass; unverified items are marked |
+| Full test result recorded | Pass; 165 failed, 3,949 passed, 4 skipped, 1 xfailed |
 
 ---
 
@@ -661,7 +710,7 @@ They separate implemented behavior from unverified behavior.
 
 The main open risks are:
 
-1. The full test suite was not run.
+1. The full test suite has 165 failures.
 2. The setup and migration commands were not executed.
 3. The README and code differ on the turn budget and projection contents.
 4. The repository has no CI or container configuration.

@@ -933,20 +933,11 @@ def evaluate_dependencies(
 
     records = load_all_work_orders(root)
     ref = records.get(wo_id)
-    if ref is not None and (
+    is_completed = ref is not None and (
         ref.bucket == "COMPLETED"
         or str(ref.data.get("status", "")).upper() == "COMPLETED"
         or bool(ref.data.get("completion"))
-    ):
-        return DependencyResult(
-            work_order_id=wo_id,
-            status=DependencyStatus.SATISFIED,
-            code="DEPENDENCIES_SATISFIED",
-            detail="work order is already completed",
-            evaluated_at=evaluated_at,
-            dependencies=declaration.dependencies,
-            fingerprint=_fingerprint({"wo": wo_id, "status": "completed"}),
-        )
+    )
     revision = ref.revision if ref is not None else None
     contract_rev = contract_revision(root, wo_id)
 
@@ -979,6 +970,28 @@ def evaluate_dependencies(
         )
         for dep_id in declaration.dependencies
     )
+
+    # Completed work orders keep retrospective exemption for missing/superseded
+    # historical links unless their own evidence was marked stale or an upstream
+    # prerequisite was reopened/invalidated.
+    if is_completed and not (ref and ref.data.get("evidence_stale")) and not any(
+        obs.state
+        in (
+            PrerequisiteState.COMPLETED_STALE,
+            PrerequisiteState.REOPENED,
+            PrerequisiteState.ACTIVE,
+        )
+        for obs in observations
+    ):
+        return DependencyResult(
+            work_order_id=wo_id,
+            status=DependencyStatus.SATISFIED,
+            code="DEPENDENCIES_SATISFIED",
+            detail="work order is already completed",
+            evaluated_at=evaluated_at,
+            dependencies=declaration.dependencies,
+            fingerprint=_fingerprint({"wo": wo_id, "status": "completed"}),
+        )
 
     wo_data = ref.data if ref is not None else load_work_order(root, wo_id) or {}
     wo_type = str(wo_data.get("type", "")).upper().strip()

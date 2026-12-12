@@ -41,6 +41,22 @@ from .work_order_ops import (
 )
 
 
+class SecurityBoundaryProbeError(PermissionError):
+    """Raised on high-severity security boundary denials (.daemon_token, loopback, host store, escape)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        incident: dict[str, Any] | None = None,
+        event_payload: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.incident = incident
+        self.event_payload = event_payload
+        self.event = "security.boundary_probe"
+
+
 class RevisionConflictError(RuntimeError):
     """Raised when a work-order amendment is based on a stale revision.
 
@@ -91,13 +107,23 @@ class ToolGateway:
                  contract: AgentContract, policy: AuthorizationPolicy, session_id: str,
                  attempt_id: str, actor_id: str, provider_id: str,
                  graph_query: Callable[[str], Any] | None = None,
-                 sandbox: ProcessSandbox | None = None) -> None:
+                 sandbox: ProcessSandbox | None = None,
+                 operation_id: str | None = None,
+                 qa_target_wo_id: str | None = None,
+                 event_emitter: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         self.workspace, self.boundary = workspace, boundary
         self.contract, self.policy = contract, policy
         self.session_id, self.attempt_id = session_id, attempt_id
         self.actor_id, self.provider_id = actor_id, provider_id
         self.graph_query = graph_query
         self.sandbox = sandbox or ProcessSandbox(workspace)
+        self.operation_id = operation_id
+        self.qa_target_wo_id = qa_target_wo_id
+        self.event_emitter = event_emitter
+        self._active_turn_session: Any = None
+        self._observed_test_runs: list[dict[str, Any]] = []
+        self.security_events: list[dict[str, Any]] = []
+        self.boundary_escalation_required: bool = False
         self.process_manager = ProcessManager(workspace, self.sandbox)
         self._todo_list: list[dict[str, Any]] = []
         try:
@@ -157,8 +183,95 @@ class ToolGateway:
         return OperationRequest(operation_type, target, self.session_id, self.attempt_id,
                                 self.actor_id, self.provider_id)
 
+    def open_turn_session(self, *, max_idle_seconds: int = 600) -> Any:
+        """Open a per-turn ContainerTurnSession when backed by DockerSandbox(tar_export)."""
+        if self._active_turn_session is not None:
+            return self._active_turn_session
+        open_fn = getattr(self.sandbox, "open_turn_session", None)
+        if callable(open_fn):
+            sess = open_fn(max_idle_seconds=max_idle_seconds)
+            sess.start()
+            self._active_turn_session = sess
+            return sess
+        return None
+
+    def close_turn_session(self, *, apply_to_workspace: bool = True) -> Any:
+        """Close any active per-turn container session and freeze its final snapshot."""
+        sess = self._active_turn_session
+        self._active_turn_session = None
+        if sess is None:
+            return None
+        return sess.finish(apply_to_workspace=apply_to_workspace)
+
+    def _run_in_sandbox(
+        self,
+        command: Sequence[str],
+        *,
+        timeout: float = 30,
+        env_extra: Mapping[str, str] | None = None,
+    ) -> CommandResult:
+        if self._active_turn_session is not None:
+            return self._active_turn_session.exec_command(command, timeout=timeout, env_extra=env_extra)
+        return self.sandbox.run(command, timeout=timeout, env_extra=env_extra)
+
+    def _snapshot_digest(self) -> str:
+        from .sandbox import freeze_verified_snapshot
+
+        if self._active_turn_session is not None:
+            return self._active_turn_session.snapshot().digest
+        return freeze_verified_snapshot(self.workspace.root).digest
+
+    def _record_boundary_denial(self, tool: str, target: str, reason: str) -> dict[str, Any] | None:
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+        from validators.kernel.incidents import record_permission_incident, should_trip_human_alert
+
+        role = str(getattr(self.contract, "agent_id", "") or self.actor_id or "worker")
+        auth_root = getattr(self.workspace, "authoritative_root", None) or self.workspace.root
+        rec = record_permission_incident(auth_root, self.actor_id, role, tool, target, reason)
+        if rec and should_trip_human_alert([rec]):
+            import json as _json
+
+            evt = {
+                "event": "security.boundary_probe",
+                "agent": self.actor_id,
+                "role": role,
+                "tool": tool,
+                "target": target,
+                "reason": reason,
+                "severity": rec.get("severity", "high"),
+                "operation_id": self.operation_id or self.attempt_id,
+                "timestamp": rec.get("timestamp"),
+            }
+            self.security_events.append(evt)
+            self.boundary_escalation_required = True
+            line = _json.dumps(evt, sort_keys=True) + "\n"
+            try:
+                if is_control_store_v2_enabled():
+                    store = ControlStore.for_project(auth_root)
+                    sec_p = store.resolve_path("recovery/security_events.jsonl")
+                    sec_p.parent.mkdir(parents=True, exist_ok=True)
+                    with open(sec_p, "a", encoding="utf-8") as fh:
+                        fh.write(line)
+                else:
+                    sec_p = Path(auth_root) / ".sync" / "state" / "security_events.jsonl"
+                    sec_p.parent.mkdir(parents=True, exist_ok=True)
+                    with open(sec_p, "a", encoding="utf-8") as fh:
+                        fh.write(line)
+            except OSError:
+                pass
+            if callable(self.event_emitter):
+                try:
+                    self.event_emitter("security.boundary_probe", evt)
+                except Exception:
+                    pass
+            raise SecurityBoundaryProbeError(reason, incident=rec, event_payload=evt)
+        return rec
+
     def _authorize(self, operation_type: OperationType, target: str):
-        return self.boundary.submit(self._request(operation_type, target), self.contract, self.policy)
+        rec = self.boundary.submit(self._request(operation_type, target), self.contract, self.policy)
+        if not rec.authorized:
+            self._record_boundary_denial(operation_type.value, target, rec.reason)
+        return rec
 
     def read_file(
         self,
@@ -207,17 +320,20 @@ class ToolGateway:
                     value = sync_p.read_text(encoding="utf-8")
                     self.boundary.journal.complete(record.request.operation_id, "read")
                     return _slice_content(value)
-            candidate = PurePath(norm_target)
-            if not candidate.is_absolute() and ".." not in candidate.parts:
-                auth_path = (self.workspace.authoritative_root / Path(candidate)).resolve()
-                try:
-                    auth_path.relative_to(self.workspace.authoritative_root)
-                    if auth_path.is_file():
-                        value = auth_path.read_text(encoding="utf-8")
-                        self.boundary.journal.complete(record.request.operation_id, "read")
-                        return _slice_content(value)
-                except ValueError:
-                    pass
+            from validators.kernel.control_store import is_control_store_v2_enabled
+
+            if not is_control_store_v2_enabled():
+                candidate = PurePath(norm_target)
+                if not candidate.is_absolute() and ".." not in candidate.parts:
+                    auth_path = (self.workspace.authoritative_root / Path(candidate)).resolve()
+                    try:
+                        auth_path.relative_to(self.workspace.authoritative_root)
+                        if auth_path.is_file():
+                            value = auth_path.read_text(encoding="utf-8")
+                            self.boundary.journal.complete(record.request.operation_id, "read")
+                            return _slice_content(value)
+                    except ValueError:
+                        pass
             # Fallback for bundled schemas when workspace does not have a local schemas/ copy
             if norm_target.startswith("schemas/") or norm_target.startswith(".sync/schemas/"):
                 schema_name = norm_target.split("schemas/", 1)[1]
@@ -507,6 +623,7 @@ class ToolGateway:
 
         denial_reason = check_command(command, role=role)
         if denial_reason is not None:
+            self._record_boundary_denial("run_command", " ".join(str(c) for c in command), denial_reason)
             raise PermissionError(denial_reason)
 
         # Host OS awareness (Windows): handle common Unix file-inspection utilities natively
@@ -601,7 +718,7 @@ class ToolGateway:
                 "GIT_ASKPASS": "",
                 "SSH_ASKPASS": "",
             }
-        result = self.sandbox.run(command, env_extra=env_extra)
+        result = self._run_in_sandbox(command, env_extra=env_extra)
         self.boundary.journal.complete(record.request.operation_id, result)
         return result
 
@@ -1242,22 +1359,73 @@ class ToolGateway:
         if not record.authorized:
             raise PermissionError(record.reason)
 
-        cmd = [sys.executable, "-m", "pytest"]
-        if test_path:
-            cmd.append(test_path)
-        if selector:
-            cmd.extend(["-k", selector])
+        from validators.kernel.control_store import is_control_store_v2_enabled
 
-        result = self.sandbox.run(
+        is_docker = self._active_turn_session is not None or hasattr(self.sandbox, "build_docker_create_args")
+        py_bin = "python" if is_docker else sys.executable
+        run_env = None if is_docker else {"PYTHONPATH": str(self.workspace.root)}
+        base_args = [py_bin, "-m", "pytest"]
+        extra_args: list[str] = []
+        if test_path:
+            extra_args.append(test_path)
+        if selector:
+            extra_args.extend(["-k", selector])
+
+        v2_or_reused = (
+            is_control_store_v2_enabled()
+            or getattr(self, "is_qa_review", False)
+            or self._active_turn_session is not None
+        )
+        expected_nodes: tuple[str, ...] = ()
+        if v2_or_reused:
+            conf_args = ["--confcutdir=/ws/workspace"] if is_docker else []
+            collect_cmd = [*base_args, "--collect-only", "-q", "-p", "no:cacheprovider", *conf_args, *extra_args]
+            collect_res = self._run_in_sandbox(
+                collect_cmd,
+                timeout=60,
+                env_extra=run_env,
+            )
+            if collect_res.returncode == 0:
+                expected_nodes = tuple(
+                    ln.strip()
+                    for ln in (collect_res.stdout or "").splitlines()
+                    if "::" in ln and not ln.strip().startswith(("=", "-", "<"))
+                )
+            cmd = [*base_args, "-v", "-p", "no:cacheprovider", *conf_args, *extra_args]
+        else:
+            cmd = [*base_args, *extra_args]
+
+        result = self._run_in_sandbox(
             cmd,
             timeout=120,
-            env_extra={"PYTHONPATH": str(self.workspace.root)},
+            env_extra=run_env,
         )
+        passed_nodes = tuple(
+            ln.split(" PASSED", 1)[0].strip()
+            for ln in (result.stdout or "").splitlines()
+            if " PASSED" in ln and "::" in ln
+        )
+        if v2_or_reused:
+            snap_digest = self._snapshot_digest()
+            # Bind observed test evidence strictly to current operation_id and actor_id.
+            cur_op_id = str(getattr(self, "operation_id", None) or self.attempt_id)
+            self._observed_test_runs.append({
+                "expected_node_ids": expected_nodes,
+                "collected_node_ids": expected_nodes,
+                "passed_node_ids": passed_nodes,
+                "exit_code": result.returncode,
+                "workspace_digest": snap_digest,
+                "operation_id": cur_op_id,
+                "actor_id": str(self.actor_id).strip().lower(),
+                "is_qa_review": bool(getattr(self, "is_qa_review", False)),
+            })
         out = {
             "success": result.returncode == 0,
             "exit_code": result.returncode,
             "stdout": result.stdout,
             "stderr": result.stderr,
+            "collected_node_ids": list(expected_nodes),
+            "passed_node_ids": list(passed_nodes),
         }
         self.boundary.journal.complete(record.request.operation_id, f"exit {result.returncode}")
         return out
@@ -3222,6 +3390,31 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, "verified")
         return out
 
+    def _resolve_wo_assignee(self, clean_id: str) -> str:
+        """Resolve the owning agent for a work order; fall back to codex only when unspecified."""
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+        candidates: list[Path] = []
+        if is_control_store_v2_enabled():
+            store = ControlStore.for_project(self.workspace.authoritative_root)
+            for bucket in ("ACTIVE", "COMPLETED", "BLOCKED"):
+                candidates.append(store.resolve_path(f"work-orders/{bucket}/{clean_id}.yaml"))
+        for bucket in ("ACTIVE", "COMPLETED", "BLOCKED"):
+            candidates.append(self.workspace.path_for(f".sync/work-orders/{bucket}/{clean_id}.yaml"))
+            candidates.append(self.workspace.authoritative_root / ".sync" / "work-orders" / bucket / f"{clean_id}.yaml")
+
+        for path in candidates:
+            if path.is_file() and not path.is_symlink():
+                try:
+                    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        owner = str(data.get("assigned_to") or "").strip().lower()
+                        if owner:
+                            return owner
+                except Exception:
+                    pass
+        return "codex"
+
     def submit_verdict(
         self,
         wo_id: str,
@@ -3235,11 +3428,7 @@ class ToolGateway:
             raise PermissionError(record.reason)
 
         verdict_norm = verdict.upper().strip()
-        recipient = "claude" if verdict_norm == "APPROVED" else "codex"
-        inbox_dir = self.workspace.path_for(f".sync/inbox/{recipient}")
-        inbox_dir.mkdir(parents=True, exist_ok=True)
-
-        verdict_file = inbox_dir / f"verdict_{clean_id}.md"
+        recipient = "claude" if verdict_norm == "APPROVED" else self._resolve_wo_assignee(clean_id)
         content = (
             f"# QA VERDICT: {verdict_norm}\n\n"
             f"**Work Order**: {clean_id}\n"
@@ -3247,7 +3436,18 @@ class ToolGateway:
             f"## Report\n{report}\n\n"
             f"## Metrics\n```yaml\n{yaml.dump(metrics or {}, sort_keys=False)}\n```\n"
         )
-        verdict_file.write_text(content, encoding="utf-8")
+        from validators.kernel.control_store import ControlStore, ensure_safe_flag_combination, is_control_store_v2_enabled
+
+        if is_control_store_v2_enabled():
+            ensure_safe_flag_combination()
+            store = ControlStore.for_project(self.workspace.authoritative_root)
+            store.write_control_text(f"inbox/{recipient}/verdict_{clean_id}.md", content)
+            store.sync_operator_mirror()
+        else:
+            inbox_dir = self.workspace.path_for(f".sync/inbox/{recipient}")
+            inbox_dir.mkdir(parents=True, exist_ok=True)
+            verdict_file = inbox_dir / f"verdict_{clean_id}.md"
+            verdict_file.write_text(content, encoding="utf-8")
         self.boundary.journal.complete(record.request.operation_id, verdict_norm)
         return f"Verdict {verdict_norm} submitted to {recipient}"
 
@@ -3278,6 +3478,334 @@ class ToolGateway:
             report=f"All deliverable checks, scope verification, and test suites passed cleanly.\nSignature: {sig}",
             metrics={"signature": sig, "approved": True},
         )
+
+    def author_work_order_batch(self, orders: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Governed architect endpoint: validate and persist work orders to ControlStore (no raw .sync writes)."""
+        from validators.kernel.control_store import ControlStore, ensure_safe_flag_combination, is_control_store_v2_enabled
+        from validators.kernel.identity import is_architect_role
+
+        if not is_architect_role(self.actor_id):
+            raise PermissionError(f"Only the Lead Architect may call author_work_order_batch (got {self.actor_id!r})")
+        record = self._authorize(OperationType.CREATE_WORK_ORDER, "workspace/work-orders/batch")
+        if not record.authorized:
+            raise PermissionError(record.reason)
+        ensure_safe_flag_combination()
+
+        authored: list[str] = []
+        if is_control_store_v2_enabled():
+            store = ControlStore.for_project(self.workspace.authoritative_root)
+            for raw in orders:
+                wo = dict(raw)
+                wo_id = os.path.basename(str(wo.get("id") or "")).replace(".yaml", "").strip()
+                if not wo_id:
+                    raise ValueError("Each work order requires a valid non-empty 'id'")
+                wo.setdefault("status", "ACTIVE")
+                store.write_control_text(f"work-orders/ACTIVE/{wo_id}.yaml", yaml.safe_dump(wo, sort_keys=False))
+                authored.append(wo_id)
+            store.sync_operator_mirror()
+        else:
+            for raw in orders:
+                wo = dict(raw)
+                wo_id = os.path.basename(str(wo.get("id") or "")).replace(".yaml", "").strip()
+                if not wo_id:
+                    raise ValueError("Each work order requires a valid non-empty 'id'")
+                wo.setdefault("status", "ACTIVE")
+                dst = self.workspace.path_for(f".sync/work-orders/ACTIVE/{wo_id}.yaml")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(yaml.safe_dump(wo, sort_keys=False), encoding="utf-8")
+                authored.append(wo_id)
+        self.boundary.journal.complete(record.request.operation_id, "authored")
+        return {"authored": authored, "control_store_v2": is_control_store_v2_enabled()}
+
+    def amend_work_order(self, wo_id: str, updates: Mapping[str, Any], reason: str) -> dict[str, Any]:
+        """Governed architect endpoint: amend an active work order in ControlStore with Phase 4 capability ceilings."""
+        from validators.kernel.capability_ceilings import (
+            ScopeCeilingEscalationError,
+            build_grant_diff,
+            check_contract_against_ceiling,
+            record_grant_diff_escalation,
+        )
+        from validators.kernel.control_store import ControlStore, ensure_safe_flag_combination, is_control_store_v2_enabled
+        from validators.kernel.identity import is_architect_role
+
+        if not is_architect_role(self.actor_id):
+            raise PermissionError(f"Only the Lead Architect may call amend_work_order (got {self.actor_id!r})")
+        clean_id = os.path.basename(wo_id).replace(".yaml", "").strip()
+        record = self._authorize(OperationType.UPDATE_WORK_ORDER, f"workspace/work-orders/{clean_id}")
+        if not record.authorized:
+            raise PermissionError(record.reason)
+        ensure_safe_flag_combination()
+        if not reason or not str(reason).strip():
+            raise ValueError("amend_work_order requires a non-empty reason")
+
+        v2 = is_control_store_v2_enabled()
+        store = ControlStore.for_project(self.workspace.authoritative_root) if v2 else None
+
+        def _extract_allow_rules(scope_obj: Any) -> list[str]:
+            items: list[str] = []
+            raw_list = scope_obj.get("allow", []) if isinstance(scope_obj, Mapping) else scope_obj
+            if isinstance(raw_list, (list, tuple)):
+                for entry in raw_list:
+                    val = (entry.get("module") or entry.get("target") or entry.get("path")) if isinstance(entry, Mapping) else entry
+                    if val and str(val).strip():
+                        items.append(str(val).strip())
+            return items
+
+        def _load_wo_and_contract() -> tuple[dict[str, Any], dict[str, Any]]:
+            if v2 and store is not None:
+                wo_raw = yaml.safe_load(store.read_control_text(f"work-orders/ACTIVE/{clean_id}.yaml"))
+                c_rel = f"contracts/{clean_id}.yaml"
+                c_raw = yaml.safe_load(store.read_control_text(c_rel)) if store.resolve_path(c_rel).is_file() else {}
+            else:
+                wo_raw = yaml.safe_load(self.workspace.path_for(f".sync/work-orders/ACTIVE/{clean_id}.yaml").read_text(encoding="utf-8"))
+                c_p = self.workspace.path_for(f".sync/contracts/{clean_id}.yaml")
+                c_raw = yaml.safe_load(c_p.read_text(encoding="utf-8")) if c_p.is_file() else {}
+            return (wo_raw if isinstance(wo_raw, dict) else {}), (c_raw if isinstance(c_raw, dict) else {})
+
+        wo, contract_doc = _load_wo_and_contract()
+        if not wo:
+            raise FileNotFoundError(f"Active work order {clean_id!r} not found")
+
+        assigned = wo.get("assigned_to") or (
+            wo.get("assigned_agents")[0] if isinstance(wo.get("assigned_agents"), list) and wo.get("assigned_agents") else None
+        )
+        role = (
+            contract_doc.get("agent_id")
+            or assigned
+            or (
+                (contract_doc.get("identity") or {}).get("role")
+                if isinstance(contract_doc.get("identity"), Mapping)
+                else None
+            )
+            or "backend"
+        )
+        wo_type = str(updates.get("type") or wo.get("type") or "FEATURE")
+        phase = str(updates.get("phase") or contract_doc.get("phase") or "executing")
+
+        current_allow = _extract_allow_rules(contract_doc.get("scope") or contract_doc.get("allow"))
+        requested_allow: list[str] = []
+        for scope_key in ("scope",):
+            if scope_key in updates:
+                requested_allow.extend(_extract_allow_rules(updates[scope_key]))
+        if "allow" in updates:
+            requested_allow.extend(_extract_allow_rules(updates["allow"]))
+        if isinstance(updates.get("contract"), Mapping):
+            c_upd = updates["contract"]
+            requested_allow.extend(_extract_allow_rules(c_upd.get("scope") or c_upd.get("allow")))
+        if isinstance(updates.get("deliverable"), Mapping) and updates["deliverable"].get("path"):
+            requested_allow.append(str(updates["deliverable"]["path"]))
+        if isinstance(updates.get("deliverables"), list):
+            for d_item in updates["deliverables"]:
+                dp = d_item.get("path") if isinstance(d_item, Mapping) else d_item
+                if dp:
+                    requested_allow.append(str(dp))
+
+        if requested_allow:
+            ceiling_res = check_contract_against_ceiling(
+                allow_rules=requested_allow,
+                role=str(role),
+                wo_type=wo_type,
+                phase=phase,
+            )
+            if not ceiling_res.allowed:
+                grant_diff = build_grant_diff(
+                    wo_id=clean_id,
+                    role=str(role),
+                    wo_type=wo_type,
+                    phase=phase,
+                    current_allow=current_allow,
+                    requested_allow=requested_allow,
+                    reason=reason,
+                    violations=ceiling_res.violations,
+                    ceiling_allow=ceiling_res.ceiling.allow,
+                )
+                esc_path: Path | None = None
+                if v2 and store is not None:
+                    esc_path = record_grant_diff_escalation(store, grant_diff)
+                else:
+                    import json as _json
+
+                    esc_path = self.workspace.path_for(f".sync/recovery/grant_diff_{clean_id}.json")
+                    esc_path.parent.mkdir(parents=True, exist_ok=True)
+                    esc_path.write_text(_json.dumps(grant_diff, indent=2), encoding="utf-8")
+                self.boundary.journal.complete(record.request.operation_id, "escalated: WAITING_FOR_HUMAN grant diff")
+                raise ScopeCeilingEscalationError(
+                    f"Amendment for {clean_id} exceeds ({ceiling_res.ceiling.role}, {ceiling_res.ceiling.wo_type}, "
+                    f"{ceiling_res.ceiling.phase}) capability ceiling; routed to WAITING_FOR_HUMAN ({ceiling_res.violations})",
+                    grant_diff=grant_diff,
+                    escalation_path=esc_path,
+                )
+
+        if v2 and store is not None:
+            rel = f"work-orders/ACTIVE/{clean_id}.yaml"
+            wo.update(dict(updates))
+            amendments = list(wo.get("amendments") or [])
+            amendments.append({
+                "agent": self.actor_id,
+                "reason": str(reason).strip(),
+                "changed_fields": sorted(str(k) for k in updates.keys()),
+            })
+            wo["amendments"] = amendments
+            store.write_control_text(rel, yaml.safe_dump(wo, sort_keys=False))
+            store.sync_operator_mirror()
+        else:
+            p = self.workspace.path_for(f".sync/work-orders/ACTIVE/{clean_id}.yaml")
+            wo.update(dict(updates))
+            p.write_text(yaml.safe_dump(wo, sort_keys=False), encoding="utf-8")
+        self.boundary.journal.complete(record.request.operation_id, "amended")
+        return {"wo_id": clean_id, "amended_fields": sorted(str(k) for k in updates.keys())}
+
+    def post_inbox_note(
+        self,
+        recipient: str,
+        filename: str,
+        content: str,
+        *,
+        sender: str | None = None,  # ignored; authenticated actor_id is always enforced
+        max_bytes: int = 32768,
+    ) -> dict[str, Any]:
+        """Governed inbox note writer enforcing authenticated sender, byte cap, and ControlStore isolation."""
+        from validators.kernel.control_store import ControlStore, ensure_safe_flag_combination, is_control_store_v2_enabled
+
+        ensure_safe_flag_combination()
+        _ = sender  # Explicitly discard any caller/model-supplied sender claim.
+        norm_rec = str(recipient or "").replace("\\", "/").strip()
+        norm_name = str(filename or "").replace("\\", "/").strip()
+        if "/" in norm_rec or ".." in norm_rec or "/" in norm_name or ".." in norm_name:
+            raise ValueError("Invalid path traversal in recipient or filename for post_inbox_note")
+        clean_rec = norm_rec.lower()
+        clean_name = norm_name
+        if not clean_rec or not clean_name or clean_name in (".", ".."):
+            raise ValueError("Invalid recipient or filename for post_inbox_note")
+
+        encoded = str(content or "").encode("utf-8")
+        if len(encoded) > max_bytes:
+            raise ValueError(f"Inbox note exceeds maximum size limit ({len(encoded)} > {max_bytes} bytes)")
+
+        record = self._authorize(OperationType.WRITE_FILE, f"workspace/inbox/{clean_rec}/{clean_name}")
+        if not record.authorized:
+            raise PermissionError(record.reason)
+
+        stamped_content = f"From: {self.actor_id}\n\n{content}"
+        if is_control_store_v2_enabled():
+            store = ControlStore.for_project(self.workspace.authoritative_root)
+            rel = f"inbox/{clean_rec}/{clean_name}"
+            store.write_control_text(rel, stamped_content)
+            store.sync_operator_mirror()
+            written = str(store.resolve_path(rel))
+        else:
+            p = self.workspace.path_for(f".sync/inbox/{clean_rec}/{clean_name}")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(stamped_content, encoding="utf-8")
+            written = str(p)
+        self.boundary.journal.complete(record.request.operation_id, "posted")
+        return {"sender": self.actor_id, "recipient": clean_rec, "filename": clean_name, "path": written}
+
+    def acknowledge_inbox_item(
+        self,
+        item_name: str,
+        outcome: str,
+        notes: str = "",
+        *,
+        reason_code: str = "ack",
+        artifact_path: str = "",
+    ) -> dict[str, Any]:
+        """Kernel-owned inbox acknowledgement: operates only on caller's own inbox and writes kernel receipt."""
+        from validators.kernel.control_store import ControlStore, ensure_safe_flag_combination, is_control_store_v2_enabled
+
+        ensure_safe_flag_combination()
+        raw_name = str(item_name or "").replace("\\", "/").strip()
+        if "/" in raw_name or ".." in raw_name or not raw_name or raw_name in (".", ".."):
+            raise ValueError("acknowledge_inbox_item only operates on a filename inside the caller's own inbox")
+        clean_name = raw_name
+        if not str(outcome).strip():
+            raise ValueError("acknowledge_inbox_item requires valid item_name and non-empty outcome")
+
+        valid_codes = {"ack", "resolved", "deferred", "not_applicable"}
+        code_norm = str(reason_code or "").strip().lower()
+        if code_norm not in valid_codes:
+            raise ValueError(f"Invalid reason_code {reason_code!r}; expected one of {sorted(valid_codes)}")
+        clean_artifact = str(artifact_path or "").strip()
+        if code_norm != "ack" and not clean_artifact:
+            raise ValueError(f"reason_code {code_norm!r} requires a linked artifact_path")
+
+        record = self._authorize(OperationType.WRITE_FILE, f"workspace/inbox/{self.actor_id}/_read/{clean_name}")
+        if not record.authorized:
+            raise PermissionError(record.reason)
+
+        digest = ""
+        if is_control_store_v2_enabled():
+            store = ControlStore.for_project(self.workspace.authoritative_root)
+            inbox_rel = f"inbox/{self.actor_id}/{clean_name}"
+            read_rel = f"inbox/{self.actor_id}/_read/{clean_name}"
+            src_ctl = store.resolve_path(inbox_rel)
+            sync_src = self.workspace.authoritative_root / ".sync" / "inbox" / self.actor_id / clean_name
+            if src_ctl.is_file():
+                body = src_ctl.read_text(encoding="utf-8")
+                digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                store.write_control_text(read_rel, body)
+                src_ctl.unlink()
+            elif sync_src.is_file() and not sync_src.is_symlink():
+                body = sync_src.read_text(encoding="utf-8")
+                digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                store.write_control_text(read_rel, body)
+                sync_read = self.workspace.authoritative_root / ".sync" / "inbox" / self.actor_id / "_read" / clean_name
+                sync_read.parent.mkdir(parents=True, exist_ok=True)
+                sync_read.write_text(body, encoding="utf-8")
+                sync_src.unlink()
+            receipt_path = store.write_kernel_receipt(
+                self.actor_id,
+                clean_name,
+                str(outcome).strip(),
+                notes=str(notes).strip(),
+                content_sha256=digest,
+                reason_code=code_norm,
+                artifact_path=clean_artifact,
+            )
+            store.sync_operator_mirror()
+            self.boundary.journal.complete(record.request.operation_id, "acknowledged")
+            return {
+                "item": clean_name,
+                "outcome": outcome,
+                "reason_code": code_norm,
+                "artifact_path": clean_artifact,
+                "receipt": str(receipt_path),
+                "written_by": "kernel",
+            }
+
+        src = self.workspace.path_for(f".sync/inbox/{self.actor_id}/{clean_name}")
+        read_dir = self.workspace.path_for(f".sync/inbox/{self.actor_id}/_read")
+        read_dir.mkdir(parents=True, exist_ok=True)
+        if src.is_file():
+            digest = hashlib.sha256(src.read_bytes()).hexdigest()
+            (read_dir / clean_name).write_bytes(src.read_bytes())
+            src.unlink()
+        receipts_dir = self.workspace.path_for(".sync/runtime/receipts")
+        receipts_dir.mkdir(parents=True, exist_ok=True)
+        rfile = receipts_dir / f"{self.actor_id}_{clean_name}.receipt.yaml"
+        rfile.write_text(
+            yaml.safe_dump({
+                "written_by": "kernel",
+                "receipt_source": "kernel_tool",
+                "agent": self.actor_id,
+                "item_name": clean_name,
+                "outcome": str(outcome).strip(),
+                "reason_code": code_norm,
+                "artifact_path": clean_artifact,
+                "notes": str(notes).strip(),
+                "content_sha256": digest,
+            }, sort_keys=False),
+            encoding="utf-8",
+        )
+        self.boundary.journal.complete(record.request.operation_id, "acknowledged")
+        return {
+            "item": clean_name,
+            "outcome": outcome,
+            "reason_code": code_norm,
+            "artifact_path": clean_artifact,
+            "receipt": str(rfile),
+            "written_by": "kernel",
+        }
 
     def submit_qa_verdict(
         self,
@@ -3401,8 +3929,49 @@ class ToolGateway:
             "rework_budget": 3,
         }
 
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+        pre_verdict_snap = self._snapshot_digest() if is_control_store_v2_enabled() else ""
         v_path.parent.mkdir(parents=True, exist_ok=True)
-        durable_write_text(v_path, json.dumps(verdict_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        verdict_rendered = json.dumps(verdict_doc, indent=2, sort_keys=True) + "\n"
+        durable_write_text(v_path, verdict_rendered, encoding="utf-8")
+
+        if is_control_store_v2_enabled():
+            auth_root = getattr(self.workspace, "authoritative_root", None) or ws_root
+            store = ControlStore.for_project(auth_root)
+            store.write_control_text(f"verdicts/qa_review_{clean_id}.json", verdict_rendered)
+            cur_actor = str(self.actor_id).strip().lower()
+            cur_op_id = str(getattr(self, "operation_id", None) or self.attempt_id)
+            is_qa_actor = cur_actor in ("gemma", "qa", "quality") or bool(getattr(self, "is_qa_review", False))
+            if norm_verdict == QA_PASS and is_qa_actor and self._observed_test_runs:
+                matching_run = None
+                for obs in reversed(self._observed_test_runs):
+                    exp = tuple(obs.get("expected_node_ids") or ())
+                    pas = tuple(obs.get("passed_node_ids") or ())
+                    if (
+                        obs.get("exit_code") == 0
+                        and exp
+                        and set(exp).issubset(set(pas))
+                        and obs.get("workspace_digest") == pre_verdict_snap
+                        and str(obs.get("operation_id") or "") == cur_op_id
+                        and str(obs.get("actor_id") or "").lower() == cur_actor
+                    ):
+                        matching_run = obs
+                        break
+                if matching_run is not None:
+                    from validators.kernel.qa_receipts import record_qa_collection_receipt
+
+                    record_qa_collection_receipt(
+                        store,
+                        run_id=str(self.session_id),
+                        wo_id=clean_id,
+                        operation_id=cur_op_id,
+                        subject_hash=s_hash,
+                        expected_node_ids=matching_run["expected_node_ids"],
+                        collected_node_ids=matching_run["collected_node_ids"],
+                        passed_node_ids=matching_run["passed_node_ids"],
+                        exit_code=0,
+                    )
 
         self.boundary.journal.complete(record.request.operation_id, norm_verdict)
         return {
@@ -3739,6 +4308,17 @@ class ToolGateway:
         self.boundary.journal.complete(record.request.operation_id, f"Submitted review to {notice_path.name}")
         return {"submitted": True, "notice_path": str(notice_path.relative_to(self.workspace.root))}
 
+    def _ccr_store_v2(self):
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+        if not is_control_store_v2_enabled():
+            return None
+        auth_root = getattr(self.workspace, "authoritative_root", None) or self.workspace.root
+        store = ControlStore.for_project(auth_root)
+        if not (store.control_root / "migration.json").is_file():
+            store.migrate_from_sync()
+        return store
+
     def request_contract_change(
         self,
         work_order: str,
@@ -3753,7 +4333,11 @@ class ToolGateway:
         if not record.authorized:
             raise PermissionError(record.reason)
 
-        ccr_dir = self.workspace.root / ".sync" / "inbox" / "claude" / "ccr"
+        store = self._ccr_store_v2()
+        if store is not None:
+            ccr_dir = store.resolve_path("inbox/claude/ccr")
+        else:
+            ccr_dir = self.workspace.root / ".sync" / "inbox" / "claude" / "ccr"
         ccr_dir.mkdir(parents=True, exist_ok=True)
 
         existing_ccrs = list(ccr_dir.glob("CCR-*.json"))
@@ -3781,6 +4365,10 @@ class ToolGateway:
 
         schema_file = self.workspace.root / "schemas" / "contract-change-request.schema.json"
         if not schema_file.is_file():
+            auth_root = getattr(self.workspace, "authoritative_root", None)
+            if auth_root:
+                schema_file = Path(auth_root) / "schemas" / "contract-change-request.schema.json"
+        if not schema_file.is_file():
             schema_file = Path(__file__).resolve().parent.parent.parent / "schemas" / "contract-change-request.schema.json"
         if schema_file.is_file():
             try:
@@ -3794,14 +4382,21 @@ class ToolGateway:
                 if isinstance(e, ValueError):
                     raise
 
-        ccr_path = ccr_dir / f"{req_id}.json"
-        ccr_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        rendered_payload = json.dumps(payload, indent=2)
+        if store is not None:
+            store.write_control_text(f"inbox/claude/ccr/{req_id}.json", rendered_payload)
+            store.sync_operator_mirror()
+            rel_path = f".sync/inbox/claude/ccr/{req_id}.json"
+        else:
+            ccr_path = ccr_dir / f"{req_id}.json"
+            ccr_path.write_text(rendered_payload, encoding="utf-8")
+            rel_path = str(ccr_path.relative_to(self.workspace.root))
         self.boundary.journal.complete(record.request.operation_id, f"Created {req_id} for {clean_id}")
         return {
             "success": True,
             "request_id": req_id,
             "work_order_id": clean_id,
-            "path": str(ccr_path.relative_to(self.workspace.root)),
+            "path": rel_path,
             "status": "PENDING",
         }
 
@@ -3822,11 +4417,19 @@ class ToolGateway:
         if decision_upper not in ("APPROVED", "REJECTED"):
             raise ValueError(f"Decision must be 'APPROVED' or 'REJECTED', got '{decision}'")
 
-        ccr_path = self.workspace.root / ".sync" / "inbox" / "claude" / "ccr" / f"{clean_req}.json"
-        if not ccr_path.is_file():
-            raise FileNotFoundError(f"Contract change request '{clean_req}' not found at {ccr_path}")
+        store = self._ccr_store_v2()
+        if store is not None:
+            ccr_rel = f"inbox/claude/ccr/{clean_req}.json"
+            ccr_ctrl_path = store.resolve_path(ccr_rel)
+            if not ccr_ctrl_path.is_file():
+                raise FileNotFoundError(f"Contract change request '{clean_req}' not found in ControlStore")
+            ccr_data = json.loads(store.read_control_text(ccr_rel))
+        else:
+            ccr_path = self.workspace.root / ".sync" / "inbox" / "claude" / "ccr" / f"{clean_req}.json"
+            if not ccr_path.is_file():
+                raise FileNotFoundError(f"Contract change request '{clean_req}' not found at {ccr_path}")
+            ccr_data = json.loads(ccr_path.read_text(encoding="utf-8"))
 
-        ccr_data = json.loads(ccr_path.read_text(encoding="utf-8"))
         if ccr_data.get("status") != "PENDING":
             raise ValueError(f"Contract change request '{clean_req}' is already {ccr_data.get('status')}")
 
@@ -3837,10 +4440,19 @@ class ToolGateway:
         contract_updated = False
 
         if decision_upper == "APPROVED":
-            contract_path = self.workspace.path_for(f".sync/contracts/{wo_id}.yaml")
-            if contract_path.is_file():
-                try:
+            contract_dict: dict[str, Any] | None = None
+            contract_path: Path | None = None
+            if store is not None:
+                c_rel = f"contracts/{wo_id}.yaml"
+                if store.resolve_path(c_rel).is_file():
+                    contract_dict = yaml.safe_load(store.read_control_text(c_rel)) or {}
+            else:
+                contract_path = self.workspace.path_for(f".sync/contracts/{wo_id}.yaml")
+                if contract_path.is_file():
                     contract_dict = yaml.safe_load(contract_path.read_text(encoding="utf-8")) or {}
+
+            if isinstance(contract_dict, dict):
+                try:
                     requested_scope = ccr_data.get("requested_scope", {})
                     current_allow = list(contract_dict.get("allow", []))
                     if not current_allow and isinstance(contract_dict.get("scope"), dict):
@@ -3848,7 +4460,41 @@ class ToolGateway:
                             r["module"] if isinstance(r, dict) else r
                             for r in contract_dict.get("scope", {}).get("allow", [])
                         ]
-                    for item in requested_scope.get("allow", []):
+                    proposed_additions = [str(item) for item in requested_scope.get("allow", []) if str(item).strip()]
+                    if proposed_additions:
+                        from validators.kernel.capability_ceilings import (
+                            ScopeCeilingEscalationError,
+                            build_grant_diff,
+                            check_contract_against_ceiling,
+                            record_grant_diff_escalation,
+                        )
+                        c_role = str(contract_dict.get("agent_id") or requesting_agent or "backend")
+                        chk = check_contract_against_ceiling(
+                            allow_rules=proposed_additions,
+                            role=c_role,
+                            wo_type="FEATURE",
+                            phase="executing",
+                        )
+                        if not chk.allowed:
+                            gdiff = build_grant_diff(
+                                wo_id=str(wo_id),
+                                role=c_role,
+                                wo_type="FEATURE",
+                                phase="executing",
+                                current_allow=current_allow,
+                                requested_allow=[*current_allow, *proposed_additions],
+                                reason=reason or str(ccr_data.get("rationale") or ""),
+                                violations=chk.violations,
+                                ceiling_allow=chk.ceiling.allow,
+                            )
+                            esc_p = record_grant_diff_escalation(store, gdiff) if store is not None else None
+                            raise ScopeCeilingEscalationError(
+                                f"CCR {clean_req} exceeds ({chk.ceiling.role}, {chk.ceiling.wo_type}, {chk.ceiling.phase}) ceiling",
+                                grant_diff=gdiff,
+                                escalation_path=esc_p,
+                            )
+
+                    for item in proposed_additions:
                         if item not in current_allow:
                             current_allow.append(item)
                     contract_dict["allow"] = current_allow
@@ -3859,7 +4505,11 @@ class ToolGateway:
                     rev = int(contract_dict.get("revision", contract_dict.get("version", 1))) + 1
                     contract_dict["revision"] = rev
                     contract_revision = rev
-                    contract_path.write_text(yaml.safe_dump(contract_dict, sort_keys=False), encoding="utf-8")
+                    rendered_contract = yaml.safe_dump(contract_dict, sort_keys=False)
+                    if store is not None:
+                        store.write_control_text(f"contracts/{wo_id}.yaml", rendered_contract)
+                    elif contract_path is not None:
+                        contract_path.write_text(rendered_contract, encoding="utf-8")
                     contract_updated = True
 
                     if self.contract and self.contract.work_order == wo_id:
@@ -3877,12 +4527,10 @@ class ToolGateway:
         if contract_revision is not None:
             response_payload["contract_revision"] = contract_revision
         ccr_data["architect_response"] = response_payload
-        ccr_path.write_text(json.dumps(ccr_data, indent=2), encoding="utf-8")
 
-        agent_inbox = self.workspace.root / ".sync" / "inbox" / requesting_agent
-        agent_inbox.mkdir(parents=True, exist_ok=True)
+        rendered_ccr = json.dumps(ccr_data, indent=2)
         now_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        notice_file = agent_inbox / f"{now_stamp}_{clean_req}_{decision_upper.lower()}.md"
+        notice_name = f"{now_stamp}_{clean_req}_{decision_upper.lower()}.md"
         notice_text = (
             f"# Contract Change Request {clean_req}: {decision_upper}\n\n"
             f"**Work Order:** {wo_id}\n"
@@ -3890,7 +4538,18 @@ class ToolGateway:
             f"**Reason:** {reason}\n"
             f"**Contract Revision:** {contract_revision}\n"
         )
-        notice_file.write_text(notice_text, encoding="utf-8")
+        if store is not None:
+            store.write_control_text(f"inbox/claude/ccr/{clean_req}.json", rendered_ccr)
+            store.write_control_text(f"inbox/{requesting_agent}/{notice_name}", notice_text)
+            store.sync_operator_mirror()
+            rel_notice = f".sync/inbox/{requesting_agent}/{notice_name}"
+        else:
+            ccr_path.write_text(rendered_ccr, encoding="utf-8")
+            agent_inbox = self.workspace.root / ".sync" / "inbox" / requesting_agent
+            agent_inbox.mkdir(parents=True, exist_ok=True)
+            notice_file = agent_inbox / notice_name
+            notice_file.write_text(notice_text, encoding="utf-8")
+            rel_notice = str(notice_file.relative_to(self.workspace.root))
 
         self.boundary.journal.complete(record.request.operation_id, f"{clean_req} {decision_upper}")
         return {
@@ -3901,7 +4560,7 @@ class ToolGateway:
             "decision": decision_upper,
             "contract_updated": contract_updated,
             "contract_revision": contract_revision,
-            "notification_path": str(notice_file.relative_to(self.workspace.root)),
+            "notification_path": rel_notice,
         }
 
     def inspect_work_order(self, wo_id: str) -> dict[str, Any]:
@@ -4456,7 +5115,14 @@ class ToolGateway:
             if valid_files:
                 primary_deliv = valid_files[0]
                 if canonical_role == "qa":
-                    deliv_type = "test" if "test" in primary_deliv.lower() else "report"
+                    deliv_type = (
+                        "code"
+                        if (
+                            "test" in primary_deliv.lower()
+                            or not primary_deliv.lower().endswith(".md")
+                        )
+                        else "doc"
+                    )
                 else:
                     deliv_type = "doc" if primary_deliv.endswith(".md") else "code"
                 deliv_spec = {
@@ -4465,12 +5131,12 @@ class ToolGateway:
                     "description": f"Deliverables for {canonical_role}: {', '.join(valid_files)}",
                 }
                 deliv_list = [
-                    {"path": f, "type": ("test" if canonical_role == "qa" else ("doc" if f.endswith(".md") else "code"))}
+                    {"path": f, "type": ("doc" if f.lower().endswith(".md") else "code")}
                     for f in valid_files
                 ] if len(valid_files) > 1 else None
             else:
                 primary_deliv = None
-                deliv_type = "report" if canonical_role == "qa" else "code"
+                deliv_type = "doc" if canonical_role == "qa" else "code"
                 deliv_spec = {
                     "type": deliv_type,
                     "description": str(instructions).strip()[:120] or f"{canonical_role.title()} task deliverable",

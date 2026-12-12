@@ -7,6 +7,7 @@ is never bypassed.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,56 @@ from validators.harness import review_gate
 from validators.kernel.io import durable_write_yaml
 
 
-def qa_pass(ws: Path, wo_id: str, *, reviewer: str = "gemma") -> dict[str, Any]:
+def record_test_qa_receipt(
+    ws: Path,
+    wo_id: str,
+    subj_hash: str,
+    *,
+    state: Any = None,
+    operation_id: str | None = None,
+    verdict: dict[str, Any] | None = None,
+) -> None:
+    """Provision an authoritative ControlStore QACollectionReceipt for test setups under v2."""
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+    from validators.kernel.qa_receipts import record_qa_collection_receipt
+
+    if not is_control_store_v2_enabled():
+        return
+    store = ControlStore.for_project(ws)
+    existing_op = None
+    if state is not None and isinstance(getattr(state, "qa_review_operations", None), dict):
+        existing_op = state.qa_review_operations.get(wo_id)
+    if not existing_op and state is not None and isinstance(getattr(state, "completed_qa_operations", None), dict):
+        existing_op = state.completed_qa_operations.get(wo_id)
+    op_id = str(operation_id or existing_op or f"op-qa-{wo_id}")
+    if state is not None and isinstance(getattr(state, "qa_review_operations", None), dict):
+        state.qa_review_operations[wo_id] = op_id
+    if state is not None and isinstance(getattr(state, "completed_qa_operations", None), dict):
+        state.completed_qa_operations[wo_id] = op_id
+    if verdict is not None:
+        store.write_control_text(f"verdicts/qa_review_{wo_id}.json", json.dumps(verdict, indent=2))
+    node_id = f"tests/test_{wo_id.lower()}.py::test_pass"
+    record_qa_collection_receipt(
+        store,
+        run_id=str(getattr(state, "run_id", None) or "test-run"),
+        wo_id=wo_id,
+        operation_id=op_id,
+        subject_hash=subj_hash,
+        expected_node_ids=(node_id,),
+        collected_node_ids=(node_id,),
+        passed_node_ids=(node_id,),
+        exit_code=0,
+    )
+
+
+def qa_pass(
+    ws: Path,
+    wo_id: str,
+    *,
+    reviewer: str = "gemma",
+    state: Any = None,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
     """Persist a valid QA PASS verdict bound to the work order's current revision."""
     verdict = {
         "schema": review_gate.QA_VERDICT_SCHEMA,
@@ -44,6 +94,14 @@ def qa_pass(ws: Path, wo_id: str, *, reviewer: str = "gemma") -> dict[str, Any]:
         "rework_budget": 2,
     }
     review_gate.persist_qa_verdict(ws, verdict)
+    record_test_qa_receipt(
+        ws,
+        wo_id,
+        verdict["subject_hash"],
+        state=state,
+        operation_id=operation_id,
+        verdict=verdict,
+    )
     return verdict
 
 
@@ -54,6 +112,7 @@ def final_pass(
     wo_ids: list[str],
     *,
     reviewer: str = "claude",
+    state: Any = None,
 ) -> dict[str, Any]:
     """Persist a valid Architect final-review PASS for the current revisions."""
     from validators.harness.delivery_integrity import load_work_orders
@@ -99,7 +158,7 @@ def final_pass(
             }),
             encoding="utf-8",
         )
-        qa_pass(ws, mock_wo_id)
+        qa_pass(ws, mock_wo_id, state=state)
     else:
         for wid, wdata in existing_orders.items():
             if str(wdata.get("type", "")).upper() not in ("QA", "GITOPS", "RELEASE"):
@@ -138,7 +197,7 @@ def final_pass(
                     )
                 qa_file = ws / ".sync" / "reviews" / "qa" / f"{wid}.json"
                 if not qa_file.is_file() or deliv_added:
-                    qa_pass(ws, wid)
+                    qa_pass(ws, wid, state=state)
         if not target_wo_ids:
             target_wo_ids = list(existing_orders.keys())
 

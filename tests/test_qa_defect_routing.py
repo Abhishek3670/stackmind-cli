@@ -23,6 +23,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 import yaml
 
 from tests.test_lifecycle_supervisor import MockSessionManager
@@ -93,6 +95,7 @@ def _make_state(tmp_path: Path, worker_wo_ids: list[str]) -> tuple[LifecycleSupe
     return supervisor, mock_mgr, state
 
 
+@pytest.mark.v1_legacy
 def test_qa_blocked_turn_routes_defect_to_developer(tmp_path: Path) -> None:
     """A blocked gemma turn with a NEEDS_CHANGES verdict naming WO-001 re-opens
     WO-001 with a rework turn instead of retrying QA."""
@@ -355,6 +358,7 @@ def test_qa_turn_system_message_is_the_compiled_doctrine(tmp_path: Path, monkeyp
     assert record.payload["blockers"], "defect finding must surface as a blocker"
 
 
+@pytest.mark.v1_legacy
 def test_qa_completed_turn_with_defect_verdict_routes_to_developer(tmp_path: Path) -> None:
     """When a gemma turn completes its tools with status 'completed' but authored a
     NEEDS_CHANGES verdict naming WO-001, the supervisor routes the defect to WO-001
@@ -452,6 +456,7 @@ def test_qa_work_order_never_retries_itself_on_qa_verdict(tmp_path: Path) -> Non
     assert state.retry_counts.get("WO-004", 0) == 0
 
 
+@pytest.mark.v1_legacy
 def test_qa_completed_turn_with_deliverable_defect_routes_rework_to_developer(tmp_path: Path) -> None:
     """When a QA turn completes but authored a NEEDS_CHANGES verdict naming a deliverable path
     (e.g. index.html) instead of an explicit WO ID, supervisor routes rework to the developer WO
@@ -505,6 +510,7 @@ def test_qa_completed_turn_with_deliverable_defect_routes_rework_to_developer(tm
     assert "index.html" in rework_ops[0]["prompt"]
 
 
+@pytest.mark.v1_legacy
 def test_qa_defect_routing_resets_retry_budget_for_previously_exhausted_worker(tmp_path: Path) -> None:
     """When a worker used all retries in initial dev, QA defect routing resets its budget to allow rework."""
     _write_worker_yaml(tmp_path, "WO-001", "gemini", "index.html")
@@ -1026,6 +1032,7 @@ def test_qa_passing_glyph_does_not_route_false_defect(tmp_path: Path) -> None:
     assert "WO-001" in state.completed_wo_ids
 
 
+@pytest.mark.v1_legacy
 def test_qa_verdict_contradictory_pass_with_failed_criteria_routed_as_defect(tmp_path: Path) -> None:
     """A QA review JSON with verdict: PASS but criteria.outcome: FAIL must be routed as a defect."""
     _write_worker_yaml(tmp_path, "WO-001", "codex", "src/server.js")

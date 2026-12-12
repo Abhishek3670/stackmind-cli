@@ -77,4 +77,5 @@ select = ["E", "F", "I", "W"]
 testpaths = ["tests"]
 markers = [
     "p1_1: Priority 1.1 test marker",
+    "v1_legacy: Legacy v1 Control Store / process-backend rollback test",
 ]

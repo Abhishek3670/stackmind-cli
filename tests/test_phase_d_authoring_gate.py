@@ -307,6 +307,7 @@ def _setup_authoring_project(tmp_path: Path, work_order_id: str = "WO-031") -> P
     return project
 
 
+@pytest.mark.v1_legacy
 def test_phase_d_claude_authors_work_order_and_contract_end_to_end(tmp_path: Path):
     """Verify with a real Architecture-agent run that Work Orders and Contracts are authored through the
 
@@ -641,6 +642,7 @@ def test_authoring_gate_session_paths_do_not_leak_across_gateways_or_sessions(tm
     assert "already exists on disk with different content" in str(exc_info.value)
 
 
+@pytest.mark.v1_legacy
 def test_concurrent_turn_promotion_prevents_clobbering_under_runtime_lock(tmp_path: Path):
     """Prove that two concurrent runners attempting to promote conflicting work orders
 

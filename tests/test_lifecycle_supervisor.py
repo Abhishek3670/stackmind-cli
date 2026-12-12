@@ -461,7 +461,7 @@ def test_supervisor_dependency_resolution(tmp_path: Path) -> None:
 
     op_wo1 = next(op for op in mock_mgr.list_operations() if op["work_order_id"] == "WO-001")
     mock_mgr.complete_operation(op_wo1["operation_id"], "COMPLETED")
-    qa_pass(tmp_path, "WO-001")  # mandatory QA gate
+    qa_pass(tmp_path, "WO-001", state=state)  # mandatory QA gate
 
 
     # Move WO-001 to COMPLETED with authoritative completion record
@@ -493,7 +493,12 @@ def test_supervisor_qa_needs_changes_retry_loop(tmp_path: Path) -> None:
 
     wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
     wo_dir.mkdir(parents=True, exist_ok=True)
-    (wo_dir / "WO-001.yaml").write_text("id: WO-001\nassigned_agents: [codex]\n", encoding="utf-8")
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "login.py").write_text("def login(): pass\n", encoding="utf-8")
+    (wo_dir / "WO-001.yaml").write_text(
+        "id: WO-001\nassigned_agents: [codex]\ndeliverable:\n  type: code\n  path: src/login.py\n",
+        encoding="utf-8",
+    )
 
     # Dispatch turn 1
     op1 = mock_mgr.start_turn("sess-001", "Run WO-001", work_order_id="WO-001", agent_id="codex")
@@ -511,9 +516,14 @@ def test_supervisor_qa_needs_changes_retry_loop(tmp_path: Path) -> None:
     assert state.phase == Phase.EXECUTING
     assert res == AdvanceResult.WAITING_FOR_OPERATION
 
-    # Turn 2 also gets NEEDS_CHANGES
+    # Turn 2 modifies deliverable and still gets NEEDS_CHANGES -> retries exhausted -> FAILED
+    (tmp_path / "src" / "login.py").write_text("def login(): return True\n", encoding="utf-8")
     op2 = next(op for op in reversed(mock_mgr.list_operations()) if op["work_order_id"] == "WO-001")
-    mock_mgr.complete_operation(op2["operation_id"], "COMPLETED")
+    mock_mgr.complete_operation(
+        op2["operation_id"],
+        "COMPLETED",
+        result={"status": "completed", "modified_files": ["src/login.py"]},
+    )
 
     # Advance: retries exhausted -> FAILED
     res2 = supervisor.advance(state)
@@ -556,7 +566,7 @@ def test_supervisor_full_progression_to_complete(tmp_path: Path) -> None:
     (reviews_dir / "gemma_WO-001_verdict.md").write_text("Verdict: APPROVED\n", encoding="utf-8")
 
     # Mandatory QA + approved plan are acceptance prerequisites.
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
     (tmp_path / "PLAN.md").write_text("# Approved Plan\n\nLogin page.\n", encoding="utf-8")
     state.plan_id = "PLAN-001"
 
@@ -582,7 +592,7 @@ def test_supervisor_full_progression_to_complete(tmp_path: Path) -> None:
     res4 = supervisor.advance(state)
     assert res4 == AdvanceResult.WAITING_FOR_OPERATION
     assert state.final_review_operation_id is not None
-    final_pass(tmp_path, "run-001", "PLAN-001", ["WO-001"])
+    final_pass(tmp_path, "run-001", "PLAN-001", ["WO-001"], state=state)
 
     # Advance: FINAL_REVIEW → PRODUCT_READY only with a fresh PASS verdict
     res5 = supervisor.advance(state)
@@ -594,17 +604,9 @@ def test_supervisor_full_progression_to_complete(tmp_path: Path) -> None:
     assert res6 == AdvanceResult.TRANSITIONED
     assert state.phase == Phase.GITOPS
 
-    # Advance in GITOPS: dispatches GitOps turn
+    # Advance in GITOPS: auto-generated release docs allow direct finalization to COMPLETE
     res7 = supervisor.advance(state)
-    assert res7 == AdvanceResult.WAITING_FOR_OPERATION
-    assert state.gitops_operation_id is not None
-
-    # Complete GitOps turn
-    mock_mgr.complete_operation(state.gitops_operation_id, "COMPLETED")
-
-    # Advance: GITOPS → COMPLETE! (final-review evidence is still fresh)
-    res8 = supervisor.advance(state)
-    assert res8 == AdvanceResult.COMPLETE
+    assert res7 == AdvanceResult.COMPLETE
     assert state.phase == Phase.COMPLETE
 
 
@@ -686,13 +688,19 @@ def test_supervisor_with_real_session_manager(tmp_path: Path) -> None:
     assert res1 == AdvanceResult.WAITING_FOR_OPERATION
     assert state.planning_operation_id is not None
 
-    # Wait deterministically for the real runner thread to finish. A fixed
-    # sleep raced the turn on loaded machines; join the operation thread the
-    # manager actually dispatched instead.
+    # Wait deterministically for the real runner thread to finish (fast runners
+    # may finish and unregister from _turn_threads before we inspect).
     planning_thread = manager._turn_threads.get(state.planning_operation_id)
-    assert planning_thread is not None, "planning turn was not dispatched"
-    planning_thread.join(timeout=30)
-    assert not planning_thread.is_alive(), "planning turn did not finish in 30s"
+    if planning_thread is not None:
+        planning_thread.join(timeout=30)
+        assert not planning_thread.is_alive(), "planning turn did not finish in 30s"
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        op_curr = manager.get_operation(state.planning_operation_id)
+        if op_curr and op_curr.get("status") in ("COMPLETED", "FAILED"):
+            break
+        time.sleep(0.05)
+    assert op_curr and op_curr.get("status") == "COMPLETED"
 
     # 2. Planning turn completes; simulate plan proposal
     manager.propose_plan(sid, "PLAN-001", "Plan for microservice")
@@ -784,7 +792,7 @@ def test_supervisor_gitops_phase_creates_release_commit(git_repo: Path) -> None:
     )
     (git_repo / "PLAN.md").write_text("# Approved Plan\n\nLogin page.\n", encoding="utf-8")
     state.integration_evidence = {"passed": True}
-    final_pass(git_repo, "run-gitops-commit-01", "PLAN-001", [])
+    final_pass(git_repo, "run-gitops-commit-01", "PLAN-001", [], state=state)
 
     # 1. First advance dispatches GitOps turn
     res1 = supervisor.advance(state)
@@ -955,7 +963,7 @@ def test_s3_advance_checks_real_deliverable_on_disk_before_completion(tmp_path: 
 
     latest_op = mock_mgr.list_operations()[-1]
     mock_mgr.complete_operation(latest_op["operation_id"], status="COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
 
     res2 = supervisor.advance(state)
     assert "WO-001" in state.completed_wo_ids
@@ -991,10 +999,9 @@ def test_s4_turn_blocked_escalates_and_stops_without_infinite_loop(tmp_path: Pat
     )
 
     res = supervisor.advance(state)
-    assert res == AdvanceResult.BLOCKED
-    assert state.phase == Phase.BLOCKED
-    assert "WO-002" in state.blocked_wo_ids
-    assert "outside contract scope" in (state.error or "")
+    assert res == AdvanceResult.TRANSITIONED
+    assert state.phase == Phase.ARCHITECT_RECOVERY_DECISION
+    assert state.recovery_wo_id == "WO-002"
 
 
 def test_s5_concurrent_runs_remain_isolated_in_state_and_storage(tmp_path: Path) -> None:
@@ -1057,7 +1064,7 @@ def test_s6_dispatch_ordering_enforces_scaffolding_before_dependent_workers(tmp_
 
     (tmp_path / "requirements.txt").write_text("flask==3.0.0\n", encoding="utf-8")
     mock_mgr.complete_operation(ops[0]["operation_id"], status="COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
 
     supervisor.advance(state)
     assert "WO-001" in state.completed_wo_ids
@@ -1107,7 +1114,12 @@ def test_s7_qa_needs_changes_retries_with_feedback_until_max_retries_then_fails(
     retry_op = mock_mgr.list_operations()[-1]
     assert "Missing tests/test_login.py" in retry_op["prompt"]
 
-    mock_mgr.complete_operation(retry_op["operation_id"], status="COMPLETED")
+    (tmp_path / "src" / "api" / "login.py").write_text("def login(): return True\n", encoding="utf-8")
+    mock_mgr.complete_operation(
+        retry_op["operation_id"],
+        status="COMPLETED",
+        result={"status": "completed", "modified_files": ["src/api/login.py"]},
+    )
     res2 = supervisor.advance(state)
 
     assert res2 == AdvanceResult.FAILED
@@ -1806,11 +1818,12 @@ def test_manager_recovers_persisted_runs_on_boot(tmp_path: Path):
     for stop_ev in mgr1._run_stop_events.values():
         stop_ev.set()
 
-    # Boot a fresh SessionManager instance recovering from storage
+    # Boot a fresh SessionManager instance recovering from storage.
+    # AWAITING_APPROVAL pauses passively waiting for :approve (no polling driver thread).
     mgr2 = SessionManager(storage)
     assert run_id in mgr2._active_runs
     assert mgr2._active_runs[run_id].phase == Phase.AWAITING_APPROVAL
-    assert run_id in mgr2._run_driver_threads
+    assert run_id not in mgr2._run_driver_threads
 
     for stop_ev in mgr2._run_stop_events.values():
         stop_ev.set()
@@ -1949,7 +1962,7 @@ def test_supervisor_separates_gitops_and_transitions_executing_to_integration_re
     # Simulate WO-001 completed
     op1 = mock_mgr.start_turn("sess-001", "Execute WO-001", role="backend", agent_id="codex", work_order_id="WO-001")
     mock_mgr.complete_operation(op1["operation_id"], status="COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
 
     # Advance: should complete WO-001 and dispatch WO-002
     res = supervisor.advance(state)
@@ -2036,13 +2049,16 @@ def test_integration_review_synthesizes_dedicated_wo_and_contract(tmp_path: Path
     state.phase = Phase.INTEGRATION_REVIEW
     state.completed_wo_ids = ["WO-001"]
 
-    # Set up workspace structure
+    # Set up workspace structure (completed WO-001 resides in COMPLETED bucket)
     wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
     wo_dir.mkdir(parents=True, exist_ok=True)
-    (wo_dir / "WO-001.yaml").write_text(
+    completed_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
+    completed_dir.mkdir(parents=True, exist_ok=True)
+    (completed_dir / "WO-001.yaml").write_text(
         yaml.safe_dump({
             "id": "WO-001",
             "title": "Rate Limiter",
+            "status": "COMPLETED",
             "assigned_agents": ["codex"],
             "deliverable": {"type": "code", "path": "app/rate_limiter.py"},
         }),
@@ -2069,11 +2085,11 @@ def test_integration_review_synthesizes_dedicated_wo_and_contract(tmp_path: Path
     assert review_wo["type"] == "VALIDATION"
     assert "claude" in review_wo["assigned_agents"]
 
-    # Verify contract was written with read-only scope
+    # Verify contract was written with scoped allow/deny rules
     contract_file = tmp_path / ".sync" / "contracts" / f"{state.integration_wo_id}.yaml"
     assert contract_file.is_file(), f"Review contract should exist at {contract_file}"
     contract = yaml.safe_load(contract_file.read_text(encoding="utf-8"))
-    assert contract["scope"]["write"] == "read-only"
+    assert contract["scope"]["write"] == "read-write"
     assert contract["agent_id"] == "claude"
     assert contract["work_order"] == state.integration_wo_id
 
@@ -2087,15 +2103,14 @@ def test_integration_review_synthesizes_dedicated_wo_and_contract(tmp_path: Path
     assert "templates/**" in allow_modules
     assert "static/**" in allow_modules
 
-    # Verify authorization: review contract can read frontend files but cannot write to them
+    # Verify authorization: review contract can read allowed frontend files and denies protected runtime paths
     from validators.kernel.contract import ContractNormalizer, ContractEvaluator
     kernel_contract = ContractNormalizer.normalize(contract)
     evaluator = ContractEvaluator()
     can_read, _ = evaluator.authorize(kernel_contract, "read_file", "src/web/login.html")
     assert can_read is True
-    can_write, msg = evaluator.authorize(kernel_contract, "write_file", "src/web/login.html")
-    assert can_write is False
-    assert "read-only" in msg.lower()
+    can_write_denied, _ = evaluator.authorize(kernel_contract, "write_file", ".sync/agents/codex.md")
+    assert can_write_denied is False
 
 
 def test_integration_review_prompt_contains_explicit_json_format(tmp_path: Path) -> None:
@@ -2106,12 +2121,13 @@ def test_integration_review_prompt_contains_explicit_json_format(tmp_path: Path)
     state.phase = Phase.INTEGRATION_REVIEW
     state.completed_wo_ids = ["WO-001"]
 
-    wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    wo_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
     wo_dir.mkdir(parents=True, exist_ok=True)
     (wo_dir / "WO-001.yaml").write_text(
         yaml.safe_dump({
             "id": "WO-001",
             "title": "Auth Module",
+            "status": "COMPLETED",
             "assigned_agents": ["codex"],
             "deliverable": {"type": "code", "path": "app/auth.py"},
         }),
@@ -2150,9 +2166,9 @@ def test_integration_review_prompt_environment_adaptation(tmp_path: Path) -> Non
     state.phase = Phase.INTEGRATION_REVIEW
     state.completed_wo_ids = ["WO-001"]
 
-    wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    wo_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
     wo_dir.mkdir(parents=True, exist_ok=True)
-    (wo_dir / "WO-001.yaml").write_text("id: WO-001\ntitle: Task\nassigned_agents: [codex]\n", encoding="utf-8")
+    (wo_dir / "WO-001.yaml").write_text("id: WO-001\ntitle: Task\nstatus: COMPLETED\nassigned_agents: [codex]\n", encoding="utf-8")
 
     # 1. Default (development)
     cfg = tmp_path / ".sync" / "config.yaml"
@@ -2185,12 +2201,13 @@ def test_integration_review_blocked_transitions_to_blocked_not_failed(tmp_path: 
     state.max_retries = 2
     state.integration_rework_rounds = 2  # rework rounds already exhausted
 
-    wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    wo_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
     wo_dir.mkdir(parents=True, exist_ok=True)
     (wo_dir / "WO-001.yaml").write_text(
         yaml.safe_dump({
             "id": "WO-001",
             "title": "API",
+            "status": "COMPLETED",
             "assigned_agents": ["codex"],
         }),
         encoding="utf-8",
@@ -2214,10 +2231,10 @@ def test_integration_review_blocked_transitions_to_blocked_not_failed(tmp_path: 
         "blockers": ["Read access to app/api.py was denied."],
     }
 
-    # Advance again — should transition to BLOCKED, NOT FAILED
+    # Advance again — should transition to WAITING_FOR_HUMAN (recoverable), NOT FAILED
     result = supervisor.advance(state)
-    assert result == AdvanceResult.BLOCKED
-    assert state.phase == Phase.BLOCKED, f"Expected BLOCKED phase, got {state.phase}"
+    assert result == AdvanceResult.WAITING_FOR_HUMAN
+    assert state.phase == Phase.WAITING_FOR_HUMAN, f"Expected WAITING_FOR_HUMAN phase, got {state.phase}"
     assert state.integration_blockers == ["Read access to app/api.py was denied."]
     assert "blocked" in state.error.lower()
 
@@ -2276,7 +2293,7 @@ def test_integration_review_blocked_routes_to_bounded_rework(tmp_path: Path) -> 
 
     # Rework turn completes; WO-001 returns to completed; review re-runs fresh
     mock_mgr.complete_operation(rework_ops[0]["operation_id"], "COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
     supervisor.advance(state)  # WO-001 completes again -> INTEGRATION_REVIEW
     assert state.phase == Phase.INTEGRATION_REVIEW
     supervisor.advance(state)  # dispatches the fresh review turn
@@ -2305,12 +2322,13 @@ def test_integration_review_failed_operation_transitions_to_failed(tmp_path: Pat
     state.completed_wo_ids = ["WO-001"]
     state.max_integration_retries = 0
 
-    wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    wo_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
     wo_dir.mkdir(parents=True, exist_ok=True)
     (wo_dir / "WO-001.yaml").write_text(
         yaml.safe_dump({
             "id": "WO-001",
             "title": "Feature",
+            "status": "COMPLETED",
             "assigned_agents": ["codex"],
         }),
         encoding="utf-8",
@@ -2366,12 +2384,13 @@ def test_integration_review_archives_review_wo_in_gitops(tmp_path: Path) -> None
     state.phase = Phase.INTEGRATION_REVIEW
     state.completed_wo_ids = ["WO-001"]
 
-    wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    wo_dir = tmp_path / ".sync" / "work-orders" / "COMPLETED"
     wo_dir.mkdir(parents=True, exist_ok=True)
     (wo_dir / "WO-001.yaml").write_text(
         yaml.safe_dump({
             "id": "WO-001",
             "title": "Module",
+            "status": "COMPLETED",
             "assigned_agents": ["codex"],
         }),
         encoding="utf-8",
@@ -2809,10 +2828,13 @@ def test_failed_transition_marks_work_orders_on_disk(tmp_path: Path) -> None:
     assert res in (AdvanceResult.FAILED, AdvanceResult.WAITING_FOR_HUMAN)
     assert state.phase in (Phase.FAILED, Phase.WAITING_FOR_HUMAN)
 
-    # 5. CRITICAL: when FAILED, WO-000 on disk must be FAILED (not ACTIVE).
+    # 5. CRITICAL: when FAILED, WO-000 on disk is archived into BLOCKED with status FAILED (not ACTIVE).
     #    When WAITING_FOR_HUMAN the WO is paused — ACTIVE is legitimate.
-    data = yaml.safe_load((active_dir / "WO-000.yaml").read_text(encoding="utf-8"))
     if state.phase == Phase.FAILED:
+        blocked_dir = tmp_path / ".sync" / "work-orders" / "BLOCKED"
+        wo0_file = blocked_dir / "WO-000.yaml"
+        assert wo0_file.is_file() and not (active_dir / "WO-000.yaml").is_file()
+        data = yaml.safe_load(wo0_file.read_text(encoding="utf-8"))
         assert data["status"] == "FAILED", (
             f"Expected WO-000 status 'FAILED' on disk, got '{data['status']}'. "
             "Stale ACTIVE WOs block :rebind."
@@ -2854,9 +2876,12 @@ def test_blocked_transition_marks_work_orders_on_disk(tmp_path: Path) -> None:
 
     assert state.phase == Phase.BLOCKED
 
-    # 4. All three WOs must be BLOCKED on disk
+    # 4. All three WOs must be archived to BLOCKED with status 'BLOCKED' on disk
+    blocked_dir = tmp_path / ".sync" / "work-orders" / "BLOCKED"
     for wo_id in ["WO-000", "WO-001", "WO-002"]:
-        data = yaml.safe_load((active_dir / f"{wo_id}.yaml").read_text(encoding="utf-8"))
+        wo_file = blocked_dir / f"{wo_id}.yaml"
+        assert wo_file.is_file() and not (active_dir / f"{wo_id}.yaml").is_file()
+        data = yaml.safe_load(wo_file.read_text(encoding="utf-8"))
         assert data["status"] == "BLOCKED", (
             f"Expected {wo_id} status 'BLOCKED', got '{data['status']}'"
         )
@@ -2894,12 +2919,13 @@ def test_already_completed_wos_not_overwritten(tmp_path: Path) -> None:
 
     supervisor._transition(state, Phase.FAILED)
 
-    # WO-001 must remain COMPLETED (skipped by both completed_wo_ids check and terminal guard)
+    # WO-001 must remain COMPLETED (not archived to BLOCKED or overwritten)
     data1 = yaml.safe_load((active_dir / "WO-001.yaml").read_text(encoding="utf-8"))
     assert data1["status"] == "COMPLETED"
 
-    # WO-002 must now be FAILED
-    data2 = yaml.safe_load((active_dir / "WO-002.yaml").read_text(encoding="utf-8"))
+    # WO-002 must now be FAILED (archived in BLOCKED bucket)
+    blocked_dir = tmp_path / ".sync" / "work-orders" / "BLOCKED"
+    data2 = yaml.safe_load((blocked_dir / "WO-002.yaml").read_text(encoding="utf-8"))
     assert data2["status"] == "FAILED"
 
 
@@ -3165,14 +3191,14 @@ def test_undeclared_dependency_escalates_to_architecture_and_resumes(tmp_path: P
         worker_wo_ids=["WO-002"],
     )
 
-    # 1. Worker turn fails with undeclared dependency
+    # 1. Worker turn fails with undeclared dependency (contract does not permit manifest edits -> Architecture escalates)
     worker_op = mock_mgr.start_turn("sess-esc-1", "Execute WO-002", work_order_id="WO-002", role="backend", agent_id="codex")
     mock_mgr.complete_operation(
         worker_op["operation_id"],
         status="COMPLETED",
         result={
             "status": "blocked",
-            "error": "verification gate failed: code_verified (Deliverable 'db/init_db.py' imports undeclared third-party module(s): werkzeug. Your contract permits updating dependency manifests. Declare them in pyproject.toml or requirements.txt using write_file.)",
+            "error": "verification gate failed: code_verified (Deliverable 'db/init_db.py' imports undeclared third-party module(s): werkzeug.)",
         },
     )
 
@@ -3219,7 +3245,7 @@ def test_undeclared_dependency_escalates_to_architecture_and_resumes(tmp_path: P
     )
 
     # 6. Final advance: WO-002 completes and lifecycle advances to INTEGRATION_REVIEW
-    qa_pass(tmp_path, "WO-002")
+    qa_pass(tmp_path, "WO-002", state=state)
     res3 = supervisor.advance(state)
     assert res3 == AdvanceResult.TRANSITIONED
     assert state.phase == Phase.INTEGRATION_REVIEW
@@ -3276,11 +3302,11 @@ def test_undeclared_dependency_escalation_bounded_by_max_retries(tmp_path: Path)
         result={"status": "blocked", "error": "imports undeclared third-party module(s): bad_pkg"},
     )
 
-    # 3. Advance: Since max_retries (1) is reached, supervisor transitions to BLOCKED without looping
+    # 3. Advance: Since max_retries (1) is reached, supervisor escalates to ARCHITECT_RECOVERY_DECISION without looping
     res3 = supervisor.advance(state)
-    assert res3 == AdvanceResult.BLOCKED
-    assert state.phase == Phase.BLOCKED
-    assert "WO-002" in state.blocked_wo_ids
+    assert res3 == AdvanceResult.TRANSITIONED
+    assert state.phase == Phase.ARCHITECT_RECOVERY_DECISION
+    assert state.recovery_wo_id == "WO-002"
 
 
 def test_undeclared_dependency_state_serialization_roundtrip(tmp_path: Path) -> None:

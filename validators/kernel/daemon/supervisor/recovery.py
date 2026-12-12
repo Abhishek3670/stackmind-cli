@@ -1061,13 +1061,29 @@ class _RecoveryMixin:
 
     def _recovery_repair_prompt(self, state: RunState) -> str:
         """Bounded repair prompt for an approved recovery decision (amend/split/create)."""
+        from validators.kernel.prompt_framing import frame_untrusted_payload
+
         ctx = state.repair_context
         wo_id = ctx.get("work_order")
         action = ctx.get("action")
-        decision_lines = yaml.safe_dump(ctx.get("decision") or {}, sort_keys=False).strip()
+        decision_lines = frame_untrusted_payload(
+            "RECOVERY_DECISION",
+            yaml.safe_dump(ctx.get("decision") or {}, sort_keys=False).strip(),
+            max_chars=4000,
+        )
         child_ids = ctx.get("replacement_work_orders") or []
         children_lines = "\n".join(f"- {c}" for c in child_ids) if child_ids else "- (none declared)"
         post_check_error = ctx.get("post_check_error")
+        framed_post_err = (
+            frame_untrusted_payload("RECOVERY_ERROR", str(post_check_error), max_chars=2000)
+            if post_check_error
+            else "none yet (first application pass)"
+        )
+        framed_evidence = frame_untrusted_payload(
+            "RECOVERY_EVIDENCE",
+            yaml.safe_dump(ctx.get("evidence") or {}, sort_keys=False).strip(),
+            max_chars=4000,
+        )
         orig = ctx.get("original_contract") or {}
         orig_allow = [
             r.get("module") for r in (orig.get("scope", {}).get("allow") or [])
@@ -1082,11 +1098,11 @@ class _RecoveryMixin:
         return (
             f"ARCHITECT RECOVERY REPAIR for work order {wo_id} (approved action: {action}).\n\n"
             f"Recovery decision:\n{decision_lines}\n\n"
-            f"Post-repair validation error: {post_check_error or 'none yet (first application pass)'}\n\n"
+            f"Post-repair validation error: {framed_post_err}\n\n"
             "Apply the decision by authoring governed artifacts with write_file:\n"
             + (
                 f"- architect_fix: You are Lead Architect directly resolving the blocker on {wo_id}.\n"
-                f"Blocker details:\n{yaml.safe_dump(ctx.get('evidence') or {}, sort_keys=False).strip()}\n"
+                f"Blocker details:\n{framed_evidence}\n"
                 + (
                     "CRITICAL: The blocker is a DEPENDENCY_DEADLOCK. Directly edit the work order YAML in "
                     f".sync/work-orders/ACTIVE/{wo_id}.yaml and update .sync/work-orders/INDEX.yaml using write_file "

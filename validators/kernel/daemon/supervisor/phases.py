@@ -94,7 +94,7 @@ class _PhasesMixin:
         ws_path = Path(state.workspace)
         active_wos = [
             f.stem for f in (ws_path / ".sync" / "work-orders" / "ACTIVE").glob("*.yaml")
-            if f.stem != "WO-000" and f.name != ".gitkeep"
+            if f.stem not in ("WO-000", getattr(state, "planning_wo_id", None)) and f.name != ".gitkeep"
         ] if (ws_path / ".sync" / "work-orders" / "ACTIVE").is_dir() else []
         if state.worker_wo_ids or active_wos:
             if not state.worker_wo_ids and active_wos:
@@ -1228,8 +1228,17 @@ class _PhasesMixin:
 
             # Check QA verdict (developer work orders only;
             # QA work orders produce verdicts and are never subject to QA review on themselves).
+            # Never act on a verdict file while the active QA review turn is still running:
+            # dispatching rework early triggers OperationContentionError against the in-flight QA op.
+            qa_op_id = (getattr(state, "qa_review_operations", None) or {}).get(wo_id)
+            qa_op_rec = self._get_operation(qa_op_id) if qa_op_id else None
+            qa_op_inflight = bool(
+                qa_op_rec is not None
+                and str(qa_op_rec.get("status", "")).upper() not in _OPERATION_TERMINAL
+            )
             if (
-                _review_gate.requires_qa(ws, wo_id, wo_data)
+                not qa_op_inflight
+                and _review_gate.requires_qa(ws, wo_id, wo_data)
                 and not _review_gate.is_qa_work_order(wo_data)
                 and self._role_for_agent(self._agent_for_wo(wo_id, ws)) != "qa"
                 and self._check_qa_verdict(wo_id, ws) == "NEEDS_CHANGES"
@@ -1242,34 +1251,40 @@ class _PhasesMixin:
                     self._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
                     return AdvanceResult.TRANSITIONED
 
-                state.qa_reworks[wo_id] = reworks + 1
                 feedback = self._get_qa_feedback(wo_id, ws)
-                tx = None
-                if hasattr(self, "_freeze_repair_transaction"):
-                    tx, tx_halt = self._freeze_repair_transaction(state, ws, wo_id, finding_text=feedback)
+                if hasattr(self, "_dispatch_qa_repair_rework"):
+                    def _rework_prompt_from_tx(_tx: dict[str, Any] | None, n: int, agent: str, _fb: str = feedback) -> str:
+                        if _tx is not None and hasattr(self, "_build_focused_repair_prompt"):
+                            return self._build_focused_repair_prompt(_tx, n, agent)
+                        head = f"Rework work order {wo_id} after QA feedback (attempt {n})"
+                        return f"{head}:\n{_fb}" if _fb else head
+
+                    dispatched, tx_halt = self._dispatch_qa_repair_rework(
+                        state,
+                        ws,
+                        wo_id,
+                        _rework_prompt_from_tx,
+                        finding_text=feedback,
+                        pre_repair_operation_id=op.get("operation_id"),
+                        archive_on_dispatch=True,
+                    )
                     if tx_halt is not None:
                         return tx_halt
-
-                def _rework_prompt(n: int, agent: str, _tx=tx, _fb=feedback) -> str:
-                    if _tx is not None and hasattr(self, "_build_focused_repair_prompt"):
-                        return self._build_focused_repair_prompt(_tx, n, agent)
-                    head = f"Rework work order {wo_id} after QA feedback (attempt {n})"
-                    return f"{head}:\n{_fb}" if _fb else head
-
-                if self._retry_worker(
-                    state,
-                    ws,
-                    wo_id,
-                    _rework_prompt,
-                    idempotency_key=(tx or {}).get("idempotency_key"),
-                ):
-                    turns_dispatched += 1
-                    all_done = False
-                    _review_gate.archive_qa_verdict(ws, wo_id, suffix="rejected")
+                    if dispatched:
+                        turns_dispatched += 1
+                        all_done = False
+                else:
+                    state.qa_reworks[wo_id] = reworks + 1
+                    head = f"Rework work order {wo_id} after QA feedback"
+                    if self._retry_worker(state, ws, wo_id, lambda n, _a, _h=head, _fb=feedback: f"{_h} (attempt {n}):\n{_fb}" if _fb else f"{_h} (attempt {n})"):
+                        turns_dispatched += 1
+                        all_done = False
+                        _review_gate.archive_qa_verdict(ws, wo_id, suffix="rejected")
                 continue
 
             if (
-                _review_gate.requires_qa(ws, wo_id, wo_data)
+                not qa_op_inflight
+                and _review_gate.requires_qa(ws, wo_id, wo_data)
                 and not _review_gate.is_qa_work_order(wo_data)
                 and self._role_for_agent(self._agent_for_wo(wo_id, ws)) != "qa"
                 and self._check_qa_verdict(wo_id, ws) == "INFRA_ERROR"
@@ -1314,7 +1329,9 @@ class _PhasesMixin:
             if wo_id not in state.completed_wo_ids:
                 state.completed_wo_ids.append(wo_id)
                 self._mark_wo_status_on_disk(ws, wo_id, "COMPLETED")
-            state.qa_review_operations.pop(wo_id, None)
+            popped_qa_op = state.qa_review_operations.pop(wo_id, None)
+            if popped_qa_op:
+                state.completed_qa_operations[wo_id] = str(popped_qa_op)
             state.worker_blockers.pop(wo_id, None)
 
         # Check for fatal failures among worker WOs

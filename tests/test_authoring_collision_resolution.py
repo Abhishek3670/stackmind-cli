@@ -556,7 +556,9 @@ Baseline environment.
     reconciled = reconcile_active_work_orders_with_plan(tmp_path)
     assert "WO-009" in reconciled
 
-    wo9_data = yaml.safe_load((act_dir / "WO-009.yaml").read_text(encoding="utf-8"))
+    cancel_dir = tmp_path / ".sync" / "work-orders" / "CANCELLED"
+    assert not (act_dir / "WO-009.yaml").exists()
+    wo9_data = yaml.safe_load((cancel_dir / "WO-009.yaml").read_text(encoding="utf-8"))
     assert wo9_data["status"] == "CANCELLED"
     assert "Orphaned work order" in wo9_data.get("error", "")
 
@@ -652,6 +654,10 @@ def test_recovery_decision_cancel_work_order(tmp_path: Path):
     supervisor = LifecycleSupervisor(manager)
     state = supervisor.start_run("run-cancel-test", "Test cancel action", tmp_path, sid)
 
+    (act_dir / "WO-001.yaml").write_text(
+        yaml.safe_dump({"id": "WO-001", "status": "ACTIVE", "title": "Primary Order", "assigned_agents": ["codex"]}),
+        encoding="utf-8",
+    )
     (act_dir / "WO-002.yaml").write_text(
         yaml.safe_dump({"id": "WO-002", "status": "BLOCKED", "title": "Unwanted Order", "assigned_agents": ["codex"]}),
         encoding="utf-8",
@@ -786,11 +792,14 @@ Static landing site.
 
     reconciled = reconcile_active_work_orders_with_plan(tmp_path)
 
-    # Stale duplicates WO-001 and WO-002 must be cancelled
+    # Stale duplicates WO-001 and WO-002 must be cancelled and moved to CANCELLED/
     assert "WO-001" in reconciled
     assert "WO-002" in reconciled
-    wo1 = yaml.safe_load((act_dir / "WO-001.yaml").read_text(encoding="utf-8"))
-    wo2 = yaml.safe_load((act_dir / "WO-002.yaml").read_text(encoding="utf-8"))
+    cancel_dir = tmp_path / ".sync" / "work-orders" / "CANCELLED"
+    assert not (act_dir / "WO-001.yaml").exists()
+    assert not (act_dir / "WO-002.yaml").exists()
+    wo1 = yaml.safe_load((cancel_dir / "WO-001.yaml").read_text(encoding="utf-8"))
+    wo2 = yaml.safe_load((cancel_dir / "WO-002.yaml").read_text(encoding="utf-8"))
     assert wo1["status"] == "CANCELLED"
     assert "Superseded by WO-005" in wo1["error"]
     assert wo2["status"] == "CANCELLED"

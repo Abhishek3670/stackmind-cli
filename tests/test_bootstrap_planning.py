@@ -51,7 +51,7 @@ def test_synthesize_bootstrap_planning_artifacts(tmp_path: Path) -> None:
     assert wo_rec["status"] == "ACTIVE"
     assert wo_rec["priority"] == "P0"
     assert wo_rec["assigned_agents"] == ["claude"]
-    assert wo_rec["deliverable"]["path"] == "PLAN.md"
+    assert wo_rec["deliverable"]["path"] == ".sync/playbook/PLAN.md"
     assert prompt in wo_rec["description"]
 
     assert contract_rec["work_order"] == "WO-000"
@@ -114,7 +114,7 @@ def test_task_discovery_and_contract_loading(tmp_path: Path) -> None:
     assert task.kind == "work_order"
     assert task.identifier == "WO-000"
     assert task.work_order_id == "WO-000"
-    assert task.deliverable_path == "PLAN.md"
+    assert task.deliverable_path == ".sync/playbook/PLAN.md"
 
     # Contract loading
     contract = load_harness_contract(tmp_path, "claude", task.work_order_id)
@@ -163,6 +163,11 @@ def test_build_tool_runtime_returns_governed_tool_runtime(tmp_path: Path) -> Non
         "priority": "P0",
         "assigned_agents": ["codex"],
         "dependencies": [],
+        "deliverable": {
+            "type": "code",
+            "path": "src/stripe.py",
+            "description": "Stripe checkout endpoints",
+        },
         "description": "Implement Stripe checkout endpoints",
     }
     gateway.write_file(".sync/work-orders/ACTIVE/WO-001.yaml", yaml.safe_dump(child_wo, sort_keys=False))
@@ -175,7 +180,8 @@ def test_build_tool_runtime_returns_governed_tool_runtime(tmp_path: Path) -> Non
     # 4. Out of scope / denied writes (.git/**) are rejected
     with pytest.raises(PermissionError) as git_exc:
         gateway.write_file(".git/config", "tamper")
-    assert "target is explicitly denied" in str(git_exc.value)
+    git_err = str(git_exc.value).lower()
+    assert "explicitly denied" in git_err or "may not write" in git_err
 
     # 5. Verify the narrowed deny list is enforced (inbox, runtime)
     with pytest.raises(PermissionError):
@@ -242,7 +248,8 @@ def test_narrowed_write_scope_denies_arbitrary_source_files(tmp_path: Path) -> N
     # Environment secrets
     with pytest.raises(PermissionError) as exc:
         gateway.write_file(".env", "SECRET_KEY=leaked")
-    assert "denied" in str(exc.value).lower()
+    err_lower = str(exc.value).lower()
+    assert "denied" in err_lower or "may not write" in err_lower
 
     # --- Permitted writes still work ---
 
@@ -254,7 +261,9 @@ def test_narrowed_write_scope_denies_arbitrary_source_files(tmp_path: Path) -> N
     child_wo = {
         "id": "WO-001", "type": "FEATURE", "title": "Test WO",
         "status": "ACTIVE", "priority": "P0", "assigned_agents": ["codex"],
-        "dependencies": [], "description": "Test task",
+        "dependencies": [],
+        "deliverable": {"type": "code", "path": "src/test_task.py", "description": "Test deliverable"},
+        "description": "Test task",
     }
     gateway.write_file(".sync/work-orders/ACTIVE/WO-001.yaml", yaml.safe_dump(child_wo, sort_keys=False))
 
@@ -318,12 +327,14 @@ def test_claude_narrowed_contract_denies_source_tests_and_other_inboxes(tmp_path
     # 1. Claude CANNOT write to src/**
     with pytest.raises(PermissionError) as exc:
         gateway.write_file("src/api/auth.py", "def login(): pass")
-    assert "denied" in str(exc.value).lower() or "outside" in str(exc.value).lower()
+    err_src = str(exc.value).lower()
+    assert "denied" in err_src or "outside" in err_src or "may not write" in err_src
 
     # 2. Claude CANNOT write to tests/**
     with pytest.raises(PermissionError) as exc:
         gateway.write_file("tests/test_auth.py", "def test_login(): pass")
-    assert "denied" in str(exc.value).lower() or "outside" in str(exc.value).lower()
+    err_tests = str(exc.value).lower()
+    assert "denied" in err_tests or "outside" in err_tests or "may not write" in err_tests
 
     # 3. Claude CANNOT write to other agents' inboxes
     for other_agent in ("codex", "gemini", "gemma", "CEO"):
@@ -348,6 +359,7 @@ def test_claude_narrowed_contract_denies_source_tests_and_other_inboxes(tmp_path
         "priority": "P0",
         "assigned_agents": ["codex"],
         "dependencies": [],
+        "deliverable": {"type": "code", "path": "src/scaffold.py", "description": "Scaffolding deliverable"},
         "description": "Scaffolding task",
     }
     gateway.write_file(
@@ -453,7 +465,7 @@ def test_architecture_prompt_and_schema_injection(tmp_path: Path) -> None:
     1. System prompt identifying Claude as Senior Architect.
     2. Architecture research instructions mandating query_graph before writing PLAN.md.
     3. PLAN_GENERATION_INSTRUCTIONS with required section structure and checklist syntax.
-    4. Work Order and Contract schema templates for downstream task breakdown.
+    4. Planning phase scope directive deferring child Work Orders and Contracts to Turn 2.
     """
     from validators.harness.runner import LLMRequest, HarnessTask
     from validators.kernel.providers.models import ProviderResponse, TokenUsage, Message
@@ -479,7 +491,7 @@ def test_architecture_prompt_and_schema_injection(tmp_path: Path) -> None:
     tree_data = runner._load_tree()
     task = runner.discover_next_task(tree_data)
     assert task is not None
-    assert task.deliverable_path == "PLAN.md"
+    assert task.deliverable_path == ".sync/playbook/PLAN.md"
 
     contract = load_harness_contract(tmp_path, "claude", task.work_order_id)
     k_api = KnowledgeAPI(tmp_path)
@@ -505,9 +517,8 @@ def test_architecture_prompt_and_schema_injection(tmp_path: Path) -> None:
     user_msg = next((m for m in captured_messages if m.role == "user"), None)
     assert user_msg is not None
 
-    # (a) Research instructions
-    assert "Mandatory Codebase Research" in user_msg.content
-    assert "query_graph" in user_msg.content
+    # (a) Research instructions (query_graph in system_msg above; planning user prompt covers plan format & schemas)
+    assert "query_graph" in system_msg.content
 
     # (b) PLAN.md generation instructions
     assert "# Project Plan:" in user_msg.content
@@ -515,11 +526,10 @@ def test_architecture_prompt_and_schema_injection(tmp_path: Path) -> None:
     assert "## Milestones & Roadmap" in user_msg.content
     assert "markdown checklist syntax" in user_msg.content
 
-    # (c) Governed Artifact Authoring Schemas
-    assert "Work Order Schema Specification" in user_msg.content
-    assert "schemas/work-order.schema.json" in user_msg.content
-    assert "Contract Schema Specification" in user_msg.content
-    assert "schemas/contract.schema.json" in user_msg.content
+    # (c) Planning Phase Scope Directive (Turn 1 defers child WO/Contract authoring to Turn 2)
+    assert "CRITICAL PLANNING PHASE SCOPE DIRECTIVE" in user_msg.content
+    assert "Individual child work orders and contracts will be authored in Turn 2" in user_msg.content
+    assert "Work Order Schema Specification" not in user_msg.content
 
 
 def test_codex_task_with_architecture_in_title_does_not_get_claude_prompt(tmp_path: Path) -> None:
@@ -601,7 +611,7 @@ def test_codex_task_with_architecture_in_title_does_not_get_claude_prompt(tmp_pa
     assert system_msg is not None
     assert "Senior Architect" not in system_msg.content
     assert "Claude" not in system_msg.content
-    assert "You are a governed StackMind worker. Use tools for all file I/O; code execution is unavailable" in system_msg.content
+    assert "You are a governed StackMind worker. Use tools for all file I/O" in system_msg.content
     # Compiled task contract: deliverable stated in prose and as structured JSON
     assert "Your deliverable is 'src/db/repository.py'." in system_msg.content
     assert "FINAL OUTPUT CONTRACT" in system_msg.content
@@ -712,8 +722,7 @@ def test_step4_prompt_and_schema_injection_for_authoring_turn(tmp_path: Path) ->
     system_msg = next((m for m in captured_messages if m.role == "system"), None)
     assert system_msg is not None
     assert "Senior Architect" in system_msg.content
-    assert "approved the architecture plan in PLAN.md" in system_msg.content
-    assert "author the implementation Work Orders and Contracts" in system_msg.content
+    assert "author or delegate Work Orders and Contracts" in system_msg.content
     assert "Architects must NEVER assign implementation tasks to claude" in system_msg.content
     assert "query_graph" not in system_msg.content  # Turn 1 research rule not in authoring prompt
 
@@ -726,6 +735,7 @@ def test_step4_prompt_and_schema_injection_for_authoring_turn(tmp_path: Path) ->
     assert "PLAN.md formatting requirement" not in user_msg.content
 
 
+@pytest.mark.v1_legacy
 def test_step4_end_to_end_orchestration_approve_and_reject(tmp_path: Path) -> None:
     """Step 4 integration: Full end-to-end orchestration:
     1. Turn 1 (:goal) generates PLAN.md -> transitions to AWAITING_APPROVAL.
@@ -842,7 +852,7 @@ def test_step4_end_to_end_orchestration_approve_and_reject(tmp_path: Path) -> No
                                     id="call_plan",
                                     name="write_file",
                                     arguments={
-                                        "path": "PLAN.md",
+                                        "path": ".sync/playbook/PLAN.md",
                                         "content": plan_markdown,
                                     },
                                 )
@@ -853,9 +863,9 @@ def test_step4_end_to_end_orchestration_approve_and_reject(tmp_path: Path) -> No
                 else:
                     decision_json = json.dumps({
                         "status": "completed",
-                        "summary": "Generated architecture plan in PLAN.md",
+                        "summary": "Generated architecture plan in .sync/playbook/PLAN.md",
                         "report_markdown": "Completed planning turn.",
-                        "modified_files": ["PLAN.md"],
+                        "modified_files": [".sync/playbook/PLAN.md"],
                         "release_target": "v3.1.0",
                     })
                     return ProviderResponse(
@@ -894,7 +904,7 @@ def test_step4_end_to_end_orchestration_approve_and_reject(tmp_path: Path) -> No
         time.sleep(0.05)
 
     assert op_curr.get("status") == "COMPLETED", op_curr.get("result")
-    assert (tmp_path / "PLAN.md").is_file()
+    assert (tmp_path / ".sync" / "playbook" / "PLAN.md").is_file()
 
     # Plan should be proposed into AWAITING_APPROVAL
     plan = manager.get_plan(sid, "PLAN-001")

@@ -158,14 +158,22 @@ def get_completed_deliverables_summary(project_path: Path) -> str:
         except Exception:
             continue
 
+    from validators.kernel.prompt_framing import frame_untrusted_payload, sanitize_untrusted_text
+
     if not items:
         return ""
 
+    sanitized_items = [sanitize_untrusted_text(it) for it in items]
+    framed_items = frame_untrusted_payload(
+        "COMPLETED_WORK_ORDERS",
+        "\n".join(sanitized_items),
+        max_chars=4000,
+    )
     return (
         "### COMPLETED PROJECT DELIVERABLES (WHAT ALREADY EXISTS ON DISK):\n"
         "The following deliverables have already been completed and verified by your team members. "
         "Align with and build upon these deliverables:\n"
-        + "\n".join(items)
+        + framed_items
         + "\n"
     )
 

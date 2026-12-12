@@ -31,6 +31,7 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 class TestJsonQaDefectDiscovery:
+    @pytest.mark.v1_legacy
     def test_discovers_json_qa_defect_in_reviews_qa(self, tmp_path: Path):
         mock_mgr = MockSessionManager(tmp_path)
         supervisor = LifecycleSupervisor(mock_mgr)
@@ -74,6 +75,7 @@ class TestJsonQaDefectDiscovery:
         assert target_wo == "WO-006"
         assert "index.html" in finding_text
 
+    @pytest.mark.v1_legacy
     def test_routes_qa_json_defect_to_developer(self, tmp_path: Path):
         mock_mgr = MockSessionManager(tmp_path)
         supervisor = LifecycleSupervisor(mock_mgr)

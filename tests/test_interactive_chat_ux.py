@@ -34,8 +34,8 @@ def test_actions_group_rendered_with_new_design():
         expanded=True,
     )
     rendered = render_actions_group_str(group, width=80)
-    assert "✓ Run tests (tests/test_auth.py)" in rendered
-    assert "✓ Write (src/main.py)" in rendered
+    assert "● Write(src/main.py)" in rendered
+    assert "● Test(tests/test_auth.py)" in rendered
 
 
 def test_in_progress_turn_shows_tool_steps_new_design():
@@ -54,29 +54,26 @@ def test_in_progress_turn_shows_tool_steps_new_design():
         layout_width=80,
     )
 
-    # Tool steps are visible with new design
-    assert "Write (src/main.py)" in content
-    assert "Run tests (tests/test_api.py)" in content
+    # Tool steps are visible with Claude-Code style formatting
+    assert "● Write(src/main.py)" in content
+    assert "● Test(tests/test_api.py)" in content
     # Working... progress timer must NOT be in chat body (it sits at composer text box)
     assert "Working..." not in content
 
 
 def test_in_progress_live_code_writing_preview():
-    """Verify active code writing shows live preview snippet."""
-    state = AutonomousDeliveryState()
-    state.active_tool_name = "write_file"
-    state.active_tool_target = "backend/server.py"
-    state.active_tool_code = "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/')\ndef root():\n    return {'status': 'ok'}\n"
+    """Verify active code writing shows live preview snippet via render_action_preview_str."""
+    from cli.tui.chat import render_action_preview_str
 
-    content = _build_in_progress_turn_content(
-        state,
-        model_name="gemma4:31b-cloud",
-        streamed_chunks=[],
-        latest_act_desc="writing",
-        start_time=0,
-        max_wait=0,
-        layout_width=80,
+    action = TurnAction(
+        action_id="act-write",
+        description="Write (backend/server.py)",
+        status="RUNNING",
+        tool_name="write_file",
+        target="backend/server.py",
+        code="from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/')\ndef root():\n    return {'status': 'ok'}\n",
     )
+    content = render_action_preview_str(action, width=80)
 
     assert "✍ Writing `backend/server.py`..." in content
     assert "│ from fastapi import FastAPI" in content
@@ -84,20 +81,17 @@ def test_in_progress_live_code_writing_preview():
 
 
 def test_in_progress_live_test_running_preview():
-    """Verify active test execution shows clean indicator."""
-    state = AutonomousDeliveryState()
-    state.active_tool_name = "run_tests"
-    state.active_tool_target = "tests/test_api.py"
+    """Verify active test execution shows clean indicator via render_action_preview_str."""
+    from cli.tui.chat import render_action_preview_str
 
-    content = _build_in_progress_turn_content(
-        state,
-        model_name="gemma4:31b-cloud",
-        streamed_chunks=[],
-        latest_act_desc="testing",
-        start_time=0,
-        max_wait=0,
-        layout_width=80,
+    action = TurnAction(
+        action_id="act-test",
+        description="Test (tests/test_api.py)",
+        status="RUNNING",
+        tool_name="run_tests",
+        target="tests/test_api.py",
     )
+    content = render_action_preview_str(action, width=80)
 
     assert "⚡ Running tests: `tests/test_api.py`" in content
 
@@ -117,7 +111,7 @@ def test_in_progress_thinking_and_answer_coexistence():
         layout_width=80,
     )
 
-    assert "Thinking..." in content
+    assert "▾ Thought for" in content
     assert "Let's first inspect the requirements" in content
     assert "Here is the solution." in content
 
@@ -150,17 +144,17 @@ def test_extract_reasoning_delta_provider_formats():
 def test_tool_preview_persists_after_tool_result():
     """Verify preview does not disappear when toolResult arrives; it transitions to ✓ Wrote."""
     state = AutonomousDeliveryState()
-    # 1. Tool call starts
+    # 1. Tool call starts (product file — internal .sync/ writes are intentionally hidden from preview)
     state.process_event({
         "name": "event.toolCall",
         "payload": {
             "tool_name": "write_file",
-            "arguments": {"path": ".sync/contracts/WO-004.yaml", "content": "schema_version: 1\nagent_id: gemma\n"},
+            "arguments": {"path": "src/service.py", "content": "schema_version = 1\nagent_id = 'gemma'\n"},
             "call_id": "call-1",
         },
     })
     assert state.active_tool_name == "write_file"
-    assert state.active_tool_target == ".sync/contracts/WO-004.yaml"
+    assert state.active_tool_target == "src/service.py"
 
     # 2. Tool result arrives (disk write completed)
     state.process_event({
@@ -174,10 +168,10 @@ def test_tool_preview_persists_after_tool_result():
     # Active is reset, but last_tool_* preserves the context!
     assert state.active_tool_name is None
     assert state.last_tool_name == "write_file"
-    assert state.last_tool_target == ".sync/contracts/WO-004.yaml"
-    assert "schema_version: 1" in state.last_tool_code
+    assert state.last_tool_target == "src/service.py"
+    assert "schema_version = 1" in state.last_tool_code
 
-    # In-progress rendering still shows the snippet preview as ✓ Wrote, DOES NOT disappear!
+    # 3. Completed write action renders action & inline diff in turn content while keeping snippet preview
     content = _build_in_progress_turn_content(
         state,
         model_name="gemma4:31b-cloud",
@@ -187,20 +181,24 @@ def test_tool_preview_persists_after_tool_result():
         max_wait=0,
         layout_width=80,
     )
-    assert "✓ Wrote `.sync/contracts/WO-004.yaml`" in content
-    assert "│ schema_version: 1" in content
+    assert "✦ StackMind (gemma4:31b-cloud)" in content
+    assert "● Write(src/service.py)" in content
+    from cli.tui.chat import render_action_preview_str
+    preview = render_action_preview_str(state.current_turn_actions.latest_preview_action, width=80)
+    assert "✓ Wrote `src/service.py`" in preview
+    assert "│ schema_version = 1" in preview
 
 
 def test_completed_turn_actions_remain_expanded_with_code_preview():
     """Verify that completing a turn keeps latest assistant actions expanded with code preview in transcript."""
     state = AutonomousDeliveryState()
-    # Turn 1
-    state.add_message("user", "Create contract")
+    # Turn 1 (product file — internal .sync/ paths are intentionally suppressed from chat transcript)
+    state.add_message("user", "Create app module")
     state.process_event({
         "name": "event.toolCall",
         "payload": {
             "tool_name": "write_file",
-            "arguments": {"path": ".sync/contracts/WO-004.yaml", "content": "schema_version: 1\nagent_id: gemma\n"},
+            "arguments": {"path": "src/app.py", "content": "def main():\n    return 1\n"},
             "call_id": "call-1",
         },
     })
@@ -214,16 +212,14 @@ def test_completed_turn_actions_remain_expanded_with_code_preview():
     asst_msg1 = state.messages[-1]
     assert asst_msg1.actions is not None
     assert asst_msg1.actions.preview_code is not None
-    assert "schema_version: 1" in asst_msg1.actions.preview_code
+    assert "def main():" in asst_msg1.actions.preview_code
 
     # Expand actions to view in transcript
     asst_msg1.actions.expand()
     from cli.tui.chat import render_assistant_message_str
     rendered = render_assistant_message_str(asst_msg1.content, actions=asst_msg1.actions, width=80)
-    assert "▾ Actions · 1 completed" in rendered
-    assert "✓ Write (.sync/contracts/WO-004.yaml)" in rendered
-    assert "✓ Wrote `.sync/contracts/WO-004.yaml`" in rendered
-    assert "│ schema_version: 1" in rendered
+    assert "● Write(src/app.py)" in rendered
+    assert "def main():" in rendered
 
     # Collapse
     asst_msg1.actions.collapse()
@@ -357,9 +353,8 @@ def test_preview_persists_even_with_streamed_chunks():
         layout_width=80,
     )
 
-    assert "Edit (cli/tui/chat.py)" in content
-    assert "✓ Edited `cli/tui/chat.py`" in content
-    assert "+ new" in content
+    assert "● Edit(cli/tui/chat.py)" in content
+    assert "new" in content
     assert "Here are the updates I made" in content
 
 
@@ -400,29 +395,24 @@ def test_render_actions_group_tree_indentation_and_modes():
 
     group = ActionsGroup(actions=[parent], expanded=True, verbosity="tree")
 
-    # 1. Tree mode rendering
+    # 1. Tree mode rendering (indent=2 under Agent header)
     rendered_tree = render_actions_group_str(group, width=80)
-    assert "✓ Run harness" in rendered_tree
-    # Sub-actions should be indented with 4 spaces
-    assert "    ✓ Read (config.py)" in rendered_tree
-    assert "    ✓ Edit (config.py)" in rendered_tree
+    assert "● Agent(Worker)" in rendered_tree
+    assert "  ● Read(config.py)" in rendered_tree
+    assert "  ● Edit(config.py)" in rendered_tree
 
     # 2. Flat mode rendering
     group.verbosity = "flat"
     rendered_flat = render_actions_group_str(group, width=80)
-    # Parent harness banner is suppressed in flat mode
-    assert "Run harness" not in rendered_flat
-    # Individual actions are surfaced directly at indent 2
-    assert "  ✓ Read (config.py)" in rendered_flat
-    assert "  ✓ Edit (config.py)" in rendered_flat
+    assert "● Agent(Worker)" not in rendered_flat
+    assert "● Read(config.py)" in rendered_flat
+    assert "● Edit(config.py)" in rendered_flat
 
-    # 3. Compact mode rendering
+    # 3. Compact mode rendering (when only Agent header remains, suppress concrete-empty group)
     group.verbosity = "compact"
     rendered_compact = render_actions_group_str(group, width=80)
-    # Only parent is shown
-    assert "  ✓ Run harness" in rendered_compact
-    assert "Read (config.py)" not in rendered_compact
-    assert "Edit (config.py)" not in rendered_compact
+    assert "Read(config.py)" not in rendered_compact
+    assert "Edit(config.py)" not in rendered_compact
 
 
 def test_govern_colon_command_dispatch_and_settings_persistence(tmp_path):
@@ -482,10 +472,9 @@ def test_failed_subaction_causes_expansion_and_badge_count():
     header_str = group.format_header_text()
     assert "1 failed" in header_str
 
-    # Rendered string reflects failed badge and error
+    # Rendered string reflects failed action and error
     rendered = render_actions_group_str(group, width=80)
-    assert "1 failed" in rendered
-    assert "× Edit (app.py)" in rendered
+    assert "● Edit(app.py)" in rendered
     assert "File is read-only" in rendered
 
 

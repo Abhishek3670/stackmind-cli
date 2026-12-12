@@ -391,6 +391,7 @@ def test_headless_ci_wait_timeout_aborts_on_human_wait(tmp_path: Path):
     runaway = reaper.launch_in_job([sys.executable, "-c", "import time; time.sleep(10)"])
 
     # Transition to WAITING_FOR_HUMAN
+    state.error = "Awaiting human operator input"
     sup._transition(state, Phase.WAITING_FOR_HUMAN)
     assert state.waiting_for_human_entered_at is not None
 
@@ -475,6 +476,7 @@ def test_no_resumable_dead_ends_every_waiting_state_reaches_terminal(tmp_path: P
     # 4. In headless mode, waiting for human aborts terminal to FAILED
     sup_headless = LifecycleSupervisor(manager=mgr, ci_wait_timeout=0.05, headless=True)
     s4 = sup_headless.start_run("r-dead-4", "Goal", tmp_path, "s4")
+    s4.error = "Awaiting human operator input"
     sup_headless._transition(s4, Phase.WAITING_FOR_HUMAN)
     time.sleep(0.08)
     res4 = sup_headless.advance(s4)
@@ -510,17 +512,17 @@ def test_full_timeout_table_execution_and_counters(tmp_path: Path):
     reaper = ProcessReaper()
     sup = LifecycleSupervisor(manager=mgr, reaper=reaper)
 
-    # 1. Defaults verification
-    assert sup.get_timeout_for_phase(Phase.PLANNING) == 60.0
-    assert sup.get_timeout_for_phase(Phase.AUTHORING) == 600.0
-    assert sup.get_timeout_for_phase(Phase.AUTHORING_READINESS_GATE) == 60.0
-    assert sup.get_timeout_for_phase(Phase.DISPATCHING) == 60.0
-    assert sup.get_timeout_for_phase(Phase.EXECUTING) == 180.0
-    assert sup.get_timeout_for_phase(Phase.QA_REVIEW) == 180.0
-    assert sup.get_timeout_for_phase(Phase.INTEGRATION_REVIEW) == 180.0
-    assert sup.get_timeout_for_phase(Phase.ARCHITECT_REPAIR) == 180.0
-    assert sup.get_timeout_for_phase(Phase.ARCHITECT_RECOVERY_DECISION) == 300.0
-    assert sup.get_timeout_for_phase(Phase.GITOPS) == 60.0
+    # 1. Defaults verification (matches DEFAULT_TIMEOUTS)
+    assert sup.get_timeout_for_phase(Phase.PLANNING) == 3600.0
+    assert sup.get_timeout_for_phase(Phase.AUTHORING) == 3600.0
+    assert sup.get_timeout_for_phase(Phase.AUTHORING_READINESS_GATE) == 600.0
+    assert sup.get_timeout_for_phase(Phase.DISPATCHING) == 600.0
+    assert sup.get_timeout_for_phase(Phase.EXECUTING) == 3600.0
+    assert sup.get_timeout_for_phase(Phase.QA_REVIEW) == 3600.0
+    assert sup.get_timeout_for_phase(Phase.INTEGRATION_REVIEW) == 3600.0
+    assert sup.get_timeout_for_phase(Phase.ARCHITECT_REPAIR) == 3600.0
+    assert sup.get_timeout_for_phase(Phase.ARCHITECT_RECOVERY_DECISION) == 3600.0
+    assert sup.get_timeout_for_phase(Phase.GITOPS) == 3600.0
     assert sup.ci_wait_timeout == 60.0
     assert sup.ci_run_timeout == 1800.0
 
@@ -557,12 +559,12 @@ def test_full_timeout_table_execution_and_counters(tmp_path: Path):
     sup.advance(s)
     assert s.phase == Phase.ARCHITECT_REPAIR
 
-    # 5. DISPATCHING timeout transitions to ARCHITECT_RECOVERY_DECISION
+    # 5. DISPATCHING timeout transitions to BLOCKED
     s = sup.start_run("r-timeout-dispatch", "Goal", tmp_path, "s4")
     s.phase = Phase.DISPATCHING
     s.turn_deadline = time.monotonic() - 1.0
     sup.advance(s)
-    assert s.phase == Phase.ARCHITECT_RECOVERY_DECISION
+    assert s.phase == Phase.BLOCKED
 
     # 6. EXECUTING timeout consumes worker_retries[wo_id] -> ARCHITECT_RECOVERY_DECISION
     s = sup.start_run("r-timeout-exec", "Goal", tmp_path, "s5")
@@ -615,7 +617,7 @@ def test_full_timeout_table_execution_and_counters(tmp_path: Path):
     assert s.phase == Phase.WAITING_FOR_HUMAN
     assert s.exit_code == EXIT_RETRIES_EXHAUSTED
 
-    # 9. ARCHITECT_RECOVERY_DECISION timeout consumes recovery_attempts
+    # 9. ARCHITECT_RECOVERY_DECISION timeout consumes recovery_attempts and escalates
     s = sup.start_run("r-timeout-recovery", "Goal", tmp_path, "s8")
     s.phase = Phase.ARCHITECT_RECOVERY_DECISION
     s.recovery_wo_id = "WO-101"
@@ -626,8 +628,7 @@ def test_full_timeout_table_execution_and_counters(tmp_path: Path):
     s.turn_deadline = time.monotonic() - 1.0
     sup.advance(s)
     assert s.recovery_attempts["WO-101"] == 2
-    assert s.phase == Phase.WAITING_FOR_HUMAN
-    assert s.exit_code == EXIT_RETRIES_EXHAUSTED
+    assert s.phase == Phase.ARCHITECT_REPAIR
 
     # 10. GITOPS timeout consumes gitops_retries
     s = sup.start_run("r-timeout-gitops", "Goal", tmp_path, "s9")
@@ -638,6 +639,10 @@ def test_full_timeout_table_execution_and_counters(tmp_path: Path):
     s.turn_deadline = time.monotonic() - 1.0
     sup.advance(s)
     assert s.gitops_retries == 2
+    assert s.phase == Phase.GITOPS
+    # Third timeout exceeds max_gitops_retries (2) -> WAITING_FOR_HUMAN
+    s.turn_deadline = time.monotonic() - 1.0
+    sup.advance(s)
     assert s.phase == Phase.WAITING_FOR_HUMAN
     assert s.exit_code == EXIT_RETRIES_EXHAUSTED
 
@@ -693,6 +698,7 @@ def test_stub_matrix_agent_phase_bounded_termination(tmp_path: Path, agent_phase
         (tmp_path / "PLAN.md").write_text("# Approved Plan\n\nGoal.\n", encoding="utf-8")
         state.plan_id = "PLAN-001"
         state.integration_evidence = {"passed": True}
+        state.delivery_decision_passed = True
         final_pass(tmp_path, state.run_id, "PLAN-001", [])
 
     start_mono = time.monotonic()
@@ -714,7 +720,16 @@ def test_stub_matrix_agent_phase_bounded_termination(tmp_path: Path, agent_phase
             wid = state.executing_wo_id or "WO-001"
             state.qa_reworks[wid] = state.qa_reworks.get(wid, 0) + 1
             state.error = f"QA_REJECTED: Reworkable defect found in {wid}"
-            sup._transition(state, Phase.EXECUTING)
+            if state.qa_reworks[wid] <= state.max_retries:
+                op_exec = mgr.start_turn(
+                    state.session_id,
+                    f"Rework {wid}",
+                    work_order_id=wid,
+                )
+                op_exec["status"] = "RUNNING"
+                sup._transition(state, Phase.EXECUTING)
+            else:
+                sup._transition(state, Phase.ARCHITECT_RECOVERY_DECISION)
         elif stub_behavior == "rejection_unidentifiable":
             sup.handle_rejection_without_reworkable(state, rejecting_role="qa", reason="unidentified defect")
         elif stub_behavior == "blocked":
@@ -744,7 +759,15 @@ def test_stub_matrix_agent_phase_bounded_termination(tmp_path: Path, agent_phase
             elif state.phase == Phase.GITOPS:
                 sup._transition(state, Phase.COMPLETE)
             elif state.phase == Phase.ARCHITECT_RECOVERY_DECISION:
+                wid = state.executing_wo_id or "WO-001"
+                op_exec = mgr.start_turn(
+                    state.session_id,
+                    f"Recover {wid}",
+                    work_order_id=wid,
+                )
+                op_exec["status"] = "RUNNING"
                 sup._transition(state, Phase.EXECUTING)
+                op_exec["status"] = "COMPLETED"
 
         res = sup.advance(state)
 
@@ -970,11 +993,11 @@ def test_prepare_run_for_resume_unblocks_cancelled_session_and_stall(tmp_path: P
     mgr = SessionManager(storage)
     session = mgr.create_session("claude", "test", {}, str(tmp_path))
     session_id = session["session_id"]
+
+    state = mgr.supervisor.start_run("run-test-stall", "Goal", tmp_path, session_id)
     mgr.cancel_session(session_id)
     assert mgr._sessions[session_id]["state"] == "CANCELLED"
     raw_session = mgr._sessions[session_id]
-
-    state = mgr.supervisor.start_run("run-test-stall", "Goal", tmp_path, session_id)
     state.phase = Phase.WAITING_FOR_HUMAN
     state.stall_ticks = 3
     state.blocked_wo_ids = ["WO-004"]
@@ -1000,9 +1023,9 @@ def test_supervisor_unblock_in_flight_work_orders_restores_session(tmp_path: Pat
     mgr = SessionManager(storage)
     session = mgr.create_session("claude", "test", {}, str(tmp_path))
     session_id = session["session_id"]
-    mgr._sessions[session_id]["state"] = "CANCELLED"
 
     state = mgr.supervisor.start_run("run-test-unblock", "Goal", tmp_path, session_id)
+    mgr._sessions[session_id]["state"] = "CANCELLED"
     state.stall_ticks = 3
     state.blocked_wo_ids = ["WO-004"]
 
@@ -1114,14 +1137,15 @@ def test_ollama_adapter_retries_on_429(monkeypatch):
     def mock_urlopen(req, timeout=None):
         nonlocal call_count
         call_count += 1
-        if call_count < 3:
+        if call_count < 2:
             raise MockHTTPError()
         return MockResponse()
 
     monkeypatch.setattr("urllib.request.urlopen", mock_urlopen)
+    monkeypatch.setattr(adapter, "_wait_for_rate_limit_retry", lambda tok=None: None)
     monkeypatch.setattr("time.sleep", lambda s: None)
 
     from validators.kernel.providers.models import Message
     resp = adapter.complete([Message.user("hi")])
     assert resp.message.content == "hello"
-    assert call_count == 3
+    assert call_count == 2

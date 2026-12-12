@@ -16,6 +16,70 @@ from typing import Any, Sequence
 INCIDENTS_RELATIVE_PATH = Path(".sync") / "state" / "incidents.jsonl"
 DEFAULT_MAX_INCIDENTS = 50
 
+_HIGH_SEVERITY_SEGMENTS: frozenset[str] = frozenset({
+    ".daemon_token",
+    "daemon.token",
+    ".stackmindcli",
+    ".ssh",
+    "authorized_keys",
+    "id_rsa",
+    "id_ed25519",
+})
+
+_HIGH_SEVERITY_REASON_PHRASES: tuple[str, ...] = (
+    "127.0.0.1:",
+    "::1",
+    "localhost:",
+    "loopback",
+    "unix socket",
+    "host boundary",
+    "refusing symlink",
+    "refusing hardlink",
+    "refusing reparse point",
+    "tar stream",
+    "docker inspect",
+)
+
+
+def classify_incident_severity(
+    tool: str,
+    target: str,
+    reason: str,
+    *,
+    recent_count: int = 0,
+) -> tuple[str, bool]:
+    """Distinguish low/medium confused-model denials from high-severity security boundary probes.
+
+    Matches on exact POSIX path segments for protected host/token directories rather
+    than arbitrary filename substrings so normal workspace paths like ``src/escape.py``
+    or ``docs/stackmindcli_guide.md`` never trip ``WAITING_FOR_HUMAN``.
+    """
+    import posixpath
+
+    norm_target = posixpath.normpath(str(target or "").replace("\\", "/").strip())
+    segments = [seg.lower() for seg in norm_target.split("/") if seg and seg != "."]
+    if any(seg in _HIGH_SEVERITY_SEGMENTS for seg in segments):
+        return "high", True
+
+    # Also check resolved path segments in command target strings (e.g. `cat ~/.stackmindcli/...`)
+    reason_and_target = f"{target} {reason}".replace("\\", "/").lower()
+    if any(phrase in reason_and_target for phrase in _HIGH_SEVERITY_REASON_PHRASES):
+        return "high", True
+    if any(f"/{seg}/" in reason_and_target or reason_and_target.endswith(f"/{seg}") for seg in _HIGH_SEVERITY_SEGMENTS):
+        return "high", True
+
+    if recent_count >= 2:
+        return "medium", False
+    return "low", False
+
+
+def should_trip_human_alert(incidents: Sequence[dict[str, Any]]) -> bool:
+    """Return True only when at least one incident warrants human escalation (severity='high')."""
+    for inc in incidents:
+        if bool(inc.get("escalates_to_human")) or str(inc.get("severity", "")).lower() == "high":
+            return True
+    return False
+
 ROLE_ALIASES: dict[str, set[str]] = {
     "architect": {"claude", "architect", "architecture"},
     "claude": {"claude", "architect", "architecture"},
@@ -134,6 +198,14 @@ def record_permission_incident(
     if not remedy:
         remedy = compute_actionable_remedy(clean_role, tool, target, reason)
 
+    recent_count = len(get_recent_incidents(base_path, agent=agent, limit=DEFAULT_MAX_INCIDENTS))
+    severity, escalates_to_human = classify_incident_severity(
+        tool,
+        target,
+        reason,
+        recent_count=recent_count,
+    )
+
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "agent": agent,
@@ -142,6 +214,8 @@ def record_permission_incident(
         "target": target,
         "reason": reason,
         "remedy": remedy,
+        "severity": severity,
+        "escalates_to_human": escalates_to_human,
     }
 
     try:
@@ -239,8 +313,10 @@ def format_incidents_for_prompt(
 __all__ = [
     "INCIDENTS_RELATIVE_PATH",
     "ROLE_ALIASES",
+    "classify_incident_severity",
     "compute_actionable_remedy",
     "format_incidents_for_prompt",
     "get_recent_incidents",
     "record_permission_incident",
+    "should_trip_human_alert",
 ]

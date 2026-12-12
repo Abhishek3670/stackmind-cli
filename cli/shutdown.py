@@ -125,6 +125,48 @@ def unprocessed_inbox_items(sync_path: Path, agent: str) -> list[Path]:
     return sorted(items)
 
 
+def unverified_read_inbox_items(
+    sync_path: Path,
+    agent: str,
+    *,
+    handoff_path: Path | None = None,
+) -> list[Path]:
+    """Return inbox/<agent>/_read/ items lacking an authoritative kernel receipt (under v2) or legacy outcome."""
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    read_dir = sync_path / "inbox" / agent / "_read"
+    if not read_dir.is_dir():
+        return []
+
+    v2 = is_control_store_v2_enabled()
+    store = ControlStore.for_project(sync_path.parent) if v2 else None
+
+    handoff_text = ""
+    if not v2 and handoff_path is not None and handoff_path.is_file():
+        try:
+            handoff_text = handoff_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            handoff_text = ""
+
+    receipts_dir = sync_path / "runtime" / "receipts"
+    unverified: list[Path] = []
+    for entry in sorted(read_dir.iterdir()):
+        if entry.is_dir() or entry.name == ".gitkeep":
+            continue
+        if v2 and store is not None:
+            if not (store.has_valid_kernel_receipt(agent, entry.name) or store.is_legacy_read_item(agent, entry.name, entry)):
+                unverified.append(entry)
+            continue
+        has_receipt = (
+            (receipts_dir / f"{agent}_{entry.name}.receipt.yaml").is_file()
+            or (receipts_dir / f"{agent}_{entry.stem}.outcome.yaml").is_file()
+        )
+        documented_in_handoff = bool(handoff_text and (entry.name in handoff_text or entry.stem in handoff_text))
+        if not (has_receipt or documented_in_handoff):
+            unverified.append(entry)
+    return unverified
+
+
 def defer_inbox_items(sync_path: Path, agent: str, items: list[Path]) -> int:
     """Move unprocessed inbox items to _deferred/ and write receipt stubs.
 
@@ -366,6 +408,19 @@ def shutdown(project_path: Path, agent: str, force: bool = False, defer: bool = 
             f"[yellow][!] Forcing shutdown with {len(pending)} unprocessed "
             f"inbox item(s)[/yellow]"
         )
+
+    from validators.kernel.control_store import is_control_store_v2_enabled
+
+    if is_control_store_v2_enabled() and not force:
+        unverified_read = unverified_read_inbox_items(sync_path, agent, handoff_path=handoff)
+        if unverified_read:
+            console.print(
+                f"[bold red][x] {len(unverified_read)} inbox _read/ item(s) lack documented outcome receipt or handoff reference[/bold red]"
+            )
+            for item in unverified_read:
+                console.print(f"[dim]  - inbox/{agent}/_read/{item.name}[/dim]")
+            _write_error_receipt(handoff)
+            return False
 
     # Update TREE.yaml
     if update_tree_status(sync_path, agent):

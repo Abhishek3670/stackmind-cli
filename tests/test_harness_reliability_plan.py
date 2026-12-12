@@ -871,31 +871,32 @@ def test_pass_final_verdict_after_release_block_is_not_misclassified_as_rejected
     (ws / "src" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
     wo1_path = _write_wo(ws, "COMPLETED", "WO-001", deliverable_path="src/app.py")
     wo1_data = yaml.safe_load(wo1_path.read_text(encoding="utf-8"))
-    review_gate.persist_qa_verdict(
-        ws,
-        {
-            "schema": review_gate.QA_VERDICT_SCHEMA,
-            "work_order_id": "WO-001",
-            "revision": 1,
-            "reviewer": "gemma",
-            "reviewer_role": "qa",
-            "timestamp": "2026-01-01T00:00:00+00:00",
-            "verdict": "PASS",
-            "subject_hash": review_gate.subject_hash(ws, "WO-001", wo1_data),
-            "criteria": [{"id": "AC-1", "description": "ok", "outcome": "PASS", "evidence": "pytest"}],
-            "evidence": [{"kind": "test", "command": "pytest", "result": "1 passed", "passed": True}],
-            "findings": [],
-            "required_actions": [],
-            "rework_attempt": 0,
-            "rework_budget": 2,
-        },
-    )
+    wo1_qa = {
+        "schema": review_gate.QA_VERDICT_SCHEMA,
+        "work_order_id": "WO-001",
+        "revision": 1,
+        "reviewer": "gemma",
+        "reviewer_role": "qa",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "verdict": "PASS",
+        "subject_hash": review_gate.subject_hash(ws, "WO-001", wo1_data),
+        "criteria": [{"id": "AC-1", "description": "ok", "outcome": "PASS", "evidence": "pytest"}],
+        "evidence": [{"kind": "test", "command": "pytest", "result": "1 passed", "passed": True}],
+        "findings": [],
+        "required_actions": [],
+        "rework_attempt": 0,
+        "rework_budget": 2,
+    }
+    review_gate.persist_qa_verdict(ws, wo1_qa)
 
     monkeypatch.setattr(review_gate, "run_stack_appropriate_verifier", lambda *_a, **_k: (True, "ok", []))
 
     mgr = MockSessionManager(ws)
     sup = LifecycleSupervisor(mgr)
     state = sup.start_run("run-pass-block", "Build app", ws, "sess-pb")
+    from tests.review_helpers import record_test_qa_receipt
+
+    record_test_qa_receipt(ws, "WO-001", wo1_qa["subject_hash"], state=state, verdict=wo1_qa)
     state.plan_id = "PLAN-1"
     state.worker_wo_ids = ["WO-001"]
     state.completed_wo_ids = ["WO-001"]
@@ -1131,6 +1132,13 @@ def test_release_gate_deps_validation_overlaps_readme_revalidation_and_stranded_
     state.completed_wo_ids = ["WO-003", "WO-004", "WO-020", "WO-021"]
     state.integration_evidence = {"passed": True, "issues_count": 0}
     state.recovery_decisions = [{"work_order_id": "WO-002", "action": "architect_fix", "applied": True}]
+    from tests.review_helpers import record_test_qa_receipt
+
+    for qwid in ("WO-003", "WO-020", "WO-021"):
+        qv = json.loads((qa_dir / f"{qwid}.json").read_text(encoding="utf-8"))
+        record_test_qa_receipt(ws, qwid, qv["subject_hash"], state=state, verdict=qv)
+    qv4 = json.loads((qa_dir / "WO-004.json").read_text(encoding="utf-8"))
+    record_test_qa_receipt(ws, "WO-004", qv4["subject_hash"], state=state, verdict=qv4)
 
     # Negative guard: placeholder README.md must NOT be revalidated.
     (ws / "README.md").write_text("TODO: fill in later", encoding="utf-8")
@@ -1152,6 +1160,8 @@ def test_release_gate_deps_validation_overlaps_readme_revalidation_and_stranded_
     assert "WO-004:README.md" in reval["revalidated"]
     wo4_after = yaml.safe_load((ws / ".sync" / "work-orders" / "COMPLETED" / "WO-004.yaml").read_text(encoding="utf-8"))
     assert wo4_after["completion"]["deliverable_hashes"]["README.md"] == sha256_file(ws / "README.md")
+    qv4_fresh = json.loads((qa_dir / "WO-004.json").read_text(encoding="utf-8"))
+    record_test_qa_receipt(ws, "WO-004", qv4_fresh["subject_hash"], state=state, verdict=qv4_fresh)
 
     # Persist final Architect verdict covering current subject hashes; release gate must now pass!
     required = review_gate.required_wo_ids_for_run(state, ws)

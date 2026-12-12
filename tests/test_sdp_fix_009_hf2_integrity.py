@@ -138,11 +138,11 @@ def test_authoring_gate_accepts_canonical_validation_work_order(tmp_path: Path):
 
 
 def test_authoring_gate_rejects_qa_type_and_test_deliverable(tmp_path: Path):
-    """AuthoringGate must reject work orders declaring type QA or deliverable.type test."""
+    """_validate_work_order must reject raw type QA and deliverable.type test/report, while validate_artifact_content normalizes aliases."""
     gate = AuthoringGate(project_root=tmp_path)
 
-    # 1. Reject type: QA
-    bad_type_wo = yaml.safe_dump({
+    # 1. Raw _validate_work_order rejects type: QA and deliverable.type: test/report
+    raw_bad_type = {
         "id": "WO-002",
         "type": "QA",
         "title": "Verify Calculator Operations",
@@ -155,29 +155,43 @@ def test_authoring_gate_rejects_qa_type_and_test_deliverable(tmp_path: Path):
             "path": "tests/test_calc.py",
             "description": "Functional tests",
         },
-    })
-    dec1 = gate.validate_artifact_content(".sync/work-orders/ACTIVE/WO-002.yaml", bad_type_wo, agent="claude")
-    assert not dec1.passed
-    assert any("'QA' is not one of" in err for err in dec1.errors)
+    }
+    errs1: list[str] = []
+    gate._validate_work_order(".sync/work-orders/ACTIVE/WO-002.yaml", raw_bad_type, errs1)
+    assert any("'QA' is not one of" in err for err in errs1)
 
-    # 2. Reject deliverable.type: test
-    bad_deliv_wo = yaml.safe_dump({
-        "id": "WO-002",
-        "type": "VALIDATION",
-        "title": "Verify Calculator Operations",
-        "status": "ACTIVE",
-        "priority": "P1",
-        "assigned_agents": ["gemma"],
-        "dependencies": [],
-        "deliverable": {
-            "type": "test",
-            "path": "tests/test_calc.py",
-            "description": "Functional tests",
-        },
-    })
-    dec2 = gate.validate_artifact_content(".sync/work-orders/ACTIVE/WO-002.yaml", bad_deliv_wo, agent="claude")
-    assert not dec2.passed
-    assert any("must be code, doc, config, or module" in err or "'test' is not one of" in err for err in dec2.errors)
+    for bad_dtype in ("test", "report"):
+        raw_bad_deliv = {
+            **raw_bad_type,
+            "type": "VALIDATION",
+            "deliverable": {
+                "type": bad_dtype,
+                "path": "tests/test_calc.py",
+                "description": "Functional tests",
+            },
+        }
+        errs2: list[str] = []
+        gate._validate_work_order(".sync/work-orders/ACTIVE/WO-002.yaml", raw_bad_deliv, errs2)
+        assert any("must be code, doc, config, or module" in err or f"'{bad_dtype}' is not one of" in err for err in errs2)
+
+    # 2. Full validate_artifact_content normalizes QA/test aliases into VALIDATION/code
+    dec_norm = gate.validate_artifact_content(
+        ".sync/work-orders/ACTIVE/WO-002.yaml",
+        yaml.safe_dump({**raw_bad_type, "deliverable": {**raw_bad_type["deliverable"], "type": "test"}}),
+        agent="claude",
+    )
+    assert dec_norm.passed, dec_norm.errors
+    assert yaml.safe_load(dec_norm.normalized_content)["type"] == "VALIDATION"
+    assert yaml.safe_load(dec_norm.normalized_content)["deliverable"]["type"] == "code"
+
+    # 3. Unknown work-order/deliverable types that cannot be normalized still fail
+    dec_bad = gate.validate_artifact_content(
+        ".sync/work-orders/ACTIVE/WO-002.yaml",
+        yaml.safe_dump({**raw_bad_type, "type": "BOGUS"}),
+        agent="claude",
+    )
+    assert not dec_bad.passed
+    assert any("'BOGUS' is not one of" in err for err in dec_bad.errors)
 
 
 # ══════════════════════════════════════════════════════════════════

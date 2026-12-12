@@ -319,8 +319,8 @@ class AuthoringGate:
                 )
         if isinstance(deliverable, dict):
             deliv_type = deliverable.get("type")
-            if deliv_type not in ("code", "doc", "config", "module", "report"):
-                errors.append(f"Work Order deliverable type '{deliv_type}' invalid; must be code, doc, config, module, or report")
+            if deliv_type not in ("code", "doc", "config", "module"):
+                errors.append(f"Work Order deliverable type '{deliv_type}' invalid; must be code, doc, config, or module")
             if not deliverable.get("description"):
                 errors.append("Work Order deliverable requires a non-empty 'description'")
 

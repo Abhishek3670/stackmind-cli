@@ -223,8 +223,10 @@ class ScratchWorkspace:
                         pass
             return ignored
 
-        def _safe_copy_file(s: str, d: str, *, follow_symlinks: bool = True) -> None:
+        def _safe_copy_file(s: str, d: str, *, follow_symlinks: bool = False) -> None:
             try:
+                if os.path.islink(s) or Path(s).is_symlink():
+                    return
                 shutil.copy2(s, d, follow_symlinks=follow_symlinks)
             except (FileNotFoundError, PermissionError, OSError):
                 pass
@@ -253,8 +255,15 @@ class ScratchWorkspace:
         except ValueError as exc:
             raise WorkspaceEscapeError("Target escapes the scratch workspace") from exc
 
-        # Read fallback for .sync protocol files that exist in the authoritative repository
-        if not resolved.exists() and candidate.parts and candidate.parts[0] == ".sync":
+        # Read fallback for .sync protocol files only when legacy v1 mode is active.
+        from .control_store import is_control_store_v2_enabled
+
+        if (
+            not is_control_store_v2_enabled()
+            and not resolved.exists()
+            and candidate.parts
+            and candidate.parts[0] == ".sync"
+        ):
             auth_resolved = (self.authoritative_root / Path(candidate)).resolve()
             try:
                 auth_resolved.relative_to(self.authoritative_root)
