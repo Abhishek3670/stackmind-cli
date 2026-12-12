@@ -375,6 +375,18 @@ class ToolGateway:
         auth_root = getattr(self.workspace, "authoritative_root", None) or self.workspace.root
         return ControlStore.for_project(auth_root)
 
+    def _record_authorized_sync_hash(self, normalized_sync_target: str, file_path: Path) -> None:
+        """Record the SHA-256 of a kernel-authorized .sync write so scratch validation allows exact bytes."""
+        norm = str(normalized_sync_target).replace("\\", "/").strip().lstrip("/")
+        auth_hashes = getattr(self, "_authorized_sync_hashes", None)
+        if auth_hashes is None:
+            auth_hashes = {}
+            self._authorized_sync_hashes = auth_hashes
+        try:
+            auth_hashes[norm] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        except OSError:
+            pass
+
     @staticmethod
     def _architect_governed_sync_rel(normalized_target: str) -> str | None:
         """Return ControlStore-relative path when target is an Architect-governed .sync artifact."""
@@ -417,6 +429,18 @@ class ToolGateway:
         except Exception:
             return None
         return None
+
+    def _record_authorized_sync_hash(self, normalized_sync_target: str, file_path: Path) -> None:
+        """Record the SHA-256 of a kernel-authorized .sync write so scratch validation allows exact bytes."""
+        norm = str(normalized_sync_target).replace("\\", "/").strip().lstrip("/")
+        auth_hashes = getattr(self, "_authorized_sync_hashes", None)
+        if auth_hashes is None:
+            auth_hashes = {}
+            self._authorized_sync_hashes = auth_hashes
+        try:
+            auth_hashes[norm] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        except OSError:
+            pass
 
     @staticmethod
     def _validate_and_repair_plan_markdown(content: str) -> str:
@@ -648,11 +672,7 @@ class ToolGateway:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         if ctrl_rel is not None:
-            auth_hashes = getattr(self, "_authorized_sync_hashes", None)
-            if auth_hashes is None:
-                auth_hashes = {}
-                self._authorized_sync_hashes = auth_hashes
-            auth_hashes[normalized_target] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self._record_authorized_sync_hash(normalized_target, path)
         self.boundary.journal.complete(record.request.operation_id, "written")
 
     def make_directory(self, path: str) -> dict[str, Any]:
@@ -1086,11 +1106,7 @@ class ToolGateway:
         if ctrl_rel is not None and store is not None:
             store.write_control_text(ctrl_rel, new_content)
             store.sync_operator_mirror()
-            auth_hashes = getattr(self, "_authorized_sync_hashes", None)
-            if auth_hashes is None:
-                auth_hashes = {}
-                self._authorized_sync_hashes = auth_hashes
-            auth_hashes[normalized_target] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self._record_authorized_sync_hash(normalized_target, path)
         self.boundary.journal.complete(record.request.operation_id, "patched")
 
     def edit_file(self, target: str, search_text: str, replace_text: str) -> None:
@@ -1155,11 +1171,7 @@ class ToolGateway:
         if ctrl_rel is not None and store is not None:
             store.write_control_text(ctrl_rel, new_content)
             store.sync_operator_mirror()
-            auth_hashes = getattr(self, "_authorized_sync_hashes", None)
-            if auth_hashes is None:
-                auth_hashes = {}
-                self._authorized_sync_hashes = auth_hashes
-            auth_hashes[normalized_target] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self._record_authorized_sync_hash(normalized_target, path)
         self.boundary.journal.complete(record.request.operation_id, "edited")
 
     def move_file(self, source: str, destination: str) -> None:
@@ -4894,6 +4906,18 @@ class ToolGateway:
             ),
         }
 
+    def _record_authorized_sync_hash(self, normalized_sync_target: str, file_path: Path) -> None:
+        """Record the SHA-256 of a kernel-authorized .sync write so scratch validation allows exact bytes."""
+        norm = str(normalized_sync_target).replace("\\", "/").strip().lstrip("/")
+        auth_hashes = getattr(self, "_authorized_sync_hashes", None)
+        if auth_hashes is None:
+            auth_hashes = {}
+            self._authorized_sync_hashes = auth_hashes
+        try:
+            auth_hashes[norm] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        except OSError:
+            pass
+
     @staticmethod
     def _find_active_wo_for_agent(scan_root: "Path", agent: str, target_files: list[str]) -> str | None:
         """Check if an active WO already exists for the same agent with overlapping scope.
@@ -5065,17 +5089,16 @@ class ToolGateway:
                 f"### Target Files\n{files_desc}\n\n"
                 f"### Instructions\n{instructions}\n"
             )
+            inbox_rel = f"inbox/{canonical_agent}/{now_str}_{self.actor_id}_delegation.md"
             if v2_store is not None:
-                v2_store.write_control_text(
-                    f"inbox/{canonical_agent}/{now_str}_{self.actor_id}_delegation.md",
-                    notice_body,
-                )
+                v2_store.write_control_text(inbox_rel, notice_body)
                 v2_store.sync_operator_mirror()
-            else:
-                inbox_dir = self.workspace.root / ".sync" / "inbox" / canonical_agent
-                inbox_dir.mkdir(parents=True, exist_ok=True)
-                assignment_file = inbox_dir / f"{now_str}_{self.actor_id}_delegation.md"
-                assignment_file.write_text(notice_body, encoding="utf-8")
+            inbox_dir = self.workspace.root / ".sync" / "inbox" / canonical_agent
+            inbox_dir.mkdir(parents=True, exist_ok=True)
+            assignment_file = inbox_dir / f"{now_str}_{self.actor_id}_delegation.md"
+            assignment_file.write_text(notice_body, encoding="utf-8")
+            if v2_store is not None:
+                self._record_authorized_sync_hash(f".sync/{inbox_rel}", assignment_file)
         except Exception:
             pass
 
@@ -5457,8 +5480,24 @@ class ToolGateway:
                     if not any(isinstance(o, dict) and o.get("id") == wo_id for o in orders):
                         orders.append(order_entry)
                     idx_data["next_id"] = max(idx_data.get("next_id", 1), next_idx + 1)
-                    v2_store.write_control_text(idx_rel, yaml.safe_dump(idx_data, sort_keys=False))
+                    idx_yaml = yaml.safe_dump(idx_data, sort_keys=False)
+                    v2_store.write_control_text(idx_rel, idx_yaml)
                     v2_store.sync_operator_mirror()
+
+                    ws_wo = self.workspace.root / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
+                    ws_wo.parent.mkdir(parents=True, exist_ok=True)
+                    ws_wo.write_text(wo_yaml, encoding="utf-8")
+                    self._record_authorized_sync_hash(f".sync/work-orders/ACTIVE/{wo_id}.yaml", ws_wo)
+
+                    ws_contract = self.workspace.root / ".sync" / "contracts" / f"{wo_id}.yaml"
+                    ws_contract.parent.mkdir(parents=True, exist_ok=True)
+                    ws_contract.write_text(contract_yaml, encoding="utf-8")
+                    self._record_authorized_sync_hash(f".sync/contracts/{wo_id}.yaml", ws_contract)
+
+                    ws_idx = self.workspace.root / ".sync" / "work-orders" / "INDEX.yaml"
+                    ws_idx.parent.mkdir(parents=True, exist_ok=True)
+                    ws_idx.write_text(idx_yaml, encoding="utf-8")
+                    self._record_authorized_sync_hash(".sync/work-orders/INDEX.yaml", ws_idx)
                 except Exception as ws_err:
                     import logging
                     logging.getLogger(__name__).debug("Failed to write work order to ControlStore: %s", ws_err)
