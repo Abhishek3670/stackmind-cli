@@ -43,12 +43,17 @@ from validators.kernel.workspace import ScratchWorkspace
 def _docker_daemon_available() -> bool:
     try:
         res = subprocess.run(
-            ["docker", "info", "--format", "{{.ServerVersion}}"],
+            ["docker", "info", "--format", "{{.OSType}}|{{.ServerVersion}}"],
             capture_output=True,
             text=True,
             timeout=15,
         )
-        return res.returncode == 0
+        if res.returncode != 0:
+            return False
+        os_type = res.stdout.strip().split("|", 1)[0].strip().lower()
+        # Live container canaries run Linux images (python:3.12-slim, USER 65534:65534);
+        # Windows Server container daemons on windows-latest cannot run them.
+        return os_type == "linux"
     except Exception:
         return False
 
@@ -576,6 +581,16 @@ def test_validate_sandbox_backend_surfaces_clear_docker_message(monkeypatch) -> 
     validate_sandbox_backend(res_missing, require_docker=True)
     assert len(res_missing.issues) == 1
     assert "docker CLI not found on PATH; install and start Docker Desktop" in res_missing.issues[0].message
+
+    # And when Docker daemon is running in Windows-containers mode instead of Linux mode.
+    monkeypatch.setattr(shutil, "which", lambda cmd: "docker" if cmd == "docker" else None)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout="windows|20.10.24\n", stderr=""),
+    )
+    with pytest.raises(HostBoundaryError, match="switch Docker Desktop to Linux containers"):
+        DockerSandbox.ensure_ready(insecure_no_sandbox=False)
 
 
 # ---------------------------------------------------------------------------

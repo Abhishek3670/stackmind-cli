@@ -1148,15 +1148,31 @@ class DockerSandbox:
             )
         try:
             proc = subprocess.run(
-                ["docker", "info", "--format", "{{.ServerVersion}}"],
+                ["docker", "info", "--format", "{{.OSType}}|{{.ServerVersion}}"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=10,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                return True, f"Docker sandbox ready (server {proc.stdout.strip()})"
+            info_text = proc.stdout.strip()
+            if proc.returncode == 0 and info_text:
+                if "|" in info_text:
+                    os_type, server_ver = (part.strip() for part in info_text.split("|", 1))
+                    if os_type.lower() == "linux" and server_ver:
+                        return True, f"Docker sandbox ready (server {server_ver})"
+                    if os_type and os_type.lower() != "linux":
+                        if insecure_no_sandbox:
+                            return True, (
+                                f"Sandbox backend bypassed (insecure_no_sandbox=True; "
+                                f"Docker daemon OSType={os_type!r}, Linux containers required)"
+                            )
+                        return False, (
+                            f"Sandbox backend unavailable: Docker daemon is in {os_type}-containers "
+                            "mode; switch Docker Desktop to Linux containers"
+                        )
+                else:
+                    return True, f"Docker sandbox ready (server {info_text})"
         except Exception as exc:
             if insecure_no_sandbox:
                 return True, f"Sandbox backend bypassed (insecure_no_sandbox=True): {exc}"
