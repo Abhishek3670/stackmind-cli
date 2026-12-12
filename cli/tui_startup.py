@@ -394,6 +394,20 @@ def check_provider_configuration(workspace: Path) -> None:
             )
 
 
+def _hardened_mode_required() -> bool:
+    from validators.kernel.control_store import is_control_store_v2_enabled
+    from validators.kernel.sandbox import is_docker_sandbox_enabled
+
+    return is_docker_sandbox_enabled() and is_control_store_v2_enabled()
+
+
+def _is_daemon_hardened(url: str) -> bool:
+    from cli.daemon import daemon_trust_status
+
+    status = daemon_trust_status(url)
+    return bool(isinstance(status, dict) and status.get("hardened") is True)
+
+
 def ensure_daemon(workspace: Path, daemon_url: str | None, *, timeout: float = 8.0):
     """Reuse a healthy daemon or start one and wait for a real health response."""
     from cli.daemon import (
@@ -406,13 +420,28 @@ def ensure_daemon(workspace: Path, daemon_url: str | None, *, timeout: float = 8
 
     workspace = workspace.resolve()
     url = daemon_url or f"http://127.0.0.1:{DEFAULT_DAEMON_PORT}"
+    hardened_required = _hardened_mode_required()
+    ignore_unhardened_default = False
+
     if daemon_health(url) is not None:
-        with StartupStep("Connecting to StackMind daemon...", complete_message=f"Daemon ready at {url} (reused)."):
-            pass
-        return None, url
+        if not hardened_required or _is_daemon_hardened(url):
+            with StartupStep("Connecting to StackMind daemon...", complete_message=f"Daemon ready at {url} (reused)."):
+                pass
+            return None, url
+        if daemon_url:
+            raise click.ClickException(
+                f"Configured daemon at {url} is not running in hardened mode "
+                "(requires STACKMIND_SANDBOX_BACKEND=docker and STACKMIND_CONTROL_STORE_V2=1)."
+            )
+        ignore_unhardened_default = True
     if daemon_url:
         with StartupStep(f"Connecting to StackMind daemon at {url}...") as step:
             if _wait_for_health(url, timeout):
+                if hardened_required and not _is_daemon_hardened(url):
+                    raise click.ClickException(
+                        f"Configured daemon at {url} is not running in hardened mode "
+                        "(requires STACKMIND_SANDBOX_BACKEND=docker and STACKMIND_CONTROL_STORE_V2=1)."
+                    )
                 step.set_complete_message(f"Daemon ready at {url} (reused).")
                 return None, url
             raise click.ClickException(
@@ -421,9 +450,15 @@ def ensure_daemon(workspace: Path, daemon_url: str | None, *, timeout: float = 8
 
     state_dir = workspace / ".sync" / "runtime" / "daemon"
     state_dir.mkdir(parents=True, exist_ok=True)
-    with StartupStep("Starting StackMind daemon...") as step:
+    step_label = (
+        f"Starting dedicated hardened daemon (ignoring unhardened {url})..."
+        if ignore_unhardened_default
+        else "Starting StackMind daemon..."
+    )
+    with StartupStep(step_label) as step:
         try:
-            daemon = LocalDaemon(str(state_dir), port=DEFAULT_DAEMON_PORT).start()
+            bind_port = 0 if ignore_unhardened_default else DEFAULT_DAEMON_PORT
+            daemon = LocalDaemon(str(state_dir), port=bind_port).start()
         except OSError:
             # The established TUI behavior falls back to an ephemeral local port
             # when the default port is occupied by an incompatible service.

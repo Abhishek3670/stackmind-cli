@@ -137,6 +137,16 @@ class LocalDaemon:
         self.manager = SessionManager(DaemonStorage(state_dir), runner_factory=runner_factory)
         self.protocol = JsonRpcProtocol(self.manager, auth_token=self.auth_token)
         self.mcp_protocol = mcp_protocol
+        # Latch the daemon's trust-boundary configuration at creation time so
+        # /trust-status reflects how this instance was initialized.
+        from validators.kernel.control_store import is_control_store_v2_enabled
+        from validators.kernel.sandbox import is_docker_sandbox_enabled
+
+        docker_on = is_docker_sandbox_enabled()
+        v2_on = is_control_store_v2_enabled()
+        self._sandbox_backend = "docker" if docker_on else "process"
+        self._control_store_v2 = v2_on
+        self._hardened = docker_on and v2_on
         self._server = _DaemonHTTPServer(
             (host, port),
             self._handler(),
@@ -185,6 +195,16 @@ class LocalDaemon:
                         {
                             "status": "ok",
                             "sessions": len(daemon.manager._sessions),
+                        },
+                    )
+                elif parsed.path == "/trust-status":
+                    self._send(
+                        200,
+                        {
+                            "status": "ok",
+                            "sandbox_backend": daemon._sandbox_backend,
+                            "control_store_v2": daemon._control_store_v2,
+                            "hardened": daemon._hardened,
                         },
                     )
                 elif parsed.path == "/events":

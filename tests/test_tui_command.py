@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -323,3 +324,91 @@ def test_continue_in_autonomous_execution_routes_to_resume():
     assert len(client.resumes) > 0
     assert state.messages[-2].content == ":resume"
     assert "Session RUNNING" in state.messages[-1].content
+
+
+def test_tui_harden_mode_flag_fails_closed_when_insecure_or_docker_unavailable(tmp_path: Path, monkeypatch):
+    """stackmind tui --harden-mode rejects STACKMIND_INSECURE_NO_SANDBOX=1 and missing Docker Linux engine."""
+    from validators.kernel.sandbox import DockerSandbox, HostBoundaryError
+
+    help_res = CliRunner().invoke(cli, ["tui", "--help"])
+    assert help_res.exit_code == 0
+    assert "--harden-mode" in help_res.output
+
+    monkeypatch.setenv("STACKMIND_INSECURE_NO_SANDBOX", "1")
+    res_insecure = CliRunner().invoke(cli, ["tui", "--harden-mode", "--workspace", str(tmp_path), "--yes"])
+    assert res_insecure.exit_code != 0
+    assert "STACKMIND_INSECURE_NO_SANDBOX=1" in res_insecure.output
+
+    monkeypatch.delenv("STACKMIND_INSECURE_NO_SANDBOX", raising=False)
+    monkeypatch.delenv("STACKMIND_SANDBOX_BACKEND", raising=False)
+    monkeypatch.delenv("STACKMIND_CONTROL_STORE_V2", raising=False)
+
+    def _fail_ready(*, insecure_no_sandbox: bool = False):
+        raise HostBoundaryError("Sandbox backend unavailable: start Docker Desktop")
+
+    monkeypatch.setattr(DockerSandbox, "ensure_ready", staticmethod(_fail_ready))
+    res_no_docker = CliRunner().invoke(cli, ["tui", "--harden-mode", "--workspace", str(tmp_path), "--yes"])
+    assert res_no_docker.exit_code != 0
+    assert "start Docker Desktop" in res_no_docker.output
+    # Env must be restored cleanly after fail-closed exit.
+    assert "STACKMIND_SANDBOX_BACKEND" not in os.environ
+    assert "STACKMIND_CONTROL_STORE_V2" not in os.environ
+
+
+def test_tui_harden_mode_enforces_flags_migrates_and_rejects_unhardened_daemon(tmp_path: Path, monkeypatch):
+    """--harden-mode enables docker+v2, migrates ControlStore, and refuses unhardened daemon reuse."""
+    from cli.daemon import daemon_health, daemon_trust_status
+    from validators.kernel.control_store import ControlStore
+    from validators.kernel.sandbox import DockerSandbox
+
+    monkeypatch.setenv("STACKMIND_HOME", str(tmp_path / "sm_home"))
+    monkeypatch.delenv("STACKMIND_INSECURE_NO_SANDBOX", raising=False)
+    monkeypatch.setattr(DockerSandbox, "ensure_ready", staticmethod(lambda *, insecure_no_sandbox=False: None))
+
+    # Pre-seed a v1 contract in .sync so we verify automatic migration under --harden-mode.
+    (tmp_path / ".sync" / "contracts").mkdir(parents=True)
+    (tmp_path / ".sync" / "contracts" / "WO-001.yaml").write_text("work_order: WO-001\n", encoding="utf-8")
+
+    # 1. Start an unhardened daemon (default process/v1) and verify --daemon-url refuses it.
+    monkeypatch.setenv("STACKMIND_SANDBOX_BACKEND", "process")
+    monkeypatch.setenv("STACKMIND_CONTROL_STORE_V2", "0")
+    with LocalDaemon(tmp_path / "unhardened_daemon", port=0) as unhardened:
+        assert daemon_health(unhardened.url) == {"status": "ok", "sessions": 0}
+        trust_off = daemon_trust_status(unhardened.url)
+        assert trust_off is not None and trust_off["hardened"] is False
+
+        monkeypatch.setattr("cli.main.prepare_project", lambda *_a, **_k: None)
+        res_bad_url = CliRunner().invoke(
+            cli,
+            ["tui", "--harden-mode", "--daemon-url", unhardened.url, "--workspace", str(tmp_path), "--yes"],
+            input=":exit\n",
+        )
+        assert res_bad_url.exit_code != 0
+        assert "not running in hardened mode" in res_bad_url.output
+
+        # 2. Without --daemon-url when DEFAULT_DAEMON_PORT holds an unhardened daemon,
+        #    --harden-mode ignores it, starts a dedicated hardened daemon, and enables both flags.
+        monkeypatch.setattr("cli.daemon.DEFAULT_DAEMON_PORT", unhardened.address[1])
+        seen: dict[str, object] = {}
+
+        def fake_tui_app(*_args, **kwargs):
+            seen["daemon_url"] = kwargs["daemon_url"]
+            seen["sandbox_env"] = os.environ.get("STACKMIND_SANDBOX_BACKEND")
+            seen["v2_env"] = os.environ.get("STACKMIND_CONTROL_STORE_V2")
+            seen["trust"] = daemon_trust_status(kwargs["daemon_url"])
+
+        monkeypatch.setattr("cli.main.tui_app", fake_tui_app)
+        monkeypatch.setattr("cli.main.check_provider_configuration", lambda *_a, **_k: None)
+
+        res_ok = CliRunner().invoke(
+            cli,
+            ["tui", "--harden-mode", "--workspace", str(tmp_path), "--yes"],
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        assert "Hardened mode enabled" in res_ok.output
+        assert seen["daemon_url"] != unhardened.url
+        assert seen["sandbox_env"] == "docker"
+        assert seen["v2_env"] == "1"
+        assert isinstance(seen["trust"], dict) and seen["trust"]["hardened"] is True
+        # Existing .sync contracts were migrated to ControlStore.
+        assert "WO-001" in ControlStore.for_project(tmp_path).read_control_text("contracts/WO-001.yaml")

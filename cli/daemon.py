@@ -56,16 +56,26 @@ def clear_daemon_pid(workspace: Path, expected_pid: int | None = None) -> None:
         path.unlink(missing_ok=True)
 
 
-def daemon_health(url: str) -> dict[str, Any] | None:
-    """Return health payload only for a healthy StackMind daemon."""
+def _get_daemon_json(url: str, path: str) -> dict[str, Any] | None:
+    """Perform an unproxied localhost GET and return a decoded JSON object if HTTP 200."""
     try:
-        with _opener.open(f"{url.rstrip('/')}/health", timeout=1) as response:
+        with _opener.open(f"{url.rstrip('/')}{path}", timeout=1) as response:
             if response.status != 200:
                 return None
             payload = json.loads(response.read())
     except (OSError, URLError, ValueError):
         return None
     return payload if isinstance(payload, dict) and payload.get("status") == "ok" else None
+
+
+def daemon_health(url: str) -> dict[str, Any] | None:
+    """Return health payload only for a healthy StackMind daemon."""
+    return _get_daemon_json(url, "/health")
+
+
+def daemon_trust_status(url: str) -> dict[str, Any] | None:
+    """Return sandbox/control-store trust status from a running StackMind daemon, or None."""
+    return _get_daemon_json(url, "/trust-status")
 
 
 def _wait_until_offline(url: str, timeout: float = 5) -> bool:

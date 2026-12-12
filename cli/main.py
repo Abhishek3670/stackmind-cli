@@ -430,19 +430,51 @@ cli.add_command(memory_group)
 @click.option("--demo", is_flag=True, help="Run the automated daemon-backed walkthrough.")
 @click.option("--timeout", "client_timeout", type=float, default=0, show_default=True)
 @click.option("--yes", is_flag=True, help="Confirm safe adoption of an existing project.")
+@click.option(
+    "--harden-mode",
+    is_flag=True,
+    help="Enforce Docker container sandbox and Control Store v2 trust boundaries.",
+)
 @click.pass_context
-def tui(ctx, daemon_url, agent, workspace, session_id, demo, client_timeout, yes):
+def tui(ctx, daemon_url, agent, workspace, session_id, demo, client_timeout, yes, harden_mode):
     """Prepare the current project and launch the governed terminal interface."""
     workspace = workspace.resolve()
-    prepare_project(
-        workspace,
-        yes=yes,
-        interactive=sys.stdin.isatty(),
-    )
+    prev_env: dict[str, str | None] = {}
+    if harden_mode:
+        if os.environ.get("STACKMIND_INSECURE_NO_SANDBOX", "").strip() == "1":
+            raise click.ClickException(
+                "Cannot combine --harden-mode with STACKMIND_INSECURE_NO_SANDBOX=1."
+            )
+        from validators.kernel.control_store import CONTROL_STORE_V2_ENV
+        from validators.kernel.sandbox import SANDBOX_BACKEND_ENV, DockerSandbox, HostBoundaryError
+
+        prev_env = {
+            SANDBOX_BACKEND_ENV: os.environ.get(SANDBOX_BACKEND_ENV),
+            CONTROL_STORE_V2_ENV: os.environ.get(CONTROL_STORE_V2_ENV),
+        }
+        os.environ[SANDBOX_BACKEND_ENV] = "docker"
+        os.environ[CONTROL_STORE_V2_ENV] = "1"
+
     daemon = None
     try:
+        if harden_mode:
+            try:
+                DockerSandbox.ensure_ready(insecure_no_sandbox=False)
+            except HostBoundaryError as exc:
+                raise click.ClickException(str(exc)) from exc
+        prepare_project(
+            workspace,
+            yes=yes,
+            interactive=sys.stdin.isatty(),
+        )
+        if harden_mode:
+            from validators.kernel.control_store import ControlStore
+
+            ControlStore.for_project(workspace).migrate_from_sync()
         daemon, ready_url = ensure_daemon(workspace, daemon_url)
         check_provider_configuration(workspace)
+        if harden_mode:
+            click.echo("Hardened mode enabled (Docker sandbox + Control Store v2).")
         click.echo("Launching StackMind TUI...")
         ctx.invoke(
             tui_app,
@@ -454,13 +486,20 @@ def tui(ctx, daemon_url, agent, workspace, session_id, demo, client_timeout, yes
             target_session_id=session_id,
         )
     finally:
-        if daemon is not None:
-            from cli.daemon import clear_daemon_pid
+        try:
+            if daemon is not None:
+                from cli.daemon import clear_daemon_pid
 
-            try:
-                daemon.stop()
-            finally:
-                clear_daemon_pid(workspace, expected_pid=os.getpid())
+                try:
+                    daemon.stop()
+                finally:
+                    clear_daemon_pid(workspace, expected_pid=os.getpid())
+        finally:
+            for k, old_v in prev_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
 
 
 @cli.command("attach")
