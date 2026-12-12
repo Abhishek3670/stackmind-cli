@@ -30,9 +30,10 @@ rejected, so a timestamp alone can never authorise acceptance.
 
 from __future__ import annotations
 
-import re
 import hashlib
 import json
+import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -441,6 +442,17 @@ def load_architect_recovery(workspace: Path | str, wo_id: str) -> dict[str, Any]
 
 def load_qa_verdict(workspace: Path | str, wo_id: str) -> dict[str, Any] | None:
     ws = Path(workspace)
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    if is_control_store_v2_enabled():
+        try:
+            store = ControlStore.for_project(ws)
+            ctrl_v = _read_json(store.resolve_path(f"verdicts/qa_review_{wo_id}.json"))
+            if ctrl_v:
+                return ctrl_v
+        except Exception:
+            pass
+
     # 1. Primary path: .sync/reviews/qa/{wo_id}.json
     primary = qa_verdict_path(ws, wo_id)
     data = _read_json(primary)
@@ -483,6 +495,19 @@ def load_qa_verdict(workspace: Path | str, wo_id: str) -> dict[str, Any] | None:
 
 def archive_qa_verdict(workspace: Path | str, wo_id: str, suffix: str = "stale") -> Path | None:
     """Move a verdict aside so it can never authorise acceptance again."""
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    if is_control_store_v2_enabled():
+        try:
+            store = ControlStore.for_project(workspace)
+            clean_wo = os.path.basename(str(wo_id)).replace(".yaml", "").strip()
+            for rel_ctrl in (f"verdicts/qa_review_{clean_wo}.json", f"receipts/qa_{clean_wo}.json"):
+                ctrl_p = store.resolve_path(rel_ctrl)
+                if ctrl_p.is_file() and not ctrl_p.is_symlink():
+                    ctrl_p.unlink()
+        except Exception:
+            pass
+
     path = qa_verdict_path(workspace, wo_id)
     if not path.is_file():
         return None
@@ -561,10 +586,11 @@ def run_stack_appropriate_verifier(
         suffix = target.suffix.lower()
         if suffix in (".js", ".mjs", ".cjs"):
             try:
-                res = subprocess.run(
-                    ["node", "--check", str(target)],
-                    capture_output=True,
-                    text=True,
+                from validators.kernel.sandbox import ProcessSandbox
+                from validators.kernel.workspace import ScratchWorkspace
+
+                res = ProcessSandbox(ScratchWorkspace(ws, ws, "syntax-check")).run(
+                    ["node", "--check", rel_path],
                     timeout=10,
                 )
                 if res.returncode == 0:
@@ -856,6 +882,7 @@ def validate_qa_verdict(
     wo_id: str,
     *,
     run_id: str | None = None,
+    state: Any = None,
 ) -> tuple[bool, str]:
     """Validate structure *and* freshness of a QA verdict. Fail-closed."""
     if not isinstance(verdict, dict):
@@ -1015,6 +1042,22 @@ def validate_qa_verdict(
                     evidence.extend(stack_ev)
         if status in (QA_NO_TEST_EVIDENCE, "QA_NO_TEST_EVIDENCE", QA_PROVISIONAL_PASS):
             return True, "QA verdict accepted provisionally: functional acceptance criteria met, tests deferred to test authoring work order"
+
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+        from validators.kernel.qa_receipts import QAReceiptVerificationError, load_and_verify_qa_collection_receipt_for_wo
+
+        if is_control_store_v2_enabled():
+            try:
+                store = ControlStore.for_project(workspace)
+                load_and_verify_qa_collection_receipt_for_wo(
+                    store,
+                    wo_id,
+                    expected_subject_hash=current,
+                    state=state,
+                )
+            except QAReceiptVerificationError as exc:
+                return False, f"QA verdict PASS rejected (ControlStore receipt check failed): {exc}"
+
         return True, "QA verdict accepted"
 
     # If status is QA_FAIL: check if failed solely due to missing test suites in early work orders
@@ -1171,7 +1214,7 @@ def _actions_of(verdict: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
-def evaluate_qa_gate(workspace: Path | str, wo_id: str) -> GateDecision:
+def evaluate_qa_gate(workspace: Path | str, wo_id: str, *, state: Any = None) -> GateDecision:
     """Evaluate the mandatory QA gate for one work order (fail-closed)."""
     data = load_wo(workspace, wo_id)
     if not requires_qa(workspace, wo_id, data):
@@ -1186,7 +1229,7 @@ def evaluate_qa_gate(workspace: Path | str, wo_id: str) -> GateDecision:
     verdict = load_qa_verdict(workspace, wo_id)
     why = ""
     if verdict:
-        ok, why = validate_qa_verdict(verdict, workspace, wo_id)
+        ok, why = validate_qa_verdict(verdict, workspace, wo_id, state=state)
         if ok:
             return GateDecision(
                 passed=True, subject_id=wo_id, reason=why, verdict=verdict,

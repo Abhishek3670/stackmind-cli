@@ -102,7 +102,7 @@ def validate(project_path: str, fix: bool):
     from .validate import validate as run_validate
 
     console = Console()
-    result = run_validate(Path(project_path), fix=fix)
+    result = run_validate(Path(project_path), fix=fix, check_sandbox=True)
 
     if result.passed and not result.warnings:
         console.print("[bold green][PASS] Schema validation[/bold green]")

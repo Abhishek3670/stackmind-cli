@@ -178,7 +178,7 @@ def test_submit_qa_verdict_persists_schema_conforming_json(tmp_path):
     import json
     from validators.harness.review_gate import validate_qa_verdict
 
-    # Setup work order with deliverable
+    # Setup work order with deliverable + real passing test file so QA runs tests honestly
     wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
     wo_dir.mkdir(parents=True, exist_ok=True)
     wo_file = wo_dir / "WO-010.yaml"
@@ -198,13 +198,21 @@ def test_submit_qa_verdict_persists_schema_conforming_json(tmp_path):
     src_file.parent.mkdir(parents=True, exist_ok=True)
     src_file.write_text("def auth(): return True\n", encoding="utf-8")
 
+    test_file = tmp_path / "tests" / "test_auth.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text("from src.auth import auth\ndef test_auth():\n    assert auth() is True\n", encoding="utf-8")
+
     gemma_gw, journal = _setup_gateway(tmp_path, "gemma")
+
+    # Run real pytest via ToolGateway so kernel observes collection & pass before PASS verdict
+    test_res = gemma_gw.run_tests("tests/test_auth.py")
+    assert test_res["success"] is True, test_res
 
     # Gemma submits verdict via submit_qa_verdict
     res = gemma_gw.submit_qa_verdict(
         wo_id="WO-010",
         verdict="PASS",
-        summary="Verified auth module and return value",
+        summary="Verified auth module and passing pytest suite",
     )
     assert res["success"] is True
     assert res["verdict"] == "PASS"
@@ -222,10 +230,43 @@ def test_submit_qa_verdict_persists_schema_conforming_json(tmp_path):
     assert doc["revision"] == 1
     assert "timestamp" in doc
 
-    # Validate against strict schema
+    # Validate against strict schema (and ControlStore receipt when CONTROL_STORE_V2=1)
     valid, errors = validate_qa_verdict(doc, tmp_path, "WO-010")
     assert valid is True, f"Validation errors: {errors}"
     assert ".sync/reviews/qa/WO-010.json" in gemma_gw.written_files
+
+
+@pytest.mark.v1_legacy
+def test_submit_qa_verdict_v1_process_allows_inspection_only_pass(tmp_path, monkeypatch):
+    """Rollback test (STACKMIND_CONTROL_STORE_V2=0, SANDBOX_BACKEND=process): inspection-only PASS remains valid."""
+    import json
+    from validators.harness.review_gate import validate_qa_verdict
+
+    monkeypatch.setenv("STACKMIND_CONTROL_STORE_V2", "0")
+    monkeypatch.setenv("STACKMIND_SANDBOX_BACKEND", "process")
+
+    wo_dir = tmp_path / ".sync" / "work-orders" / "ACTIVE"
+    wo_dir.mkdir(parents=True, exist_ok=True)
+    (wo_dir / "WO-010.yaml").write_text(
+        yaml.dump({
+            "id": "WO-010",
+            "type": "FEATURE",
+            "title": "Auth Feature",
+            "status": "PENDING",
+            "assigned_agents": ["codex"],
+            "deliverable": {"path": "src/auth.py", "type": "code"},
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "auth.py").write_text("def auth(): return True\n", encoding="utf-8")
+
+    gemma_gw, _ = _setup_gateway(tmp_path, "gemma")
+    res = gemma_gw.submit_qa_verdict(wo_id="WO-010", verdict="PASS", summary="Verified auth module")
+    assert res["success"] is True
+    doc = json.loads((tmp_path / ".sync" / "reviews" / "qa" / "WO-010.json").read_text(encoding="utf-8"))
+    valid, errors = validate_qa_verdict(doc, tmp_path, "WO-010")
+    assert valid is True, f"Validation errors: {errors}"
 
 
 def test_submit_qa_verdict_role_enforcement(tmp_path):

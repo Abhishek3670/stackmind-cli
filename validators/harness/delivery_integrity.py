@@ -992,7 +992,7 @@ def evaluate_artifact_integrity(
 # Workstream D — QA evidence
 # ─────────────────────────────────────────────────────────────────────────────
 
-def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
+def qa_status(workspace: Path | str, wo_id: str, *, state: Any = None) -> tuple[str, str]:
     """Return (status, reason) for one work order's QA evidence.
 
     Statuses: PASSED, FAILED, NOT_TESTED, RUNNING, INCONCLUSIVE, BLOCKED.
@@ -1006,14 +1006,14 @@ def qa_status(workspace: Path | str, wo_id: str) -> tuple[str, str]:
                 "QA verdict is provisional (NO_TEST_EVIDENCE): tests were deferred; "
                 "re-run QA against the authored tests to obtain a real PASS before delivery"
             )
-    gate_decision = review_gate.evaluate_qa_gate(ws, wo_id)
+    gate_decision = review_gate.evaluate_qa_gate(ws, wo_id, state=state)
     if gate_decision.passed:
         return QA_PASSED, gate_decision.reason or "QA gate passed"
     if not isinstance(verdict, dict):
         return NOT_TESTED, gate_decision.detail or "no QA verdict has been persisted"
     raw = str(verdict.get("verdict", "")).upper()
     if raw == review_gate.QA_PASS:
-        ok, reason = review_gate.validate_qa_verdict(verdict, ws, wo_id)
+        ok, reason = review_gate.validate_qa_verdict(verdict, ws, wo_id, state=state)
         return (QA_PASSED if ok else QA_FAILED), reason if not ok else "QA verdict accepted"
     if raw == review_gate.QA_FAIL:
         return QA_FAILED, "QA verdict is FAIL"
@@ -1053,7 +1053,7 @@ def evaluate_qa_evidence(
                 f"QA is not mandatory for {wo_id}", {"work_order_id": wo_id},
             ))
             continue
-        status, reason = qa_status(ws, wo_id)
+        status, reason = qa_status(ws, wo_id, state=state)
         verdict = review_gate.load_qa_verdict(ws, wo_id) or {}
         evidence[wo_id] = {
             "status": status,

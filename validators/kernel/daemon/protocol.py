@@ -35,6 +35,7 @@ class JsonRpcProtocol:
         "run.resume",
         "run.re_attest",
         "run.approve",
+        "run.approve_grant_diff",
         "run.reject",
         "session.pause",
         "session.cancel",
@@ -283,6 +284,17 @@ class JsonRpcProtocol:
                     params["session_id"], reason=str(params.get("reason", ""))
                 )
             except (KeyError, ValueError) as error:
+                raise _RpcError(-32003, str(error)) from error
+        if method == "run.approve_grant_diff":
+            try:
+                return self.manager.approve_grant_diff(
+                    params["session_id"],
+                    params["wo_id"],
+                    approved=bool(params.get("approved", True)),
+                    reason=str(params.get("reason", "")),
+                    expected_grant_diff_sha256=params.get("expected_grant_diff_sha256"),
+                )
+            except (KeyError, ValueError, FileNotFoundError) as error:
                 raise _RpcError(-32003, str(error)) from error
         if method == "run.reject":
             try:

@@ -118,6 +118,18 @@ def write_qa(ws: Path, wo_id: str, verdict: str = "PASS", outcome: str = "PASS")
     }
     (ws / ".sync" / "reviews" / "qa").mkdir(parents=True, exist_ok=True)
     review_gate.persist_qa_verdict(ws, data)
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    if verdict == "PASS" and outcome == "PASS":
+        from tests.review_helpers import record_test_qa_receipt
+
+        record_test_qa_receipt(ws, wo_id, data["subject_hash"], verdict=data)
+    elif is_control_store_v2_enabled():
+        store = ControlStore.for_project(ws)
+        store.write_control_text(f"verdicts/qa_review_{wo_id}.json", json.dumps(data, indent=2))
+        rcpt = store.resolve_path(f"receipts/qa_{wo_id}.json")
+        if rcpt.is_file():
+            rcpt.unlink()
     return data
 
 
@@ -582,8 +594,16 @@ def test_28_missing_acceptance_coverage_blocks_release(tmp_path: Path, monkeypat
 
 def test_29_missing_qa_evidence_blocks_release(tmp_path: Path, monkeypatch) -> None:
     """Scenario 29: absent QA evidence blocks release."""
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
     complete_delivery(tmp_path)
     (tmp_path / ".sync" / "reviews" / "qa" / "WO-001.json").unlink()
+    if is_control_store_v2_enabled():
+        store = ControlStore.for_project(tmp_path)
+        for rel in ("verdicts/qa_review_WO-001.json", "receipts/qa_WO-001.json"):
+            p = store.resolve_path(rel)
+            if p.is_file():
+                p.unlink()
     patch_integration(monkeypatch)
 
     assert not di.evaluate_release_readiness(tmp_path).passed

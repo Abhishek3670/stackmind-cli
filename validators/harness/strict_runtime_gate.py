@@ -327,13 +327,17 @@ def check_http_boot_probe(ws: Path, *, timeout_seconds: float = 4.0) -> StrictCh
     evidence: dict[str, Any] = {"entrypoint": entry.relative_to(ws).as_posix(), "port": port}
     with safe_temp_dir(prefix="stackmind-probe-") as tmp_dir:
         notes_tmp = str(Path(tmp_dir) / "probe-notes.json")
-        env = {
-            **os.environ,
-            "PORT": str(port),
-            "HOST": "127.0.0.1",
-            "NODE_ENV": "test",
-            "NOTES_FILE_PATH": notes_tmp,
-        }
+        from validators.kernel.sandbox import ProcessSandbox
+        from validators.kernel.workspace import ScratchWorkspace
+
+        env = ProcessSandbox(ScratchWorkspace(ws, ws, "http-probe"))._child_env(
+            extra={
+                "PORT": str(port),
+                "HOST": "127.0.0.1",
+                "NODE_ENV": "test",
+                "NOTES_FILE_PATH": notes_tmp,
+            }
+        )
         proc = subprocess.Popen(
             ["node", str(entry)],
             cwd=str(ws),

@@ -97,6 +97,18 @@ def write_qa(ws: Path, wo_id: str, verdict: str = "PASS", outcome: str = "PASS")
     }
     (ws / ".sync" / "reviews" / "qa").mkdir(parents=True, exist_ok=True)
     review_gate.persist_qa_verdict(ws, data)
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    if verdict == "PASS" and outcome == "PASS":
+        from tests.review_helpers import record_test_qa_receipt
+
+        record_test_qa_receipt(ws, wo_id, data["subject_hash"], verdict=data)
+    elif is_control_store_v2_enabled():
+        store = ControlStore.for_project(ws)
+        store.write_control_text(f"verdicts/qa_review_{wo_id}.json", json.dumps(data, indent=2))
+        rcpt = store.resolve_path(f"receipts/qa_{wo_id}.json")
+        if rcpt.is_file():
+            rcpt.unlink()
     return data
 
 
@@ -142,6 +154,7 @@ def make_run_state(ws: Path, phase: Phase = Phase.GITOPS, gitops_op_id: str | No
         completed_wo_ids=["WO-001", "WO-002"],
         gitops_wo_id="WO-003",
         gitops_operation_id=gitops_op_id,
+        qa_review_operations={"WO-001": "op-qa-WO-001"},
     )
     return state
 

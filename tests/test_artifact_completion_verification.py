@@ -590,7 +590,7 @@ def test_successful_retry_clears_stale_worker_blocker(tmp_path: Path):
     (tmp_path / "src" / "app.py").write_text("def app():\n    return 'clean'\n", encoding="utf-8")
     # WO-001 produces code, so completion also requires the mandatory QA gate;
     # record the independent QA verdict for this revision (as the QA role does).
-    review_helpers.qa_pass(tmp_path, "WO-001")
+    review_helpers.qa_pass(tmp_path, "WO-001", state=state)
 
     retries = [o for o in mock_mgr.list_operations() if o.get("work_order_id") == "WO-001" and o != op1]
     assert len(retries) == 1

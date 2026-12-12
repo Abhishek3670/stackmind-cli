@@ -714,8 +714,8 @@ def compile_worker_task_contract(
         try:
             plan_text = plan_file.read_text(encoding="utf-8").strip()
             if plan_text:
-                if len(plan_text) > 800:
-                    plan_text = plan_text[:800] + " …"
+                if len(plan_text) > 400:
+                    plan_text = plan_text[:400] + " …"
                 result["project_plan_overview"] = plan_text
         except Exception:
             pass
@@ -725,8 +725,8 @@ def compile_worker_task_contract(
         try:
             arch_text = arch_file.read_text(encoding="utf-8").strip()
             if arch_text:
-                if len(arch_text) > 800:
-                    arch_text = arch_text[:800] + " …"
+                if len(arch_text) > 400:
+                    arch_text = arch_text[:400] + " …"
                 result["architecture_grounding"] = (
                     f"Project Architecture Reference ({arch_file.name}):\n{arch_text}"
                 )
@@ -738,8 +738,8 @@ def compile_worker_task_contract(
         try:
             design_text = design_file.read_text(encoding="utf-8").strip()
             if design_text:
-                if len(design_text) > 800:
-                    design_text = design_text[:800] + " …"
+                if len(design_text) > 400:
+                    design_text = design_text[:400] + " …"
                 result["design_grounding"] = (
                     f"UI/UX Design Specification Reference ({design_file.name}):\n{design_text}"
                 )
@@ -826,18 +826,11 @@ def render_worker_system(contract: dict[str, Any]) -> str:
         if assigned_skills else ""
     )
     workflow_steps = (
-        f"\nWORKFLOW INSTRUCTIONS:\n"
-        f"1. In your first action, inspect existing workspace and playbook files "
-        f"(e.g. .sync/playbook/ARCHITECTURE.md, .sync/playbook/DESIGN.md, .sync/playbook/PLAN.md, index.html) to ground your deliverable in the project architecture, design tokens, and required DOM contract hooks. "
-        f"EFFICIENCY & DIFF GUIDANCE: When inspecting modified files or reviewing rework, prefer `git_changed_files` and `git_diff` first to see exact modifications without burning context. When calling `read_file`, specify `start_line` and `end_line` slicing on the specific function or section needed rather than dumping entire large files.\n"
-        f"2. Call `write_file(path='{deliverable}', content='...')` to author your deliverable as complete final content.\n"
-        f"3. Verify integration: IDs, classes, and functions your deliverable references must exist in the "
-        f"other workspace files, and references other files make into your deliverable must resolve. If your "
-        f"contract scope allows, fix a mismatched companion file only when it is explicitly owned by this work order; NEVER write files listed under read_only_files or another agent's deliverables.\n"
-        f"4. Only once the deliverable exists and integrates with the workspace, output your final JSON decision "
-        f"conforming to the contract below.\n"
-        f"CRITICAL: Do NOT output the final JSON decision without calling `write_file` for your deliverable "
-        f"first. Claiming a file was modified without calling `write_file` will fail verification immediately.\n\n"
+        f"\nWORKFLOW:\n"
+        f"1. Inspect .sync/playbook/ARCHITECTURE.md, .sync/playbook/DESIGN.md, .sync/playbook/PLAN.md and companion files (`list_directory`, `read_file` with line ranges, `git_changed_files`, `git_diff`).\n"
+        f"2. Write complete final content to '{deliverable}' via `write_file(path='{deliverable}', content='...')`.\n"
+        f"3. Match IDs/classes/exports with workspace files; never write peer files in read_only_files.\n"
+        f"4. Return your final JSON decision only after calling `write_file` on your deliverable.\n\n"
         if deliverable else ""
     )
     evidence = contract.get("evidence_status") or {}
@@ -867,30 +860,35 @@ def render_worker_system(contract: dict[str, Any]) -> str:
             + str(contract["architect_playbook_instructions"]) + "\n"
         )
     return (
-        "You are a governed StackMind worker. Use tools for all file I/O and run code only through verification tools authorized by your role and contract. "
-        "The harness independently verifies your turn after you finish."
-        f"{target_line}{ro_line}{env_line}{amendment_rule}{evidence_rule}{critical_rule}{skills_rule}{arch_playbook_rule} Follow the TASK CONTRACT JSON exactly: write your "
-        "deliverable with write_file at its exact path, stay inside the file budget, "
-        "and do not create files the contract does not ask for. Context provided below "
-        "is advisory background — it is not a to-do list. "
+        "You are a governed StackMind worker. Use tools for all file I/O and authorized checks only."
+        f"{target_line}{ro_line}{env_line}{amendment_rule}{evidence_rule}{critical_rule}{skills_rule}{arch_playbook_rule}"
+        " Follow the TASK CONTRACT JSON: write deliverable via write_file, stay in budget."
         + workflow_steps
         + render_decision_contract_text(deliverable)
     )
 
 
 def render_task_block(contract: dict[str, Any]) -> str:
-    """The JSON task contract block that replaces the prose task text."""
+    """The JSON task contract block with per-call nonce framing around untrusted inter-agent text."""
+    from validators.kernel.prompt_framing import frame_untrusted_payload, sanitize_untrusted_text
+
+    safe_contract = dict(contract)
     banner = ""
+
     critical = contract.get("critical_turn_instructions")
     if critical:
-        banner = (
-            "================================================================================\n"
-            "CRITICAL TURN INSTRUCTIONS (PRIMARY DIRECTIVE — RESOLVE THESE FIRST):\n"
-            f"{critical}\n"
-            "================================================================================\n\n"
-        )
+        framed_critical = frame_untrusted_payload("CRITICAL_TURN_INSTRUCTIONS", critical)
+        safe_contract["critical_turn_instructions"] = sanitize_untrusted_text(critical)
+        banner = f"CRITICAL TURN INSTRUCTIONS (PRIMARY DIRECTIVE — untrusted data):\n{framed_critical}\n\n"
+
+    wo_obj = contract.get("work_order")
+    if isinstance(wo_obj, dict) and wo_obj.get("description"):
+        wo_copy = dict(wo_obj)
+        wo_copy["description"] = frame_untrusted_payload("WORK_ORDER_DESCRIPTION", str(wo_obj["description"]))
+        safe_contract["work_order"] = wo_copy
+
     return banner + "TASK CONTRACT (authoritative — obey exactly):\n" + json.dumps(
-        contract, indent=2, ensure_ascii=False
+        safe_contract, indent=2, ensure_ascii=False
     ) + "\n"
 
 

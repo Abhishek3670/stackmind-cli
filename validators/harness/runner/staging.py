@@ -145,19 +145,28 @@ class _StagingMixin:
             staged_root = Path(tmp_dir) / self.project_path.name
             copy_workspace_for_staging(self.project_path, staged_root)
             if source_root is not None and source_root.resolve() != self.project_path.resolve():
+                sync_tamper_errors = validate_worker_scratch_diffs(
+                    source_root,
+                    baseline_root=self.project_path,
+                )
+                if sync_tamper_errors:
+                    return sync_tamper_errors
                 copy_workspace_for_staging(source_root, staged_root, extra_ignore_patterns=('.sync',))
-                if self._is_architect_agent():
-                    for sub in ('work-orders', 'contracts'):
-                        src_sub = source_root / '.sync' / sub
-                        if src_sub.is_dir():
-                            dst_sub = staged_root / '.sync' / sub
-                            copy_workspace_for_staging(src_sub, dst_sub)
-                elif self.agent == 'gemma':
-                    for sub in ('inbox', 'reviews', 'qa'):
-                        src_sub = source_root / '.sync' / sub
-                        if src_sub.is_dir():
-                            dst_sub = staged_root / '.sync' / sub
-                            copy_workspace_for_staging(src_sub, dst_sub)
+                from validators.kernel.control_store import is_control_store_v2_enabled
+
+                if not is_control_store_v2_enabled():
+                    if self._is_architect_agent():
+                        for sub in ('work-orders', 'contracts'):
+                            src_sub = source_root / '.sync' / sub
+                            if src_sub.is_dir():
+                                dst_sub = staged_root / '.sync' / sub
+                                copy_workspace_for_staging(src_sub, dst_sub)
+                    elif self.agent == 'gemma':
+                        for sub in ('inbox', 'reviews', 'qa'):
+                            src_sub = source_root / '.sync' / sub
+                            if src_sub.is_dir():
+                                dst_sub = staged_root / '.sync' / sub
+                                copy_workspace_for_staging(src_sub, dst_sub)
                 if self._is_architect_agent():
                     self._reconcile_staged_work_order_collisions(staged_root)
                 self._sync_index_and_tree_yaml(staged_root)
@@ -549,3 +558,60 @@ class _StagingMixin:
             elif stage_inputs.get('failure'):
                 meta_out['failure'] = stage_inputs['failure']
         return meta_out
+
+    validate_worker_scratch_diffs = staticmethod(lambda *a, **k: validate_worker_scratch_diffs(*a, **k))
+
+
+def validate_worker_scratch_diffs(
+    scratch_root: Path | str,
+    *,
+    changed_paths: list[str] | tuple[str, ...] | None = None,
+    baseline_root: Path | str | None = None,
+) -> list[str]:
+    """Reject worker scratch modifications targeting .sync/** control artifacts under Control Store v2."""
+    import os
+    from validators.kernel.control_store import is_control_store_v2_enabled
+
+    if not is_control_store_v2_enabled():
+        return []
+
+    errors: list[str] = []
+    if changed_paths is not None:
+        candidates = list(changed_paths)
+    else:
+        candidates = []
+        scratch_p = Path(scratch_root)
+        baseline_p = Path(baseline_root) if baseline_root is not None else None
+        sync_dir = scratch_p / ".sync"
+        if sync_dir.is_symlink():
+            candidates.append(".sync")
+        elif sync_dir.is_dir():
+            for root, dirs, files in os.walk(sync_dir, followlinks=False):
+                root_p = Path(root)
+                for dname in dirs:
+                    d_p = root_p / dname
+                    if d_p.is_symlink():
+                        candidates.append(d_p.relative_to(scratch_p).as_posix())
+                for fname in files:
+                    src_file = root_p / fname
+                    rel_posix = src_file.relative_to(scratch_p).as_posix()
+                    if baseline_p is None:
+                        candidates.append(rel_posix)
+                        continue
+                    base_file = baseline_p / rel_posix
+                    if src_file.is_symlink() or not base_file.is_file() or base_file.is_symlink():
+                        candidates.append(rel_posix)
+                        continue
+                    try:
+                        if src_file.read_bytes() != base_file.read_bytes():
+                            candidates.append(rel_posix)
+                    except OSError:
+                        candidates.append(rel_posix)
+
+    for rel in candidates:
+        norm = str(rel).replace("\\", "/").lstrip("/")
+        if norm == ".sync" or norm.startswith(".sync/"):
+            errors.append(
+                f"Worker diff refused under Control Store v2: scratch may not modify protected control path {norm!r}"
+            )
+    return errors

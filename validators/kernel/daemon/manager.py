@@ -1778,6 +1778,130 @@ class SessionManager(_TurnMixin):
             self._save()
             return active_run.to_dict()
 
+    def approve_grant_diff(
+        self,
+        session_id: str,
+        wo_id: str,
+        *,
+        approved: bool = True,
+        reason: str = "",
+        expected_grant_diff_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Authenticated human/admin RPC: verify grant-diff SHA-256 and apply to ControlStore."""
+        import hmac as _hmac
+        import json as _json
+        import os as _os
+        import yaml as _yaml
+        from validators.kernel.capability_ceilings import compute_grant_diff_sha256
+        from validators.kernel.control_store import ControlStore
+
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if not isinstance(session, dict):
+                raise KeyError("unknown session")
+            ws = session.get("workspace")
+            if not ws:
+                raise ValueError("session has no workspace")
+
+            clean_wo = _os.path.basename(str(wo_id)).replace(".yaml", "").strip()
+            store = ControlStore.for_project(ws)
+            gdiff_rel = f"recovery/grant_diff_{clean_wo}.json"
+            gdiff_path = store.resolve_path(gdiff_rel)
+            if not gdiff_path.is_file():
+                raise FileNotFoundError(f"No pending grant_diff found for {clean_wo!r}")
+            gdiff = _json.loads(store.read_control_text(gdiff_rel))
+            if str(gdiff.get("status", "")).upper() not in ("WAITING_FOR_HUMAN", "PENDING"):
+                raise ValueError(f"Grant diff for {clean_wo!r} is already {gdiff.get('status')!r}")
+
+            actual_sha = compute_grant_diff_sha256(gdiff)
+            recorded_sha = str(gdiff.get("grant_diff_sha256") or "")
+            if recorded_sha and not _hmac.compare_digest(recorded_sha, actual_sha):
+                raise ValueError(
+                    f"Grant diff integrity check failed for {clean_wo!r}: "
+                    f"recorded hash {recorded_sha} != computed hash {actual_sha}"
+                )
+
+            contract_revision = None
+            applied_allow: list[str] = []
+            approved_exec_paths: list[str] = []
+            if approved:
+                if not expected_grant_diff_sha256 or not _hmac.compare_digest(str(expected_grant_diff_sha256).strip(), actual_sha):
+                    raise ValueError(
+                        f"Grant diff hash mismatch for {clean_wo!r}: "
+                        f"expected {actual_sha!r}, got {expected_grant_diff_sha256!r}"
+                    )
+                requested = [str(x).strip() for x in (gdiff.get("requested_allow") or ()) if str(x).strip()]
+                # Never allow global hard-denied secrets/vcs/.sync prefixes
+                for pat in requested:
+                    p_low = pat.lower()
+                    if p_low in {".git", ".sync", ".env"} or p_low.startswith((".git/", ".sync/", ".env")):
+                        raise PermissionError(f"Hard security deny pattern {pat!r} cannot be granted")
+
+                c_rel = f"contracts/{clean_wo}.yaml"
+                c_path = store.resolve_path(c_rel)
+                if not c_path.is_file():
+                    raise FileNotFoundError(f"Contract {clean_wo!r} missing in ControlStore")
+                c_doc = _yaml.safe_load(store.read_control_text(c_rel)) or {}
+                scope = c_doc.setdefault("scope", {})
+                cur_allow = scope.get("allow")
+                existing: list[str] = []
+                if isinstance(cur_allow, list):
+                    for it in cur_allow:
+                        v = (it.get("module") if isinstance(it, dict) else it)
+                        if v and str(v).strip():
+                            existing.append(str(v).strip())
+                else:
+                    existing = [str(x).strip() for x in (c_doc.get("allow") or ()) if str(x).strip()]
+                for it in requested:
+                    if it not in existing:
+                        existing.append(it)
+                scope["allow"] = [{"module": r} for r in existing]
+                if "allow" in c_doc:
+                    c_doc["allow"] = list(existing)
+                approved_exec_paths = list(
+                    dict.fromkeys(
+                        list(c_doc.get("approved_execution_paths") or ())
+                        + list(gdiff.get("execution_bearing_paths") or ())
+                    )
+                )
+                if approved_exec_paths:
+                    c_doc["approved_execution_paths"] = approved_exec_paths
+                contract_revision = int(c_doc.get("revision", c_doc.get("version", 1))) + 1
+                c_doc["revision"] = contract_revision
+                store.write_control_text(c_rel, _yaml.safe_dump(c_doc, sort_keys=False))
+                applied_allow = list(existing)
+
+            gdiff["status"] = "APPROVED" if approved else "REJECTED"
+            gdiff["resolved_reason"] = reason or ("Approved by human admin RPC" if approved else "Rejected by human admin RPC")
+            gdiff["contract_revision"] = contract_revision
+            store.write_control_text(gdiff_rel, _json.dumps(gdiff, indent=2))
+            store.sync_operator_mirror()
+
+            for state in self._active_runs.values():
+                if state.session_id == session_id:
+                    if getattr(state, "pending_grant_diff", None) and str(state.pending_grant_diff.get("wo_id")) == clean_wo:
+                        state.pending_grant_diff = None
+                    if hasattr(state, "contract_revisions") and contract_revision is not None:
+                        state.contract_revisions[clean_wo] = contract_revision
+
+            self.events.publish(
+                "run.grant_diff_approved" if approved else "run.grant_diff_rejected",
+                session_id,
+                wo_id=clean_wo,
+                approved=approved,
+                contract_revision=contract_revision,
+                reason=gdiff["resolved_reason"],
+            )
+            self._save()
+            return {
+                "wo_id": clean_wo,
+                "approved": approved,
+                "status": gdiff["status"],
+                "contract_revision": contract_revision,
+                "applied_allow": applied_allow,
+                "approved_execution_paths": approved_exec_paths,
+            }
+
     def reject_run(self, session_id: str, reason: str = "") -> dict[str, Any]:
         """Reject an active supervisor run awaiting operator approval."""
         with self._lock:

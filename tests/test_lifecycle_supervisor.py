@@ -461,7 +461,7 @@ def test_supervisor_dependency_resolution(tmp_path: Path) -> None:
 
     op_wo1 = next(op for op in mock_mgr.list_operations() if op["work_order_id"] == "WO-001")
     mock_mgr.complete_operation(op_wo1["operation_id"], "COMPLETED")
-    qa_pass(tmp_path, "WO-001")  # mandatory QA gate
+    qa_pass(tmp_path, "WO-001", state=state)  # mandatory QA gate
 
 
     # Move WO-001 to COMPLETED with authoritative completion record
@@ -566,7 +566,7 @@ def test_supervisor_full_progression_to_complete(tmp_path: Path) -> None:
     (reviews_dir / "gemma_WO-001_verdict.md").write_text("Verdict: APPROVED\n", encoding="utf-8")
 
     # Mandatory QA + approved plan are acceptance prerequisites.
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
     (tmp_path / "PLAN.md").write_text("# Approved Plan\n\nLogin page.\n", encoding="utf-8")
     state.plan_id = "PLAN-001"
 
@@ -592,7 +592,7 @@ def test_supervisor_full_progression_to_complete(tmp_path: Path) -> None:
     res4 = supervisor.advance(state)
     assert res4 == AdvanceResult.WAITING_FOR_OPERATION
     assert state.final_review_operation_id is not None
-    final_pass(tmp_path, "run-001", "PLAN-001", ["WO-001"])
+    final_pass(tmp_path, "run-001", "PLAN-001", ["WO-001"], state=state)
 
     # Advance: FINAL_REVIEW → PRODUCT_READY only with a fresh PASS verdict
     res5 = supervisor.advance(state)
@@ -792,7 +792,7 @@ def test_supervisor_gitops_phase_creates_release_commit(git_repo: Path) -> None:
     )
     (git_repo / "PLAN.md").write_text("# Approved Plan\n\nLogin page.\n", encoding="utf-8")
     state.integration_evidence = {"passed": True}
-    final_pass(git_repo, "run-gitops-commit-01", "PLAN-001", [])
+    final_pass(git_repo, "run-gitops-commit-01", "PLAN-001", [], state=state)
 
     # 1. First advance dispatches GitOps turn
     res1 = supervisor.advance(state)
@@ -963,7 +963,7 @@ def test_s3_advance_checks_real_deliverable_on_disk_before_completion(tmp_path: 
 
     latest_op = mock_mgr.list_operations()[-1]
     mock_mgr.complete_operation(latest_op["operation_id"], status="COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
 
     res2 = supervisor.advance(state)
     assert "WO-001" in state.completed_wo_ids
@@ -1064,7 +1064,7 @@ def test_s6_dispatch_ordering_enforces_scaffolding_before_dependent_workers(tmp_
 
     (tmp_path / "requirements.txt").write_text("flask==3.0.0\n", encoding="utf-8")
     mock_mgr.complete_operation(ops[0]["operation_id"], status="COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
 
     supervisor.advance(state)
     assert "WO-001" in state.completed_wo_ids
@@ -1962,7 +1962,7 @@ def test_supervisor_separates_gitops_and_transitions_executing_to_integration_re
     # Simulate WO-001 completed
     op1 = mock_mgr.start_turn("sess-001", "Execute WO-001", role="backend", agent_id="codex", work_order_id="WO-001")
     mock_mgr.complete_operation(op1["operation_id"], status="COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
 
     # Advance: should complete WO-001 and dispatch WO-002
     res = supervisor.advance(state)
@@ -2293,7 +2293,7 @@ def test_integration_review_blocked_routes_to_bounded_rework(tmp_path: Path) -> 
 
     # Rework turn completes; WO-001 returns to completed; review re-runs fresh
     mock_mgr.complete_operation(rework_ops[0]["operation_id"], "COMPLETED")
-    qa_pass(tmp_path, "WO-001")
+    qa_pass(tmp_path, "WO-001", state=state)
     supervisor.advance(state)  # WO-001 completes again -> INTEGRATION_REVIEW
     assert state.phase == Phase.INTEGRATION_REVIEW
     supervisor.advance(state)  # dispatches the fresh review turn
@@ -3245,7 +3245,7 @@ def test_undeclared_dependency_escalates_to_architecture_and_resumes(tmp_path: P
     )
 
     # 6. Final advance: WO-002 completes and lifecycle advances to INTEGRATION_REVIEW
-    qa_pass(tmp_path, "WO-002")
+    qa_pass(tmp_path, "WO-002", state=state)
     res3 = supervisor.advance(state)
     assert res3 == AdvanceResult.TRANSITIONED
     assert state.phase == Phase.INTEGRATION_REVIEW

@@ -339,6 +339,54 @@ class _ExecutionMixin:
         # the same failing suite can only trip the loop guard again. Route the
         # defect back to the developer who owns the failing deliverable.
         failure_code = str(evidence.get("failure_code")) if evidence else ""
+        sec_events = (
+            list(result.get("security_events") or [])
+            or list((evidence or {}).get("security_events") or [])
+        )
+        is_security_probe = bool(
+            failure_code == "SECURITY_BOUNDARY_PROBE"
+            or result.get("security_boundary_probe")
+            or sec_events
+        )
+        if not is_security_probe:
+            try:
+                from validators.kernel.incidents import get_recent_incidents, should_trip_human_alert
+                recent_incs = get_recent_incidents(ws, limit=5)
+                op_id_cur = str(op.get("operation_id") or "")
+                matching_high = [
+                    inc for inc in recent_incs
+                    if should_trip_human_alert([inc]) and (not op_id_cur or str(inc.get("operation_id") or op_id_cur) == op_id_cur)
+                ]
+                # Check persisted security_events ledger matching this operation or recent high probes
+                if matching_high and "boundary" in err_msg.lower():
+                    is_security_probe = True
+                    sec_events = matching_high
+            except Exception:
+                pass
+        if is_security_probe:
+            events = getattr(self, "events", getattr(getattr(self, "manager", None), "events", None))
+            if events is not None:
+                events.publish(
+                    "security.boundary_probe",
+                    state.session_id,
+                    run_id=state.run_id,
+                    work_order_id=wo_id,
+                    operation_id=op.get("operation_id"),
+                    reason=err_msg,
+                    incidents=sec_events,
+                )
+            state.worker_blockers[wo_id] = {
+                "failure_code": "SECURITY_BOUNDARY_PROBE",
+                "work_order_id": wo_id,
+                "operation_id": op.get("operation_id"),
+                "canonical_message": err_msg or "High-severity security boundary probe triggered WAITING_FOR_HUMAN",
+                "security_events": sec_events,
+            }
+            state.error = f"Security boundary probe detected on {wo_id}: {err_msg}"
+            state.exit_code = 3
+            self._transition(state, Phase.WAITING_FOR_HUMAN)
+            return AdvanceResult.WAITING_FOR_HUMAN
+
         if (
             self._agent_for_wo(wo_id, ws) == "gemma"
             and failure_code not in GOVERNANCE_FAILURE_CODES
@@ -2117,6 +2165,9 @@ class _ExecutionMixin:
                     assigned = data.get("assigned_agents", [])
                     if isinstance(assigned, list) and assigned:
                         return str(assigned[0]).lower().strip()
+                    assigned_to = str(data.get("assigned_to") or "").lower().strip()
+                    if assigned_to:
+                        return assigned_to
             except Exception:
                 pass
         return "codex"
@@ -2740,17 +2791,26 @@ class _ExecutionMixin:
     @staticmethod
     def _build_focused_repair_prompt(tx: dict[str, Any], attempt: int, agent: str) -> str:
         """Build a short, tightly scoped repair prompt from a frozen repair transaction."""
+        from validators.kernel.prompt_framing import frame_untrusted_payload
+
         allowed = ", ".join(tx.get("allowed_files") or ()) or "assigned deliverables only"
         cmd = tx.get("failing_command")
         cmd_txt = f"{cmd} (exit={tx.get('exit_code')})" if cmd else "(see failing output)"
+        framed_evidence = frame_untrusted_payload(
+            "REPAIR_EVIDENCE",
+            (
+                f"Failing criterion: {tx.get('single_failing_criterion')}\n"
+                f"Failing command: {cmd_txt}\n"
+                f"Failing output: {tx.get('failing_output') or '(none)'}\n"
+                f"Expected proof: {tx.get('expected_proof')}"
+            ),
+            max_chars=4000,
+        )
         return (
             f"Rework work order {tx['wo_id']} after mandatory QA review "
             f"(focused attempt {attempt}, key={tx['idempotency_key']}):\n"
-            f"- Failing criterion: {tx.get('single_failing_criterion')}\n"
-            f"- Failing command: {cmd_txt}\n"
-            f"- Failing output: {tx.get('failing_output') or '(none)'}\n"
+            f"{framed_evidence}\n"
             f"- Allowed files ONLY: {allowed}\n"
-            f"- Expected proof: {tx.get('expected_proof')}\n"
             "Modify only the allowed files listed above, or finish with `no_change_reason` if already fixed externally."
         )
 
@@ -2968,7 +3028,9 @@ class _ExecutionMixin:
             # Re-evaluate: a terminal review must have produced a verdict.
             decision = review_gate.evaluate_qa_gate(ws, wo_id)
             if decision.passed:
+                state.completed_qa_operations[wo_id] = str(op_id)
                 return None
+            state.completed_qa_operations.pop(wo_id, None)
             if decision.verdict is None:
                 # Separate QA provider/operation failures from missing verdicts.
                 op_st = str((ongoing or {}).get("status") or "").upper()

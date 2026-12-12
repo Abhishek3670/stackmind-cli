@@ -196,6 +196,8 @@ class RunState:
     qa_rework_targets: dict[str, list[str]] = field(default_factory=dict)
     # Mandatory QA review gate: work order ID → in-flight QA review operation ID.
     qa_review_operations: dict[str, str] = field(default_factory=dict)
+    # Completed passing QA review operation IDs (retained across GITOPS/release gate checks).
+    completed_qa_operations: dict[str, str] = field(default_factory=dict)
     qa_review_attempts: dict[str, int] = field(default_factory=dict)
     max_qa_review_attempts: int = 2
     # Architect final acceptance gate (runs against the approved plan).
@@ -394,6 +396,7 @@ class RunState:
             "integration_rework_rounds": self.integration_rework_rounds,
             "qa_rework_targets": dict(self.qa_rework_targets),
             "qa_review_operations": dict(self.qa_review_operations),
+            "completed_qa_operations": dict(self.completed_qa_operations),
             "qa_review_attempts": dict(self.qa_review_attempts),
             "max_qa_review_attempts": self.max_qa_review_attempts,
             "final_review_operation_id": self.final_review_operation_id,
@@ -536,6 +539,7 @@ class RunState:
             integration_rework_rounds=int(data.get("integration_rework_rounds", 0)),
             qa_rework_targets=dict(data.get("qa_rework_targets", {}) or {}),
             qa_review_operations=dict(data.get("qa_review_operations", {}) or {}),
+            completed_qa_operations=dict(data.get("completed_qa_operations", {}) or {}),
             qa_review_attempts=dict(data.get("qa_review_attempts", {}) or {}),
             max_qa_review_attempts=int(data.get("max_qa_review_attempts", 2)),
             final_review_operation_id=data.get("final_review_operation_id"),

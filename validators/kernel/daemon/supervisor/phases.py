@@ -1329,7 +1329,9 @@ class _PhasesMixin:
             if wo_id not in state.completed_wo_ids:
                 state.completed_wo_ids.append(wo_id)
                 self._mark_wo_status_on_disk(ws, wo_id, "COMPLETED")
-            state.qa_review_operations.pop(wo_id, None)
+            popped_qa_op = state.qa_review_operations.pop(wo_id, None)
+            if popped_qa_op:
+                state.completed_qa_operations[wo_id] = str(popped_qa_op)
             state.worker_blockers.pop(wo_id, None)
 
         # Check for fatal failures among worker WOs

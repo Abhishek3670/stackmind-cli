@@ -732,7 +732,10 @@ class _ExecutionMixin:
                                 elif op_val in ('submit_verdict', 'request_changes', 'approve_work_order'):
                                     clean_id = os.path.basename(getattr(rec.request, 'target', '')).replace('.md', '').strip()
                                     if clean_id:
-                                        recip = "claude" if rec.result in ("APPROVED", "PASS") else "codex"
+                                        if rec.result in ("APPROVED", "PASS"):
+                                            recip = "claude"
+                                        else:
+                                            recip = tool_runtime.gateway._resolve_wo_assignee(clean_id) if hasattr(tool_runtime, "gateway") else "codex"
                                         tool_written.add(f".sync/inbox/{recip}/verdict_{clean_id}.md")
                         if hasattr(tool_runtime, "gateway") and hasattr(tool_runtime.gateway, "written_files"):
                             tool_written.update(Path(p).as_posix().lstrip('/') for p in tool_runtime.gateway.written_files)

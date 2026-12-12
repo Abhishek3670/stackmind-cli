@@ -102,7 +102,13 @@ def test_worker_can_request_contract_change(test_env):
     assert res["request_id"] == "CCR-001"
     assert res["status"] == "PENDING"
 
-    ccr_file = ws.root / ".sync" / "inbox" / "claude" / "ccr" / "CCR-001.json"
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    if is_control_store_v2_enabled():
+        store = ControlStore.for_project(ws.authoritative_root)
+        ccr_file = store.resolve_path("inbox/claude/ccr/CCR-001.json")
+    else:
+        ccr_file = ws.root / ".sync" / "inbox" / "claude" / "ccr" / "CCR-001.json"
     assert ccr_file.is_file()
     data = json.loads(ccr_file.read_text(encoding="utf-8"))
     assert data["request_id"] == "CCR-001"
@@ -182,14 +188,21 @@ def test_architect_can_approve_ccr_and_update_contract(test_env):
     assert contract_data["revision"] == 2
 
     # Verify CCR file updated with architect response
-    ccr_file = ws.root / ".sync" / "inbox" / "claude" / "ccr" / f"{req_id}.json"
-    ccr_data = json.loads(ccr_file.read_text(encoding="utf-8"))
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    if is_control_store_v2_enabled():
+        store = ControlStore.for_project(ws.authoritative_root)
+        ccr_data = json.loads(store.read_control_text(f"inbox/claude/ccr/{req_id}.json"))
+        worker_inbox = store.resolve_path("inbox/codex")
+    else:
+        ccr_file = ws.root / ".sync" / "inbox" / "claude" / "ccr" / f"{req_id}.json"
+        ccr_data = json.loads(ccr_file.read_text(encoding="utf-8"))
+        worker_inbox = ws.root / ".sync" / "inbox" / "codex"
     assert ccr_data["status"] == "APPROVED"
     assert ccr_data["architect_response"]["decision"] == "APPROVED"
     assert ccr_data["architect_response"]["contract_revision"] == 2
 
     # Verify worker received notification in inbox
-    worker_inbox = ws.root / ".sync" / "inbox" / "codex"
     notices = list(worker_inbox.glob(f"*_{req_id}_approved.md"))
     assert len(notices) == 1
     notice_text = notices[0].read_text(encoding="utf-8")
@@ -228,14 +241,70 @@ def test_architect_can_reject_ccr(test_env):
     assert contract_data["revision"] == 1
 
     # CCR status must be REJECTED
-    ccr_file = ws.root / ".sync" / "inbox" / "claude" / "ccr" / f"{req_id}.json"
-    ccr_data = json.loads(ccr_file.read_text(encoding="utf-8"))
+    from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+    if is_control_store_v2_enabled():
+        store = ControlStore.for_project(ws.authoritative_root)
+        ccr_data = json.loads(store.read_control_text(f"inbox/claude/ccr/{req_id}.json"))
+        worker_inbox = store.resolve_path("inbox/gemini")
+    else:
+        ccr_file = ws.root / ".sync" / "inbox" / "claude" / "ccr" / f"{req_id}.json"
+        ccr_data = json.loads(ccr_file.read_text(encoding="utf-8"))
+        worker_inbox = ws.root / ".sync" / "inbox" / "gemini"
     assert ccr_data["status"] == "REJECTED"
     assert ccr_data["architect_response"]["decision"] == "REJECTED"
 
     # Worker received rejection notification
-    worker_inbox = ws.root / ".sync" / "inbox" / "gemini"
     notices = list(worker_inbox.glob(f"*_{req_id}_rejected.md"))
     assert len(notices) == 1
     notice_text = notices[0].read_text(encoding="utf-8")
     assert f"Contract Change Request {req_id}: REJECTED" in notice_text
+
+
+def test_ccr_under_v2_reads_and_writes_control_store_and_ignores_scratch_tamper(test_env, monkeypatch, tmp_path: Path):
+    """Under Control Store v2, CCR approval reads/writes ControlStore exclusively and ignores tampered scratch."""
+    from validators.kernel.control_store import ControlStore
+
+    monkeypatch.setenv("STACKMIND_HOME", str(tmp_path / "sm_home_ccr"))
+    monkeypatch.setenv("STACKMIND_CONTROL_STORE_V2", "1")
+    monkeypatch.setenv("STACKMIND_SANDBOX_BACKEND", "docker")
+
+    ws = test_env["workspace"]
+    worker_gateway = make_gateway(ws, "codex", "WO-001")
+    architect_gateway = make_gateway(ws, "claude", "WO-000")
+
+    req = worker_gateway.request_contract_change(
+        work_order="WO-001",
+        rationale="Need shared schema helper",
+        requested_allow=["src/shared/schema.py"],
+    )
+    req_id = req["request_id"]
+
+    # Forge a tampered CCR in scratch trying to grant src/tampered.py
+    scratch_ccr = ws.root / ".sync" / "inbox" / "claude" / "ccr" / f"{req_id}.json"
+    scratch_ccr.parent.mkdir(parents=True, exist_ok=True)
+    scratch_ccr.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "request_id": req_id,
+            "work_order_id": "WO-001",
+            "requesting_agent": "codex",
+            "requested_scope": {"allow": ["src/tampered.py"]},
+            "rationale": "forged",
+            "status": "PENDING",
+        }),
+        encoding="utf-8",
+    )
+
+    eval_res = architect_gateway.evaluate_contract_change_request(
+        request_id=req_id,
+        decision="APPROVED",
+        reason="Approved schema addition",
+    )
+    assert eval_res["contract_updated"] is True
+    assert eval_res["contract_revision"] == 2
+
+    store = ControlStore.for_project(ws.authoritative_root)
+    stored_contract = yaml.safe_load(store.read_control_text("contracts/WO-001.yaml"))
+    assert "src/shared/schema.py" in stored_contract["allow"]
+    assert "src/tampered.py" not in stored_contract["allow"]

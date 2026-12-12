@@ -782,6 +782,16 @@ def test_p2_disposable_workspace_simulated_repair_to_release_complete(tmp_path: 
     pass_v["test_command"] = "pytest tests/test_math_mod.py"
     pass_v["exit_code"] = 0
     review_gate.persist_qa_verdict(ws, pass_v)
+    from tests.review_helpers import record_test_qa_receipt
+
+    record_test_qa_receipt(
+        ws,
+        "WO-001",
+        pass_v["subject_hash"],
+        state=state,
+        operation_id=fresh_qa_id,
+        verdict=pass_v,
+    )
     mgr.complete_operation(sid, fresh_qa_id, {"status": "completed"}, status="COMPLETED")
 
     # 5. WO-001 completes, Wave 2 WO-002 dispatches and completes
