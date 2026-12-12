@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -142,6 +143,9 @@ def _report_summary(
         )
         for nid in summary.unexpected:
             print(f"  UNEXPECTED: {nid}", file=sys.stderr)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            for nid in summary.unexpected[:8]:
+                print(f"::error title=Unexpected pytest failure::{nid}", file=sys.stderr)
         return 1
 
     # Exit codes other than 0 (all pass) and 1 (tests failed) indicate interrupted/usage/internal error.
@@ -160,6 +164,9 @@ def _report_summary(
         )
         for nid in summary.stale:
             print(f"  STALE: {nid}", file=sys.stderr)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            for nid in summary.stale[:8]:
+                print(f"::error title=Stale quarantine entry::{nid}", file=sys.stderr)
         return 1
 
     if summary.stale:
