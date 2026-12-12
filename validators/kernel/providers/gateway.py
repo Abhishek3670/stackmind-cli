@@ -1162,6 +1162,103 @@ STANDARD_KERNEL_TOOLS: tuple[ToolDefinition, ...] = (
         },
     ),
     ToolDefinition(
+        name="author_playbook",
+        description=(
+            "Lead Architect governed tool: author or update the living playbook markdown documents "
+            "(ARCHITECTURE.md, DESIGN.md, PLAN.md) directly in the authoritative Control Store and operator mirror."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "plan_md": {"type": "string", "description": "Full Markdown content for PLAN.md."},
+                "architecture_md": {"type": "string", "description": "Full Markdown content for ARCHITECTURE.md."},
+                "design_md": {"type": "string", "description": "Full Markdown content for DESIGN.md."},
+                "files": {
+                    "type": "array",
+                    "description": "Optional list of {path, content} playbook entries (e.g. '.sync/playbook/PLAN.md').",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+        },
+    ),
+    ToolDefinition(
+        name="author_work_order_batch",
+        description=(
+            "Lead Architect governed tool: validate and persist a batch of work orders (and default/provided contracts) "
+            "directly to the authoritative Control Store and operator mirror without modifying scratch .sync/."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "orders": {
+                    "type": "array",
+                    "description": "List of work-order objects conforming to schemas/work-order.schema.json (each with 'id', 'title', 'assigned_to'/'assigned_agents', 'deliverable', etc.).",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["orders"],
+        },
+    ),
+    ToolDefinition(
+        name="amend_work_order",
+        description=(
+            "Lead Architect governed tool: amend an active work order (and request contract adjustments subject to capability ceilings) "
+            "directly in the authoritative Control Store."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "wo_id": {"type": "string", "description": "Active work-order ID (e.g. 'WO-001')."},
+                "updates": {"type": "object", "description": "Fields to update on the work order."},
+                "reason": {"type": "string", "description": "Explicit rationale for the amendment."},
+            },
+            "required": ["wo_id", "updates", "reason"],
+        },
+    ),
+    ToolDefinition(
+        name="post_inbox_note",
+        description=(
+            "Governed agent communication tool: send a size-capped inbox note to another agent with kernel-stamped authenticated sender."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "recipient": {"type": "string", "description": "Target agent ID (e.g. 'claude', 'codex', 'gemini', 'gemma', 'local-llm')."},
+                "filename": {"type": "string", "description": "Plain filename inside the recipient inbox (e.g. 'WO-001-note.md')."},
+                "content": {"type": "string", "description": "Markdown/text note body (<= 32 KiB)."},
+            },
+            "required": ["recipient", "filename", "content"],
+        },
+    ),
+    ToolDefinition(
+        name="acknowledge_inbox_item",
+        description=(
+            "Kernel-owned inbox acknowledgement tool: archive a processed message in your own inbox and emit a verifiable kernel receipt."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "item_name": {"type": "string", "description": "Filename inside your own inbox directory."},
+                "outcome": {"type": "string", "description": "Summary of action taken."},
+                "notes": {"type": "string", "description": "Optional notes."},
+                "reason_code": {
+                    "type": "string",
+                    "enum": ["ack", "resolved", "deferred", "not_applicable"],
+                    "default": "ack",
+                },
+                "artifact_path": {"type": "string", "description": "Linked workspace artifact path (required when reason_code != 'ack')."},
+            },
+            "required": ["item_name", "outcome"],
+        },
+    ),
+    ToolDefinition(
         name="web_search",
         description="Perform a web search for documentation, media assets, and API references. Use media_type='images' to search for image assets.",
         parameters={
@@ -1428,6 +1525,7 @@ PLANNING_CORE_TOOL_NAMES = (
     "query_graph",
     "list_directory",
     "read_file",
+    "author_playbook",
     "write_file",
     "make_directory",
     "batch_write_files",
@@ -1439,16 +1537,24 @@ PLANNING_CORE_TOOL_NAMES = (
 )
 AUTHORING_CORE_TOOL_NAMES = (
     "read_file",
+    "author_playbook",
+    "author_work_order_batch",
+    "amend_work_order",
     "write_file",
     "make_directory",
     "batch_write_files",
     "delegate_task",
+    "post_inbox_note",
+    "acknowledge_inbox_item",
     "list_directory",
     "git_diff",
     "git_changed_files",
 )
 ARCHITECTURE_INVESTIGATION_TOOL_NAMES = (
     "read_file",
+    "author_playbook",
+    "author_work_order_batch",
+    "amend_work_order",
     "write_file",
     "make_directory",
     "batch_write_files",
@@ -1471,6 +1577,8 @@ ARCHITECTURE_INVESTIGATION_TOOL_NAMES = (
     "update_work_order",
     "reopen_work_order",
     "revalidate_work_order",
+    "post_inbox_note",
+    "acknowledge_inbox_item",
 )
 ARCHITECTURE_ADHOC_TOOL_NAMES = (
     "read_file",
@@ -1489,6 +1597,7 @@ ARCHITECTURE_ADHOC_TOOL_NAMES = (
     "git_diff",
     "trigger_goal",
     "delegate_task",
+    "amend_work_order",
     "update_work_order",
     "reopen_work_order",
     "revalidate_work_order",
@@ -1516,6 +1625,8 @@ WORKER_CODE_CORE_TOOL_NAMES = (
     "git_diff",
     "git_changed_files",
     "run_command",
+    "post_inbox_note",
+    "acknowledge_inbox_item",
 )
 WORKER_QA_CORE_TOOL_NAMES = (
     "read_file",
@@ -1531,6 +1642,8 @@ WORKER_QA_CORE_TOOL_NAMES = (
     "run_lint",
     "run_security_scan",
     "verify_deliverable",
+    "post_inbox_note",
+    "acknowledge_inbox_item",
 )
 QA_REVIEW_CORE_TOOL_NAMES = (
     # Independent QA review is read-only except for the canonical verdict
@@ -1557,6 +1670,8 @@ WORKER_GITOPS_CORE_TOOL_NAMES = (
     "git_status",
     "git_diff",
     "git_log",
+    "post_inbox_note",
+    "acknowledge_inbox_item",
 )
 
 

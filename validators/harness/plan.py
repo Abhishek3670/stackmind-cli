@@ -885,6 +885,7 @@ def extract_plan_from_text(raw_text: str, default_title: str = "System Architect
 
 def resolve_playbook_file(workspace: Path | str, filename: str) -> Path:
     """Resolve a playbook artifact file with canonical precedence:
+    0. Authoritative ControlStore playbook/<filename> (when Control Store v2 is active and populated)
     1. <workspace>/.sync/playbook/<filename>
     2. <workspace>/<filename>
     3. <workspace>/.sync/<filename>
@@ -892,6 +893,15 @@ def resolve_playbook_file(workspace: Path | str, filename: str) -> Path:
     """
     ws = Path(workspace).resolve()
     clean_name = Path(filename).name
+    try:
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+        if is_control_store_v2_enabled():
+            ctrl_p = ControlStore.for_project(ws).resolve_path(f"playbook/{clean_name}")
+            if ctrl_p.is_file() and not ctrl_p.is_symlink():
+                return ctrl_p
+    except Exception:
+        pass
     primary = ws / ".sync" / "playbook" / clean_name
     if primary.is_file():
         return primary

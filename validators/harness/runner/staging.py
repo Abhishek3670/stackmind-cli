@@ -148,6 +148,7 @@ class _StagingMixin:
                 sync_tamper_errors = validate_worker_scratch_diffs(
                     source_root,
                     baseline_root=self.project_path,
+                    baseline_hashes=stage_inputs.get('sync_baseline_hashes'),
                 )
                 if sync_tamper_errors:
                     return sync_tamper_errors
@@ -562,13 +563,39 @@ class _StagingMixin:
     validate_worker_scratch_diffs = staticmethod(lambda *a, **k: validate_worker_scratch_diffs(*a, **k))
 
 
+def capture_sync_hashes(root: Path | str) -> dict[str, str]:
+    """Capture SHA-256 digests for all regular files under ``<root>/.sync/``."""
+    import hashlib
+    import os
+
+    root_p = Path(root)
+    sync_dir = root_p / ".sync"
+    hashes: dict[str, str] = {}
+    if not sync_dir.is_dir() or sync_dir.is_symlink():
+        return hashes
+    for cur_root, _dirs, files in os.walk(sync_dir, followlinks=False):
+        cur_p = Path(cur_root)
+        for fname in files:
+            fpath = cur_p / fname
+            if fpath.is_symlink():
+                continue
+            rel_posix = fpath.relative_to(root_p).as_posix()
+            try:
+                hashes[rel_posix] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            except OSError:
+                hashes[rel_posix] = ""
+    return hashes
+
+
 def validate_worker_scratch_diffs(
     scratch_root: Path | str,
     *,
     changed_paths: list[str] | tuple[str, ...] | None = None,
     baseline_root: Path | str | None = None,
+    baseline_hashes: dict[str, str] | None = None,
 ) -> list[str]:
     """Reject worker scratch modifications targeting .sync/** control artifacts under Control Store v2."""
+    import hashlib
     import os
     from validators.kernel.control_store import is_control_store_v2_enabled
 
@@ -595,11 +622,26 @@ def validate_worker_scratch_diffs(
                 for fname in files:
                     src_file = root_p / fname
                     rel_posix = src_file.relative_to(scratch_p).as_posix()
+                    if src_file.is_symlink():
+                        candidates.append(rel_posix)
+                        continue
+                    if baseline_hashes is not None:
+                        expected_sha = baseline_hashes.get(rel_posix)
+                        if expected_sha is None:
+                            candidates.append(rel_posix)
+                            continue
+                        try:
+                            actual_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
+                            if actual_sha != expected_sha:
+                                candidates.append(rel_posix)
+                        except OSError:
+                            candidates.append(rel_posix)
+                        continue
                     if baseline_p is None:
                         candidates.append(rel_posix)
                         continue
                     base_file = baseline_p / rel_posix
-                    if src_file.is_symlink() or not base_file.is_file() or base_file.is_symlink():
+                    if not base_file.is_file() or base_file.is_symlink():
                         candidates.append(rel_posix)
                         continue
                     try:

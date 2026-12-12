@@ -612,3 +612,123 @@ def test_preexisting_migrated_read_items_do_not_block_shutdown_unless_modified(t
     new_item = sync_path / "inbox" / "claude" / "_read" / "post-v2-sneaky.md"
     new_item.write_text("Sneaky dismiss", encoding="utf-8")
     assert shutdown(project, "claude", force=False) is False
+
+
+def test_architect_planning_authoring_and_qa_verdict_keep_scratch_sync_clean_under_v2(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Real planning/authoring/delegation/QA verdict writes persist to ControlStore+mirror with clean scratch/.sync."""
+    from validators.harness.runner.staging import capture_sync_hashes, validate_worker_scratch_diffs
+    from validators.kernel.identity import get_role_policy
+    from validators.kernel.providers.gateway import get_curated_tools_for_phase
+
+    monkeypatch.setenv("STACKMIND_HOME", str(tmp_path / "sm_home"))
+    monkeypatch.setenv("STACKMIND_CONTROL_STORE_V2", "1")
+    monkeypatch.setenv("STACKMIND_SANDBOX_BACKEND", "docker")
+
+    project = _seed_project(tmp_path)
+    # 1. Governed tools must actually be exposed in curated tool palettes
+    plan_tools = {t.name for t in get_curated_tools_for_phase("claude", phase="planning")}
+    auth_tools = {t.name for t in get_curated_tools_for_phase("claude", phase="authoring")}
+    assert "author_playbook" in plan_tools
+    assert {"author_playbook", "author_work_order_batch", "amend_work_order", "post_inbox_note", "acknowledge_inbox_item"} <= auth_tools
+    codex_tools = {t.name for t in get_curated_tools_for_phase("codex", phase="executing")}
+    assert {"post_inbox_note", "acknowledge_inbox_item"} <= codex_tools
+    assert not ({"author_playbook", "author_work_order_batch", "amend_work_order"} & codex_tools)
+
+    # 2. Architect writes PLAN.md (both via write_file and author_playbook) & WOs/contracts + delegate_task
+    ws_arch = ScratchWorkspace.create(project, "arch-live-v2")
+    arch_sync_hashes = capture_sync_hashes(ws_arch.root)
+    arch_contract = ContractNormalizer.normalize({
+        "agent": "claude",
+        "wo": "WO-000",
+        "scope": {"allow": ["workspace/**"], "write": "read-write"},
+        "budget": {"max_files_touched": 20},
+    })
+    arch_gw = ToolGateway(
+        ws_arch,
+        RuntimeBoundary(OperationJournal()),
+        arch_contract,
+        get_role_policy("claude"),
+        "sess-arch-v2",
+        "att-arch-v2",
+        "claude",
+        "test-provider",
+    )
+    arch_gw.write_file(
+        ".sync/playbook/PLAN.md",
+        "# Project Plan: Envlint\n\n## Current Architecture\nModular CLI.\n\n## Milestones & Roadmap\n- [ ] Milestone 1: Parser (Agent: codex)\n",
+    )
+    arch_gw.author_playbook(architecture_md="# Architecture\nClean\n")
+    batch = arch_gw.author_work_order_batch([{
+        "id": "WO-015",
+        "title": "Implement env parser",
+        "assigned_to": "codex",
+        "deliverable": {"type": "code", "path": "src/envlint/parser.py"},
+    }])
+    assert batch["authored"] == ["WO-015"]
+    del_res = arch_gw.delegate_task("codex", "Implement formatter module", ["src/envlint/fmt.py"])
+    assert del_res["work_order_id"]
+
+    # Scratch .sync must only reflect kernel-authorized Architect writes -> validate_worker_scratch_diffs passes!
+    effective_arch_hashes = {**arch_sync_hashes, **getattr(arch_gw, "_authorized_sync_hashes", {})}
+    assert validate_worker_scratch_diffs(ws_arch.root, baseline_root=project, baseline_hashes=effective_arch_hashes) == []
+    # Tampering directly on disk outside ToolGateway must still be caught!
+    tamper_p = ws_arch.root / ".sync" / "contracts" / "WO-FORGED.yaml"
+    tamper_p.parent.mkdir(parents=True, exist_ok=True)
+    tamper_p.write_text("wo: WO-FORGED\n", encoding="utf-8")
+    assert validate_worker_scratch_diffs(ws_arch.root, baseline_root=project, baseline_hashes=effective_arch_hashes)
+
+    # ControlStore & mirror both have the authored governance artifacts
+    store = ControlStore.for_project(project)
+    assert "Envlint" in store.read_control_text("playbook/PLAN.md")
+    assert (project / ".sync" / "playbook" / "ARCHITECTURE.md").is_file()
+    assert store.resolve_path("contracts/WO-015.yaml").is_file()
+    assert store.resolve_path(f"work-orders/ACTIVE/{del_res['work_order_id']}.yaml").is_file()
+    assert "Envlint" in arch_gw.read_file(".sync/playbook/PLAN.md")
+
+    # 3. Worker (codex) must NOT be able to overwrite .sync/contracts or .sync/playbook
+    ws_worker = ScratchWorkspace.create(project, "worker-v2")
+    worker_gw = ToolGateway(
+        ws_worker,
+        RuntimeBoundary(OperationJournal()),
+        arch_contract,
+        get_role_policy("codex"),
+        "sess-arch-v2",
+        "att-codex-v2",
+        "codex",
+        "test-provider",
+    )
+    with pytest.raises(PermissionError):
+        worker_gw.author_playbook(plan_md="# Hijacked\n")
+    with pytest.raises(PermissionError):
+        worker_gw.write_file(".sync/contracts/WO-015.yaml", "agent: codex\n")
+
+    # 4. QA submit_qa_verdict under v2 updates ControlStore + mirror without dirtying scratch/.sync/
+    (project / "src" / "envlint").mkdir(parents=True, exist_ok=True)
+    (project / "src" / "envlint" / "parser.py").write_text("def parse():\n    return {}\n", encoding="utf-8")
+    ws_qa = ScratchWorkspace.create(project, "qa-live-v2")
+    qa_sync_hashes = capture_sync_hashes(ws_qa.root)
+    qa_contract = ContractNormalizer.normalize({
+        "agent": "gemma",
+        "wo": "WO-015",
+        "scope": {"allow": ["workspace/**", ".sync/reviews/**"], "write": "read-write"},
+        "budget": {"max_files_touched": 5},
+    })
+    qa_gw = ToolGateway(
+        ws_qa,
+        RuntimeBoundary(OperationJournal()),
+        qa_contract,
+        get_role_policy("gemma"),
+        "sess-arch-v2",
+        "att-qa-v2",
+        "gemma",
+        "test-provider",
+        operation_id="op-qa-v2-015",
+    )
+    qa_gw.is_qa_review = True
+    verdict_res = qa_gw.submit_qa_verdict("WO-015", "FAIL", summary="Missing unit tests")
+    assert verdict_res["verdict"] == "FAIL"
+    assert validate_worker_scratch_diffs(ws_qa.root, baseline_root=project, baseline_hashes=qa_sync_hashes) == []
+    assert store.resolve_path("verdicts/qa_review_WO-015.json").is_file()
+    assert (project / ".sync" / "reviews" / "qa" / "WO-015.json").is_file()

@@ -302,6 +302,10 @@ class ToolGateway:
         path = self.workspace.path_for(target)
         if not path.is_file():
             norm_target = target.replace("\\", "/").strip().lstrip("/")
+            ctrl_text = self._read_v2_control_mirror(norm_target)
+            if ctrl_text is not None:
+                self.boundary.journal.complete(record.request.operation_id, "read")
+                return _slice_content(ctrl_text)
             if norm_target.startswith(("schemas/", "work-orders/", "contracts/", "playbook/")):
                 sync_p = self.workspace.path_for(f".sync/{norm_target}")
                 if sync_p.is_file():
@@ -361,6 +365,160 @@ class ToolGateway:
         value = path.read_text(encoding="utf-8")
         self.boundary.journal.complete(record.request.operation_id, "read")
         return _slice_content(value)
+
+    def _v2_control_store(self):
+        """Return ControlStore for authoritative_root when Control Store v2 is active."""
+        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+        if not is_control_store_v2_enabled():
+            return None
+        auth_root = getattr(self.workspace, "authoritative_root", None) or self.workspace.root
+        return ControlStore.for_project(auth_root)
+
+    @staticmethod
+    def _architect_governed_sync_rel(normalized_target: str) -> str | None:
+        """Return ControlStore-relative path when target is an Architect-governed .sync artifact."""
+        if not normalized_target.startswith(".sync/"):
+            return None
+        rel = normalized_target[len(".sync/"):]
+        if rel == "work-orders/INDEX.yaml" or rel.startswith((
+            "playbook/",
+            "work-orders/ACTIVE/",
+            "contracts/",
+            "decisions/",
+        )):
+            return rel
+        return None
+
+    def _read_v2_control_mirror(self, norm_target: str) -> str | None:
+        """Read non-secret governance artifacts from ControlStore when scratch lacks them under v2."""
+        store = self._v2_control_store()
+        if store is None:
+            return None
+        candidate = norm_target
+        if candidate.startswith(("work-orders/", "contracts/", "playbook/", "decisions/")):
+            candidate = f".sync/{candidate}"
+        elif candidate.lower() in ("plan.md", "architecture.md", "design.md"):
+            fname = "PLAN.md" if candidate.lower() == "plan.md" else (
+                "ARCHITECTURE.md" if candidate.lower() == "architecture.md" else "DESIGN.md"
+            )
+            candidate = f".sync/playbook/{fname}"
+        if not candidate.startswith(".sync/"):
+            return None
+        rel = candidate[len(".sync/"):]
+        actor = str(self.actor_id or "").lower().strip()
+        allowed_prefixes = ("playbook/", "work-orders/", "contracts/", "decisions/", "reviews/qa/", f"inbox/{actor}/")
+        if not rel.startswith(allowed_prefixes):
+            return None
+        try:
+            resolved = store.resolve_path(rel)
+            if resolved.is_file() and not resolved.is_symlink():
+                return store.read_control_text(rel)
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _validate_and_repair_plan_markdown(content: str) -> str:
+        """Reject empty/conversational PLAN.md text and normalize valid plan structure."""
+        if not content or not content.strip():
+            raise PermissionError("Cannot write empty content to PLAN.md. A valid Project Plan with Architecture and Milestones is required.")
+        import re
+        content_lower = content.lower().strip()
+        has_chat_greetings = any(
+            g in content_lower
+            for g in (
+                "hey!", "hey there", "hello!", "good to meet you",
+                "what's on your mind", "what would you like to build",
+                "i'd love to hear", "before we dive into anything",
+            )
+        )
+        has_milestone_checklist = bool(re.search(r"-\s*\[[ xX]\]\s+milestone", content, re.IGNORECASE))
+        has_plan_title = bool(re.search(r"^#\s+.*plan", content, re.IGNORECASE | re.MULTILINE))
+        if has_chat_greetings and not has_milestone_checklist and not has_plan_title:
+            raise PermissionError(
+                "Cannot write conversational greeting text to PLAN.md. "
+                "PLAN.md must be a technical roadmap authored with '# Project Plan: <Name>', "
+                "'## Current Architecture', and '## Milestones & Roadmap' (- [ ] Milestone 1: ... (Agent: <role>))."
+            )
+        from validators.harness.plan import repair_plan_structure, validate_plan_structure
+        repaired = repair_plan_structure(content)
+        valid, _ = validate_plan_structure(repaired)
+        return repaired if valid else content
+
+    def _validate_governed_artifact_write(self, target: str, normalized_target: str, content: str) -> str:
+        """Apply PLAN.md + AuthoringGate checks for governed .sync targets."""
+        if normalized_target == "PLAN.md" or normalized_target.endswith("/PLAN.md"):
+            content = self._validate_and_repair_plan_markdown(content)
+        if normalized_target.startswith(".sync/contracts/") or normalized_target.startswith(".sync/work-orders/"):
+            from validators.harness.authoring_gate import AuthoringGate
+            gate = getattr(self, "_authoring_gate", None)
+            authoritative_root = getattr(self.workspace, "authoritative_root", None)
+            if gate is None:
+                gate = AuthoringGate(project_root=authoritative_root)
+                self._authoring_gate = gate
+            auth_ok, reason = gate.validate_author_role(self.actor_id, normalized_target)
+            if not auth_ok and reason:
+                raise PermissionError(reason)
+            decision = gate.validate_artifact_content(
+                normalized_target, content, agent=self.actor_id, project_root=authoritative_root
+            )
+            if not decision.passed:
+                raise PermissionError(f"Authoring validation failed for {target}: {'; '.join(decision.errors)}")
+            if decision.normalized_content is not None:
+                content = decision.normalized_content
+        return content
+
+    def author_playbook(
+        self,
+        plan_md: str | None = None,
+        architecture_md: str | None = None,
+        design_md: str | None = None,
+        files: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Governed Lead Architect tool to author playbook docs directly in ControlStore (+ mirror)."""
+        from validators.kernel.identity import is_architect_role
+
+        if not is_architect_role(self.actor_id):
+            raise PermissionError(f"Only the Lead Architect may call author_playbook (got {self.actor_id!r})")
+        record = self._authorize(OperationType.WRITE_FILE, "workspace/.sync/playbook")
+        if not record.authorized:
+            raise PermissionError(record.reason)
+
+        docs: list[tuple[str, str]] = []
+        if architecture_md is not None:
+            docs.append(("ARCHITECTURE.md", str(architecture_md)))
+        if design_md is not None:
+            docs.append(("DESIGN.md", str(design_md)))
+        if plan_md is not None:
+            docs.append(("PLAN.md", str(plan_md)))
+        if files:
+            for entry in files:
+                if not isinstance(entry, dict) or "path" not in entry or "content" not in entry:
+                    raise ValueError("author_playbook 'files' entries require 'path' and 'content'")
+                fname = os.path.basename(str(entry["path"]).replace("\\", "/").strip())
+                if fname not in ("ARCHITECTURE.md", "DESIGN.md", "PLAN.md"):
+                    raise ValueError(f"author_playbook only accepts ARCHITECTURE.md, DESIGN.md, or PLAN.md (got {fname!r})")
+                docs.append((fname, str(entry["content"])))
+        if not docs:
+            raise ValueError("author_playbook requires at least one playbook document")
+
+        store = self._v2_control_store()
+        authored: list[str] = []
+        for fname, raw_text in docs:
+            text = self._validate_and_repair_plan_markdown(raw_text) if fname == "PLAN.md" else raw_text
+            rel_sync = f".sync/playbook/{fname}"
+            if store is not None:
+                store.write_control_text(f"playbook/{fname}", text)
+            else:
+                dst = self.workspace.path_for(rel_sync)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(text, encoding="utf-8")
+            authored.append(rel_sync)
+        if store is not None:
+            store.sync_operator_mirror()
+        self.boundary.journal.complete(record.request.operation_id, "authored playbook")
+        return {"authored": authored, "control_store_v2": store is not None}
 
     def _verdict_channel_denial(self, target: str) -> str | None:
         """Deny verdict/review-channel writes to agents without verdict authority.
@@ -449,54 +607,20 @@ class ToolGateway:
 
         # Fail-closed authoring gate for governed artifacts (.sync/contracts and .sync/work-orders)
         normalized_target = target.replace("\\", "/").strip().lstrip("/")
-        if normalized_target.startswith("work-orders/") or normalized_target.startswith("contracts/") or normalized_target.startswith("schemas/"):
+        if normalized_target.startswith("work-orders/") or normalized_target.startswith("contracts/") or normalized_target.startswith("schemas/") or normalized_target.startswith("playbook/"):
             normalized_target = f".sync/{normalized_target}"
             target = normalized_target
-        if normalized_target == "PLAN.md" or normalized_target.endswith("/PLAN.md"):
-            if not content or not content.strip():
-                raise PermissionError("Cannot write empty content to PLAN.md. A valid Project Plan with Architecture and Milestones is required.")
-            import re
-            content_lower = content.lower().strip()
-            # Reject conversational chat or greeting text accidentally written to PLAN.md
-            has_chat_greetings = any(
-                g in content_lower
-                for g in (
-                    "hey!", "hey there", "hello!", "good to meet you",
-                    "what's on your mind", "what would you like to build",
-                    "i'd love to hear", "before we dive into anything",
-                )
-            )
-            has_milestone_checklist = bool(re.search(r"-\s*\[[ xX]\]\s+milestone", content, re.IGNORECASE))
-            has_plan_title = bool(re.search(r"^#\s+.*plan", content, re.IGNORECASE | re.MULTILINE))
-            if has_chat_greetings and not has_milestone_checklist and not has_plan_title:
-                raise PermissionError(
-                    "Cannot write conversational greeting text to PLAN.md. "
-                    "PLAN.md must be a technical roadmap authored with '# Project Plan: <Name>', "
-                    "'## Current Architecture', and '## Milestones & Roadmap' (- [ ] Milestone 1: ... (Agent: <role>))."
-                )
-            from validators.harness.plan import repair_plan_structure, validate_plan_structure
-            repaired = repair_plan_structure(content)
-            valid, _ = validate_plan_structure(repaired)
-            if valid:
-                content = repaired
+        content = self._validate_governed_artifact_write(target, normalized_target, content)
 
-        if normalized_target.startswith(".sync/contracts/") or normalized_target.startswith(".sync/work-orders/"):
-            from validators.harness.authoring_gate import AuthoringGate
-            gate = getattr(self, "_authoring_gate", None)
-            authoritative_root = getattr(self.workspace, "authoritative_root", None)
-            if gate is None:
-                gate = AuthoringGate(project_root=authoritative_root)
-                self._authoring_gate = gate
-            auth_ok, reason = gate.validate_author_role(self.actor_id, normalized_target)
-            if not auth_ok and reason:
-                raise PermissionError(reason)
-            decision = gate.validate_artifact_content(
-                normalized_target, content, agent=self.actor_id, project_root=authoritative_root
-            )
-            if not decision.passed:
-                raise PermissionError(f"Authoring validation failed for {target}: {'; '.join(decision.errors)}")
-            if decision.normalized_content is not None:
-                content = decision.normalized_content
+        ctrl_rel: str | None = None
+        store = self._v2_control_store()
+        if store is not None:
+            from validators.kernel.identity import is_architect_role
+            _cand_rel = self._architect_governed_sync_rel(normalized_target)
+            if _cand_rel is not None and is_architect_role(self.actor_id):
+                ctrl_rel = _cand_rel
+                store.write_control_text(ctrl_rel, content)
+                store.sync_operator_mirror()
 
         path = self.workspace.path_for(target)
         # Self-healing: if any ancestor component between workspace root and path.parent is an
@@ -523,6 +647,12 @@ class ToolGateway:
 
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+        if ctrl_rel is not None:
+            auth_hashes = getattr(self, "_authorized_sync_hashes", None)
+            if auth_hashes is None:
+                auth_hashes = {}
+                self._authorized_sync_hashes = auth_hashes
+            auth_hashes[normalized_target] = hashlib.sha256(path.read_bytes()).hexdigest()
         self.boundary.journal.complete(record.request.operation_id, "written")
 
     def make_directory(self, path: str) -> dict[str, Any]:
@@ -925,37 +1055,42 @@ class ToolGateway:
         if verdict_denial:
             raise PermissionError(verdict_denial)
 
-        path = self.workspace.path_for(target)
-        if not path.is_file():
-            raise FileNotFoundError(f"Target file '{target}' does not exist to patch")
-
-        original_content = path.read_text(encoding="utf-8")
-        new_content = apply_unified_diff(original_content, patch_content)
-
-        # Enforce fail-closed authoring gate if patching contracts or work orders
         normalized_target = target.replace("\\", "/").strip().lstrip("/")
-        if normalized_target.startswith("work-orders/") or normalized_target.startswith("contracts/"):
+        if normalized_target.startswith("work-orders/") or normalized_target.startswith("contracts/") or normalized_target.startswith("playbook/"):
             normalized_target = f".sync/{normalized_target}"
             target = normalized_target
-        if normalized_target.startswith(".sync/contracts/") or normalized_target.startswith(".sync/work-orders/"):
-            from validators.harness.authoring_gate import AuthoringGate
-            gate = getattr(self, "_authoring_gate", None)
-            authoritative_root = getattr(self.workspace, "authoritative_root", None)
-            if gate is None:
-                gate = AuthoringGate(project_root=authoritative_root)
-                self._authoring_gate = gate
-            auth_ok, reason = gate.validate_author_role(self.actor_id, normalized_target)
-            if not auth_ok and reason:
-                raise PermissionError(reason)
-            decision = gate.validate_artifact_content(
-                normalized_target, new_content, agent=self.actor_id, project_root=authoritative_root
-            )
-            if not decision.passed:
-                raise PermissionError(f"Authoring validation failed for {target}: {'; '.join(decision.errors)}")
-            if decision.normalized_content is not None:
-                new_content = decision.normalized_content
+        store = self._v2_control_store()
+        ctrl_rel = None
+        if store is not None:
+            from validators.kernel.identity import is_architect_role
+            if is_architect_role(self.actor_id):
+                ctrl_rel = self._architect_governed_sync_rel(normalized_target)
 
+        path = self.workspace.path_for(target)
+        if ctrl_rel is not None and store is not None and not path.is_file():
+            ctrl_p = store.resolve_path(ctrl_rel)
+            if ctrl_p.is_file() and not ctrl_p.is_symlink():
+                original_content = store.read_control_text(ctrl_rel)
+            else:
+                raise FileNotFoundError(f"Target file '{target}' does not exist to patch")
+        elif not path.is_file():
+            raise FileNotFoundError(f"Target file '{target}' does not exist to patch")
+        else:
+            original_content = path.read_text(encoding="utf-8")
+
+        new_content = apply_unified_diff(original_content, patch_content)
+        new_content = self._validate_governed_artifact_write(target, normalized_target, new_content)
+
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(new_content, encoding="utf-8")
+        if ctrl_rel is not None and store is not None:
+            store.write_control_text(ctrl_rel, new_content)
+            store.sync_operator_mirror()
+            auth_hashes = getattr(self, "_authorized_sync_hashes", None)
+            if auth_hashes is None:
+                auth_hashes = {}
+                self._authorized_sync_hashes = auth_hashes
+            auth_hashes[normalized_target] = hashlib.sha256(path.read_bytes()).hexdigest()
         self.boundary.journal.complete(record.request.operation_id, "patched")
 
     def edit_file(self, target: str, search_text: str, replace_text: str) -> None:
@@ -978,11 +1113,29 @@ class ToolGateway:
         if architect_denial:
             raise PermissionError(architect_denial)
 
-        path = self.workspace.path_for(target)
-        if not path.is_file():
-            raise FileNotFoundError(f"Target file '{target}' does not exist to edit")
+        normalized_target = target.replace("\\", "/").strip().lstrip("/")
+        if normalized_target.startswith("work-orders/") or normalized_target.startswith("contracts/") or normalized_target.startswith("playbook/"):
+            normalized_target = f".sync/{normalized_target}"
+            target = normalized_target
+        store = self._v2_control_store()
+        ctrl_rel = None
+        if store is not None:
+            from validators.kernel.identity import is_architect_role
+            if is_architect_role(self.actor_id):
+                ctrl_rel = self._architect_governed_sync_rel(normalized_target)
 
-        content = path.read_text(encoding="utf-8")
+        path = self.workspace.path_for(target)
+        if ctrl_rel is not None and store is not None and not path.is_file():
+            ctrl_p = store.resolve_path(ctrl_rel)
+            if ctrl_p.is_file() and not ctrl_p.is_symlink():
+                content = store.read_control_text(ctrl_rel)
+            else:
+                raise FileNotFoundError(f"Target file '{target}' does not exist to edit")
+        elif not path.is_file():
+            raise FileNotFoundError(f"Target file '{target}' does not exist to edit")
+        else:
+            content = path.read_text(encoding="utf-8")
+
         if not search_text:
             raise ValueError("search_text must not be empty")
 
@@ -995,30 +1148,18 @@ class ToolGateway:
             )
 
         new_content = content.replace(search_text, replace_text, 1)
+        new_content = self._validate_governed_artifact_write(target, normalized_target, new_content)
 
-        normalized_target = target.replace("\\", "/").strip().lstrip("/")
-        if normalized_target.startswith("work-orders/") or normalized_target.startswith("contracts/"):
-            normalized_target = f".sync/{normalized_target}"
-            target = normalized_target
-        if normalized_target.startswith(".sync/contracts/") or normalized_target.startswith(".sync/work-orders/"):
-            from validators.harness.authoring_gate import AuthoringGate
-            gate = getattr(self, "_authoring_gate", None)
-            authoritative_root = getattr(self.workspace, "authoritative_root", None)
-            if gate is None:
-                gate = AuthoringGate(project_root=authoritative_root)
-                self._authoring_gate = gate
-            auth_ok, reason = gate.validate_author_role(self.actor_id, normalized_target)
-            if not auth_ok and reason:
-                raise PermissionError(reason)
-            decision = gate.validate_artifact_content(
-                normalized_target, new_content, agent=self.actor_id, project_root=authoritative_root
-            )
-            if not decision.passed:
-                raise PermissionError(f"Authoring validation failed for {target}: {'; '.join(decision.errors)}")
-            if decision.normalized_content is not None:
-                new_content = decision.normalized_content
-
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(new_content, encoding="utf-8")
+        if ctrl_rel is not None and store is not None:
+            store.write_control_text(ctrl_rel, new_content)
+            store.sync_operator_mirror()
+            auth_hashes = getattr(self, "_authorized_sync_hashes", None)
+            if auth_hashes is None:
+                auth_hashes = {}
+                self._authorized_sync_hashes = auth_hashes
+            auth_hashes[normalized_target] = hashlib.sha256(path.read_bytes()).hexdigest()
         self.boundary.journal.complete(record.request.operation_id, "edited")
 
     def move_file(self, source: str, destination: str) -> None:
@@ -3495,6 +3636,7 @@ class ToolGateway:
         authored: list[str] = []
         if is_control_store_v2_enabled():
             store = ControlStore.for_project(self.workspace.authoritative_root)
+            from validators.kernel.daemon.authoring import build_child_contract
             for raw in orders:
                 wo = dict(raw)
                 wo_id = os.path.basename(str(wo.get("id") or "")).replace(".yaml", "").strip()
@@ -3502,6 +3644,28 @@ class ToolGateway:
                     raise ValueError("Each work order requires a valid non-empty 'id'")
                 wo.setdefault("status", "ACTIVE")
                 store.write_control_text(f"work-orders/ACTIVE/{wo_id}.yaml", yaml.safe_dump(wo, sort_keys=False))
+                c_rel = f"contracts/{wo_id}.yaml"
+                if not store.resolve_path(c_rel).is_file():
+                    deliv = wo.get("deliverable") if isinstance(wo.get("deliverable"), Mapping) else {}
+                    deliv_path = str(deliv.get("path") or "").strip() if deliv else ""
+                    if deliv_path:
+                        agent_val = str(
+                            wo.get("assigned_to")
+                            or (wo.get("assigned_agents")[0] if isinstance(wo.get("assigned_agents"), list) and wo.get("assigned_agents") else "codex")
+                        ).strip()
+                        role_val = {"codex": "backend", "gemini": "frontend", "gemma": "qa", "local-llm": "gitops"}.get(agent_val, agent_val)
+                        c_doc = build_child_contract(
+                            wo_id=wo_id,
+                            agent_id=agent_val,
+                            role=role_val,
+                            deliverable_path=deliv_path,
+                            candidate_paths=[deliv_path],
+                            title=str(wo.get("title") or wo_id),
+                            description=str(wo.get("description") or wo.get("title") or wo_id),
+                        )
+                        c_doc.pop("title", None)
+                        c_doc.pop("version", None)
+                        store.write_control_text(c_rel, yaml.safe_dump(c_doc, sort_keys=False))
                 authored.append(wo_id)
             store.sync_operator_mirror()
         else:
@@ -3857,15 +4021,26 @@ class ToolGateway:
             norm_verdict = raw_v
 
         ws_root = self.workspace.root
+        auth_root = getattr(self.workspace, "authoritative_root", None) or ws_root
+        v2_store = self._v2_control_store()
         v_path = qa_verdict_path(ws_root, clean_id)
         current_rev = 1
-        if v_path.is_file():
-            try:
-                old_data = json.loads(v_path.read_text(encoding="utf-8"))
-                if isinstance(old_data, dict) and isinstance(old_data.get("revision"), int):
-                    current_rev = old_data["revision"] + 1
-            except Exception:
-                current_rev = 2
+        rev_candidates = []
+        if v2_store is not None:
+            rev_candidates.extend([
+                v2_store.resolve_path(f"reviews/qa/{clean_id}.json"),
+                v2_store.resolve_path(f"verdicts/qa_review_{clean_id}.json"),
+            ])
+        rev_candidates.append(v_path)
+        for cand_p in rev_candidates:
+            if cand_p.is_file():
+                try:
+                    old_data = json.loads(cand_p.read_text(encoding="utf-8"))
+                    if isinstance(old_data, dict) and isinstance(old_data.get("revision"), int):
+                        current_rev = old_data["revision"] + 1
+                except Exception:
+                    current_rev = 2
+                break
 
         try:
             s_hash = subject_hash(ws_root, clean_id)
@@ -3877,6 +4052,18 @@ class ToolGateway:
             wo_data = load_wo(ws_root, clean_id)
         except Exception:
             pass
+        if not wo_data and v2_store is not None:
+            try:
+                loaded_wo, _ = v2_store.load_active_work_order_and_contract(clean_id)
+                if loaded_wo:
+                    wo_data = loaded_wo
+            except Exception:
+                pass
+        if not wo_data and auth_root != ws_root:
+            try:
+                wo_data = load_wo(auth_root, clean_id)
+            except Exception:
+                pass
 
         eval_criteria = list(criteria or [])
         if not eval_criteria:
@@ -3930,17 +4117,14 @@ class ToolGateway:
             "rework_budget": 3,
         }
 
-        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+        from validators.kernel.control_store import is_control_store_v2_enabled
 
         pre_verdict_snap = self._snapshot_digest() if is_control_store_v2_enabled() else ""
-        v_path.parent.mkdir(parents=True, exist_ok=True)
         verdict_rendered = json.dumps(verdict_doc, indent=2, sort_keys=True) + "\n"
-        durable_write_text(v_path, verdict_rendered, encoding="utf-8")
 
-        if is_control_store_v2_enabled():
-            auth_root = getattr(self.workspace, "authoritative_root", None) or ws_root
-            store = ControlStore.for_project(auth_root)
-            store.write_control_text(f"verdicts/qa_review_{clean_id}.json", verdict_rendered)
+        if v2_store is not None:
+            v2_store.write_control_text(f"verdicts/qa_review_{clean_id}.json", verdict_rendered)
+            v2_store.write_control_text(f"reviews/qa/{clean_id}.json", verdict_rendered)
             cur_actor = str(self.actor_id).strip().lower()
             cur_op_id = str(getattr(self, "operation_id", None) or self.attempt_id)
             is_qa_actor = cur_actor in ("gemma", "qa", "quality") or bool(getattr(self, "is_qa_review", False))
@@ -3963,7 +4147,7 @@ class ToolGateway:
                     from validators.kernel.qa_receipts import record_qa_collection_receipt
 
                     record_qa_collection_receipt(
-                        store,
+                        v2_store,
                         run_id=str(self.session_id),
                         wo_id=clean_id,
                         operation_id=cur_op_id,
@@ -3973,6 +4157,10 @@ class ToolGateway:
                         passed_node_ids=matching_run["passed_node_ids"],
                         exit_code=0,
                     )
+            v2_store.sync_operator_mirror()
+        else:
+            v_path.parent.mkdir(parents=True, exist_ok=True)
+            durable_write_text(v_path, verdict_rendered, encoding="utf-8")
 
         self.boundary.journal.complete(record.request.operation_id, norm_verdict)
         return {
@@ -4864,21 +5052,30 @@ class ToolGateway:
         else:
             clean_files = []
 
+        v2_store = self._v2_control_store()
+
         # 1. Write ad-hoc delegation notice to agent inbox
         try:
-            inbox_dir = self.workspace.root / ".sync" / "inbox" / canonical_agent
-            inbox_dir.mkdir(parents=True, exist_ok=True)
             now_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            assignment_file = inbox_dir / f"{now_str}_{self.actor_id}_delegation.md"
             files_desc = "\n".join(f"- `{f}`" for f in clean_files) if clean_files else "Workspace scope"
-            assignment_file.write_text(
+            notice_body = (
                 f"# Delegated Task: {canonical_role.title()}\n\n"
                 f"**To:** {canonical_agent} ({canonical_role})\n"
                 f"**From:** {self.actor_id}\n\n"
                 f"### Target Files\n{files_desc}\n\n"
-                f"### Instructions\n{instructions}\n",
-                encoding="utf-8",
+                f"### Instructions\n{instructions}\n"
             )
+            if v2_store is not None:
+                v2_store.write_control_text(
+                    f"inbox/{canonical_agent}/{now_str}_{self.actor_id}_delegation.md",
+                    notice_body,
+                )
+                v2_store.sync_operator_mirror()
+            else:
+                inbox_dir = self.workspace.root / ".sync" / "inbox" / canonical_agent
+                inbox_dir.mkdir(parents=True, exist_ok=True)
+                assignment_file = inbox_dir / f"{now_str}_{self.actor_id}_delegation.md"
+                assignment_file.write_text(notice_body, encoding="utf-8")
         except Exception:
             pass
 
@@ -4943,27 +5140,47 @@ class ToolGateway:
                 wo_id = explicit_wo_id
                 rel_wo_file = f".sync/work-orders/ACTIVE/{wo_id}.yaml"
                 rel_contract_file = f".sync/contracts/{wo_id}.yaml"
-                act_f = self.workspace.root / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
-                comp_f = self.workspace.root / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
-                if comp_f.is_file() and not act_f.is_file():
+                if v2_store is not None:
                     try:
-                        wo_data = yaml.safe_load(comp_f.read_text(encoding="utf-8")) or {}
-                        wo_data["status"] = "ACTIVE"
-                        rev = int(wo_data.get("revision", 1)) + 1
-                        wo_data["revision"] = rev
-                        act_f.parent.mkdir(parents=True, exist_ok=True)
-                        act_f.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
-                        comp_f.unlink()
-                    except Exception:
-                        pass
-                elif act_f.is_file():
-                    try:
-                        wo_data = yaml.safe_load(act_f.read_text(encoding="utf-8")) or {}
-                        if str(wo_data.get("status", "")).upper() != "ACTIVE":
+                        act_ctrl = v2_store.resolve_path(f"work-orders/ACTIVE/{wo_id}.yaml")
+                        comp_ctrl = v2_store.resolve_path(f"work-orders/COMPLETED/{wo_id}.yaml")
+                        if comp_ctrl.is_file() and not act_ctrl.is_file():
+                            wo_data = yaml.safe_load(comp_ctrl.read_text(encoding="utf-8")) or {}
                             wo_data["status"] = "ACTIVE"
-                            act_f.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+                            wo_data["revision"] = int(wo_data.get("revision", 1)) + 1
+                            v2_store.write_control_text(f"work-orders/ACTIVE/{wo_id}.yaml", yaml.safe_dump(wo_data, sort_keys=False))
+                            comp_ctrl.unlink()
+                            v2_store.sync_operator_mirror()
+                        elif act_ctrl.is_file():
+                            wo_data = yaml.safe_load(act_ctrl.read_text(encoding="utf-8")) or {}
+                            if str(wo_data.get("status", "")).upper() != "ACTIVE":
+                                wo_data["status"] = "ACTIVE"
+                                v2_store.write_control_text(f"work-orders/ACTIVE/{wo_id}.yaml", yaml.safe_dump(wo_data, sort_keys=False))
+                                v2_store.sync_operator_mirror()
                     except Exception:
                         pass
+                else:
+                    act_f = self.workspace.root / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
+                    comp_f = self.workspace.root / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
+                    if comp_f.is_file() and not act_f.is_file():
+                        try:
+                            wo_data = yaml.safe_load(comp_f.read_text(encoding="utf-8")) or {}
+                            wo_data["status"] = "ACTIVE"
+                            rev = int(wo_data.get("revision", 1)) + 1
+                            wo_data["revision"] = rev
+                            act_f.parent.mkdir(parents=True, exist_ok=True)
+                            act_f.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+                            comp_f.unlink()
+                        except Exception:
+                            pass
+                    elif act_f.is_file():
+                        try:
+                            wo_data = yaml.safe_load(act_f.read_text(encoding="utf-8")) or {}
+                            if str(wo_data.get("status", "")).upper() != "ACTIVE":
+                                wo_data["status"] = "ACTIVE"
+                                act_f.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+                        except Exception:
+                            pass
                 self.boundary.journal.complete(record.request.operation_id, f"Delegated to existing {target_bucket.lower()} {wo_id}")
                 return {
                     "status": "delegated",
@@ -5006,23 +5223,39 @@ class ToolGateway:
                     }
                 elif canonical_agent == existing_agent or canonical_role == existing_role:
                     wo_id = existing_wo_id
-                    comp_f = self.workspace.root / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
-                    act_f = self.workspace.root / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
                     rel_wo_file = f".sync/work-orders/ACTIVE/{wo_id}.yaml"
                     rel_contract_file = f".sync/contracts/{wo_id}.yaml"
-                    if comp_f.is_file() and not act_f.is_file():
-                        try:
-                            wo_data = yaml.safe_load(comp_f.read_text(encoding="utf-8")) or {}
-                            wo_data["status"] = "ACTIVE"
-                            rev = int(wo_data.get("revision", 1)) + 1
-                            wo_data["revision"] = rev
-                            act_f.parent.mkdir(parents=True, exist_ok=True)
-                            act_f.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
-                            comp_f.unlink()
-                        except Exception:
+                    if v2_store is not None:
+                        act_ctrl = v2_store.resolve_path(f"work-orders/ACTIVE/{wo_id}.yaml")
+                        comp_ctrl = v2_store.resolve_path(f"work-orders/COMPLETED/{wo_id}.yaml")
+                        if comp_ctrl.is_file() and not act_ctrl.is_file():
+                            try:
+                                wo_data = yaml.safe_load(comp_ctrl.read_text(encoding="utf-8")) or {}
+                                wo_data["status"] = "ACTIVE"
+                                wo_data["revision"] = int(wo_data.get("revision", 1)) + 1
+                                v2_store.write_control_text(f"work-orders/ACTIVE/{wo_id}.yaml", yaml.safe_dump(wo_data, sort_keys=False))
+                                comp_ctrl.unlink()
+                                v2_store.sync_operator_mirror()
+                            except Exception:
+                                rel_wo_file = f".sync/work-orders/{existing_status}/{wo_id}.yaml"
+                        elif not act_ctrl.is_file():
                             rel_wo_file = f".sync/work-orders/{existing_status}/{wo_id}.yaml"
-                    elif not act_f.is_file():
-                        rel_wo_file = f".sync/work-orders/{existing_status}/{wo_id}.yaml"
+                    else:
+                        comp_f = self.workspace.root / ".sync" / "work-orders" / "COMPLETED" / f"{wo_id}.yaml"
+                        act_f = self.workspace.root / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
+                        if comp_f.is_file() and not act_f.is_file():
+                            try:
+                                wo_data = yaml.safe_load(comp_f.read_text(encoding="utf-8")) or {}
+                                wo_data["status"] = "ACTIVE"
+                                rev = int(wo_data.get("revision", 1)) + 1
+                                wo_data["revision"] = rev
+                                act_f.parent.mkdir(parents=True, exist_ok=True)
+                                act_f.write_text(yaml.safe_dump(wo_data, sort_keys=False), encoding="utf-8")
+                                comp_f.unlink()
+                            except Exception:
+                                rel_wo_file = f".sync/work-orders/{existing_status}/{wo_id}.yaml"
+                        elif not act_f.is_file():
+                            rel_wo_file = f".sync/work-orders/{existing_status}/{wo_id}.yaml"
                     self.boundary.journal.complete(record.request.operation_id, f"Reused existing {wo_id}")
                     return {
                         "status": "delegated",
@@ -5191,26 +5424,20 @@ class ToolGateway:
             rel_wo_file = f".sync/work-orders/ACTIVE/{wo_id}.yaml"
             rel_contract_file = f".sync/contracts/{wo_id}.yaml"
 
-            for target_ws in ws_roots:
+            if v2_store is not None:
                 try:
-                    wo_target = target_ws / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
-                    wo_target.parent.mkdir(parents=True, exist_ok=True)
-                    wo_target.write_text(wo_yaml, encoding="utf-8")
-
-                    contract_target = target_ws / ".sync" / "contracts" / f"{wo_id}.yaml"
-                    contract_target.parent.mkdir(parents=True, exist_ok=True)
-                    contract_target.write_text(contract_yaml, encoding="utf-8")
-
-                    idx_file = target_ws / ".sync" / "work-orders" / "INDEX.yaml"
+                    v2_store.write_control_text(f"work-orders/ACTIVE/{wo_id}.yaml", wo_yaml)
+                    v2_store.write_control_text(f"contracts/{wo_id}.yaml", contract_yaml)
+                    idx_rel = "work-orders/INDEX.yaml"
+                    idx_ctrl = v2_store.resolve_path(idx_rel)
                     idx_data: dict[str, Any] = {"schema_version": 1, "next_id": next_idx + 1, "orders": []}
-                    if idx_file.is_file():
+                    if idx_ctrl.is_file():
                         try:
-                            loaded_idx = yaml.safe_load(idx_file.read_text(encoding="utf-8"))
+                            loaded_idx = yaml.safe_load(v2_store.read_control_text(idx_rel))
                             if isinstance(loaded_idx, dict) and "orders" in loaded_idx:
                                 idx_data = loaded_idx
                         except Exception:
                             pass
-
                     order_entry: dict[str, Any] = {
                         "id": wo_id,
                         "type": wo_rec["type"],
@@ -5226,16 +5453,61 @@ class ToolGateway:
                     }
                     if wo_rec.get("deliverables"):
                         order_entry["deliverables"] = wo_rec["deliverables"]
-
                     orders = idx_data.setdefault("orders", [])
                     if not any(isinstance(o, dict) and o.get("id") == wo_id for o in orders):
                         orders.append(order_entry)
                     idx_data["next_id"] = max(idx_data.get("next_id", 1), next_idx + 1)
-                    idx_file.parent.mkdir(parents=True, exist_ok=True)
-                    idx_file.write_text(yaml.safe_dump(idx_data, sort_keys=False), encoding="utf-8")
+                    v2_store.write_control_text(idx_rel, yaml.safe_dump(idx_data, sort_keys=False))
+                    v2_store.sync_operator_mirror()
                 except Exception as ws_err:
                     import logging
-                    logging.getLogger(__name__).debug("Failed to write work order to %s: %s", target_ws, ws_err)
+                    logging.getLogger(__name__).debug("Failed to write work order to ControlStore: %s", ws_err)
+            else:
+                for target_ws in ws_roots:
+                    try:
+                        wo_target = target_ws / ".sync" / "work-orders" / "ACTIVE" / f"{wo_id}.yaml"
+                        wo_target.parent.mkdir(parents=True, exist_ok=True)
+                        wo_target.write_text(wo_yaml, encoding="utf-8")
+
+                        contract_target = target_ws / ".sync" / "contracts" / f"{wo_id}.yaml"
+                        contract_target.parent.mkdir(parents=True, exist_ok=True)
+                        contract_target.write_text(contract_yaml, encoding="utf-8")
+
+                        idx_file = target_ws / ".sync" / "work-orders" / "INDEX.yaml"
+                        idx_data = {"schema_version": 1, "next_id": next_idx + 1, "orders": []}
+                        if idx_file.is_file():
+                            try:
+                                loaded_idx = yaml.safe_load(idx_file.read_text(encoding="utf-8"))
+                                if isinstance(loaded_idx, dict) and "orders" in loaded_idx:
+                                    idx_data = loaded_idx
+                            except Exception:
+                                pass
+
+                        order_entry = {
+                            "id": wo_id,
+                            "type": wo_rec["type"],
+                            "title": wo_rec["title"],
+                            "status": wo_rec["status"],
+                            "priority": wo_rec["priority"],
+                            "assigned_agents": wo_rec["assigned_agents"],
+                            "dependencies": wo_rec["dependencies"],
+                            "deliverable": wo_rec["deliverable"],
+                            "created": wo_rec["created"],
+                            "updated": wo_rec["updated"],
+                            "file": f"work-orders/ACTIVE/{wo_id}.yaml",
+                        }
+                        if wo_rec.get("deliverables"):
+                            order_entry["deliverables"] = wo_rec["deliverables"]
+
+                        orders = idx_data.setdefault("orders", [])
+                        if not any(isinstance(o, dict) and o.get("id") == wo_id for o in orders):
+                            orders.append(order_entry)
+                        idx_data["next_id"] = max(idx_data.get("next_id", 1), next_idx + 1)
+                        idx_file.parent.mkdir(parents=True, exist_ok=True)
+                        idx_file.write_text(yaml.safe_dump(idx_data, sort_keys=False), encoding="utf-8")
+                    except Exception as ws_err:
+                        import logging
+                        logging.getLogger(__name__).debug("Failed to write work order to %s: %s", target_ws, ws_err)
         except Exception as wo_err:
             import logging
             is_contract_error = "CONTRACT_VALIDATION_ERROR" in str(wo_err) or isinstance(wo_err, ValueError)

@@ -261,9 +261,12 @@ class _ExecutionMixin:
             workspace_root = (
                 tool_runtime.workspace.root if tool_runtime is not None else self.project_path
             )
+            from .staging import capture_sync_hashes
+
             before_snapshot = WorkspaceSnapshot.capture(
                 workspace_root, ignored_patterns=HARNESS_SNAPSHOT_IGNORED,
             )
+            sync_baseline_hashes = capture_sync_hashes(workspace_root)
 
             # 4. Post-workspace snapshot.
             if self._is_cancelled(cancellation):
@@ -602,6 +605,13 @@ class _ExecutionMixin:
             if self._is_cancelled(cancellation):
                 return self._cancelled_result(task, operation_id)
 
+            gw_sync_hashes = (
+                getattr(getattr(tool_runtime, 'gateway', None), '_authorized_sync_hashes', None)
+                if tool_runtime is not None else None
+            )
+            effective_sync_hashes = dict(sync_baseline_hashes)
+            if isinstance(gw_sync_hashes, dict):
+                effective_sync_hashes.update(gw_sync_hashes)
             stage_inputs = {
                 'completion': completion,
                 'context': context,
@@ -616,6 +626,7 @@ class _ExecutionMixin:
                 'tool_calls_audit': (completion.meta or {}).get('tool_calls_audit', []),
                 'blocker_details': [dict(d) for d in (getattr(decision, 'blocker_details', ()) or ())],
                 'auto_added_files': auto_added_files,
+                'sync_baseline_hashes': effective_sync_hashes,
             }
             staged_errors = self._validate_staged_state(stage_inputs, source_root=workspace_root)
             if staged_errors:

@@ -306,7 +306,7 @@ class _CompletionMixin:
             system_msg = (
                 "You are Claude, the Senior Architect for StackMind CLI.\n"
                 "Your role is to author or delegate Work Orders and Contracts to worker agents based on the operator's prompt and plan.\n"
-                "You operate in a governed environment where all file I/O MUST be performed through provided tools (delegate_task, write_file, batch_write_files).\n\n"
+                "You operate in a governed environment where all file I/O MUST be performed through provided tools (author_work_order_batch, amend_work_order, delegate_task, write_file, batch_write_files).\n\n"
                 "CANONICAL GOVERNANCE RULES FOR WORK ORDERS:\n"
                 "1. QA and Verification: All QA, testing, and verification tasks MUST use `type: 'VALIDATION'`. 'QA' is an assigned agent/role ('gemma'), NEVER a work-order type!\n"
                 "2. Allowed Work Order Types: ['PHASE', 'FEATURE', 'BUGFIX', 'HOTFIX', 'REFACTOR', 'RESEARCH', 'AUDIT', 'VALIDATION', 'FIX']. Values 'QA' and 'TEST' are INVALID and strictly rejected.\n"
@@ -314,7 +314,7 @@ class _CompletionMixin:
                 "4. ANTI-META-TICKET RULE: Never author work orders whose deliverable is another work order or internal governance file (e.g. under .sync/ or schemas/). Never author work orders with titles like 'Cancel Duplicate...' or 'Declare Deliverables for Integration...'. Apply cancellations or dependency updates directly to existing work order YAML files or through recovery decisions, NEVER as child work orders.\n\n"
                 "DELEGATION & AUTHORING WORKFLOWS:\n"
                 "- AD-HOC DELEGATION: When the operator asks to delegate a verification or implementation task (e.g. delegate verification to the QA agent), invoke `delegate_task(target_agent='qa', instructions='...', target_files=['tests/...'])`. This immediately authors the canonical VALIDATION work order in .sync/work-orders/ACTIVE/ and its contract in .sync/contracts/.\n"
-                "- BATCH / PLAN-BASED AUTHORING: Call `write_file` or `batch_write_files` to write each Work Order YAML to .sync/work-orders/ACTIVE/<WO-ID>.yaml and each Contract YAML to .sync/contracts/<WO-ID>.yaml conforming to the provided schemas.\n\n"
+                "- BATCH / PLAN-BASED AUTHORING: Call `author_work_order_batch` (preferred) or `write_file`/`batch_write_files` to write each Work Order YAML to .sync/work-orders/ACTIVE/<WO-ID>.yaml and each Contract YAML to .sync/contracts/<WO-ID>.yaml conforming to the provided schemas.\n\n"
                 "INTEGRATION CONTRACT RULE: When decomposing a feature across multiple files (e.g. HTML, CSS, JS), "
                 "the parent Work Order (e.g. index.html) MUST explicitly declare the exact markup, container classes, and "
                 "element IDs (e.g. #animated-name) in its deliverable description and acceptance criteria so downstream "
@@ -361,7 +361,7 @@ class _CompletionMixin:
                 "MANDATORY TURN 1 BOUNDARIES & WORKFLOW:\n"
                 "1. FIRST ACTION: Call `query_graph` to inspect existing project architecture, files, and dependencies.\n"
                 "2. DOMAIN RESEARCH: Use `web_search`, `image_search`, `web_fetch`, or `skill_retrieve` if external best practices or asset intelligence are needed.\n"
-                "3. AUTHOR PLAYBOOK ARTIFACTS: Author `.sync/playbook/ARCHITECTURE.md`, `.sync/playbook/DESIGN.md`, and `.sync/playbook/PLAN.md` via `write_file` or `batch_write_files`.\n"
+                "3. AUTHOR PLAYBOOK ARTIFACTS: Author `.sync/playbook/ARCHITECTURE.md`, `.sync/playbook/DESIGN.md`, and `.sync/playbook/PLAN.md` via `author_playbook` (preferred) or `write_file`/`batch_write_files`.\n"
                 "4. DO NOT WRITE WORK ORDERS OR CONTRACTS IN THIS TURN: Do NOT create `.sync/work-orders/ACTIVE/WO-xxx.yaml`, `.sync/contracts/WO-xxx.yaml`, or `.sync/work-orders/INDEX.yaml`. Individual work orders and contracts are authored in Turn 2 only after the operator reviews and approves the plan via `:approve`.\n"
                 "5. DO NOT DELEGATE TASKS IN THIS TURN: Worker agents must NOT be dispatched before the operator approves the plan. Focus exclusively on the three playbook artifacts.\n"
                 "6. When all three playbook artifacts are authored, return the final HarnessDecision as JSON."
@@ -821,8 +821,18 @@ class _CompletionMixin:
                 if extracted:
                     is_val, _ = validate_plan_structure(extracted)
                     if is_val:
-                        staged_plan.parent.mkdir(parents=True, exist_ok=True)
-                        staged_plan.write_text(extracted, encoding="utf-8")
+                        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+                        if is_control_store_v2_enabled():
+                            try:
+                                _cs = ControlStore.for_project(self.project_path)
+                                _cs.write_control_text("playbook/PLAN.md", extracted)
+                                _cs.sync_operator_mirror()
+                            except Exception:
+                                staged_plan.parent.mkdir(parents=True, exist_ok=True)
+                                staged_plan.write_text(extracted, encoding="utf-8")
+                        else:
+                            staged_plan.parent.mkdir(parents=True, exist_ok=True)
+                            staged_plan.write_text(extracted, encoding="utf-8")
                         if "PLAN.md" not in written_files:
                             written_files.append("PLAN.md")
                         break

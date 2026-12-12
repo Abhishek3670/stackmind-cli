@@ -194,6 +194,11 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.UPDATE_WORK_ORDER.value,
             OperationType.REOPEN_WORK_ORDER.value,
             OperationType.REVALIDATE_WORK_ORDER.value,
+            "author_playbook",
+            "author_work_order_batch",
+            "amend_work_order",
+            "post_inbox_note",
+            "acknowledge_inbox_item",
             OperationType.DISPATCH_SUBAGENT.value,
             OperationType.TRIGGER_GOAL.value,
             OperationType.DELEGATE_TASK.value,
@@ -242,6 +247,8 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.VERIFY_DELIVERABLE.value,
             OperationType.VERIFY_TESTS.value,
             OperationType.VERIFY_DIFF.value,
+            "post_inbox_note",
+            "acknowledge_inbox_item",
         }
         return AuthorizationPolicy.permit(f"policy-{norm}", ops)
 
@@ -284,6 +291,8 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.VERIFY_DELIVERABLE.value,
             OperationType.VERIFY_TESTS.value,
             OperationType.VERIFY_DIFF.value,
+            "post_inbox_note",
+            "acknowledge_inbox_item",
         }
         return AuthorizationPolicy.permit(f"policy-{norm}", ops)
 
@@ -331,6 +340,8 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.SKILL_TEST.value,
             OperationType.SKILL_AUDIT.value,
             OperationType.VALIDATE_RELEASE_METADATA.value,
+            "post_inbox_note",
+            "acknowledge_inbox_item",
         }
         return AuthorizationPolicy.permit(f"policy-{norm}", ops)
 
@@ -379,6 +390,8 @@ def get_role_policy(role_or_agent: str) -> AuthorizationPolicy:
             OperationType.GENERATE_RELEASE_NOTES.value,
             OperationType.VALIDATE_RELEASE_METADATA.value,
             OperationType.PREPARE_RELEASE.value,
+            "post_inbox_note",
+            "acknowledge_inbox_item",
         }
         return AuthorizationPolicy.permit(f"policy-{norm}", ops)
 

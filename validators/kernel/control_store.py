@@ -38,9 +38,12 @@ _CONTROL_SUBDIRS = (
     "work-orders/BLOCKED",
     "contracts",
     "verdicts",
+    "reviews/qa",
     "recovery",
     "receipts",
     "inbox",
+    "playbook",
+    "decisions",
     "toolchain",
 )
 
@@ -174,8 +177,11 @@ class ControlStore:
             (self.sync_root / "work-orders", self.control_root / "work-orders"),
             (self.sync_root / "contracts", self.control_root / "contracts"),
             (self.sync_root / "qa" / "verdicts", self.control_root / "verdicts"),
+            (self.sync_root / "reviews" / "qa", self.control_root / "reviews" / "qa"),
             (self.sync_root / "inbox", self.control_root / "inbox"),
             (self.sync_root / "runtime" / "receipts", self.control_root / "receipts"),
+            (self.sync_root / "playbook", self.control_root / "playbook"),
+            (self.sync_root / "decisions", self.control_root / "decisions"),
         )
         for src, dst in mappings:
             count += _copy_regular_tree(src, dst, inventory)
@@ -210,8 +216,11 @@ class ControlStore:
             (self.control_root / "work-orders", self.sync_root / "work-orders"),
             (self.control_root / "contracts", self.sync_root / "contracts"),
             (self.control_root / "verdicts", self.sync_root / "qa" / "verdicts"),
+            (self.control_root / "reviews" / "qa", self.sync_root / "reviews" / "qa"),
             (self.control_root / "inbox", self.sync_root / "inbox"),
             (self.control_root / "receipts", self.sync_root / "runtime" / "receipts"),
+            (self.control_root / "playbook", self.sync_root / "playbook"),
+            (self.control_root / "decisions", self.sync_root / "decisions"),
         )
         for src, dst in mappings:
             if not src.is_dir():

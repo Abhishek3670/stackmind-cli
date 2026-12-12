@@ -222,8 +222,15 @@ class _PhasesMixin:
                 if not plan_file.is_file() or plan_file.stat().st_size == 0:
                     plan_content = matching_plan.get("content") or matching_plan.get("title") or getattr(state, "product_goal", None)
                     if plan_content:
-                        plan_file.parent.mkdir(parents=True, exist_ok=True)
-                        plan_file.write_text(f"# {plan_content}\n\n", encoding="utf-8")
+                        from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+                        rendered_p = f"# {plan_content}\n\n"
+                        if is_control_store_v2_enabled():
+                            _cs = ControlStore.for_project(ws_path)
+                            _cs.write_control_text("playbook/PLAN.md", rendered_p)
+                            _cs.sync_operator_mirror()
+                        else:
+                            plan_file.parent.mkdir(parents=True, exist_ok=True)
+                            plan_file.write_text(rendered_p, encoding="utf-8")
 
                 if state.planning_wo_id and state.planning_wo_id not in state.completed_wo_ids:
                     state.completed_wo_ids.append(state.planning_wo_id)
@@ -452,7 +459,7 @@ class _PhasesMixin:
             f"The architecture plan '{state.plan_id or 'PLAN-001'}' has been approved by the operator.\n\n"
             "Your task now as Senior Architect is to author the implementation Work Orders and Contracts for the tasks in PLAN.md:\n"
             "1. Review PLAN.md for the approved milestones and tasks.\n"
-            f"2. For each task, call write_file to write a Work Order YAML file to .sync/work-orders/ACTIVE/<WO-ID>.yaml "
+            f"2. For each task, call author_work_order_batch (preferred) or write_file to write a Work Order YAML file to .sync/work-orders/ACTIVE/<WO-ID>.yaml "
             f"(e.g. {example_wo}.yaml) conforming to schemas/work-order.schema.json.\n"
             f"3. For each Work Order, call write_file to write a corresponding Contract YAML file to .sync/contracts/<WO-ID>.yaml "
             f"(e.g. {example_wo}.yaml) conforming to schemas/contract.schema.json.\n"
