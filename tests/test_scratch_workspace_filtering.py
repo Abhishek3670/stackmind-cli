@@ -72,6 +72,7 @@ def test_scratch_workspace_ignores_datasets_and_heavy_files(tmp_path: Path):
     assert not (ws.root / ".sync" / "runtime").exists()
 
 
+@pytest.mark.v1_legacy
 def test_tool_gateway_read_file_fallback_to_authoritative(tmp_path: Path):
     auth = tmp_path / "authoritative"
     auth.mkdir()

@@ -347,6 +347,7 @@ def test_gemma_qa_tools_segregation() -> None:
     assert "create_work_order" not in gemma_tool_names
 
 
+@pytest.mark.v1_legacy
 def test_gemma_can_run_tests_and_submit_verdict(tmp_path: Path) -> None:
     """Gemma can execute run_tests, verify_deliverable, and submit_verdict without scope denial."""
     # Build Gemma gateway with standard application scope and read-only write_mode

@@ -1449,6 +1449,7 @@ class TestAuthoringTurnVerification:
 
         return Adapter()
 
+    @pytest.mark.v1_legacy
     def test_authoring_turn_declaration_mismatch_still_completes(self, tmp_path: Path) -> None:
         """Declared set larger than the observed write set no longer dead-ends
         the authoring turn (the readiness gate validates the real artifacts)."""

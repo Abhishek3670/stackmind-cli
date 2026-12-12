@@ -312,6 +312,7 @@ def test_contract_directory_listing_and_hud() -> None:
     assert ".git/**" in hud_str
 
 
+@pytest.mark.v1_legacy
 def test_scratch_workspace_preserves_sync_protocol_artifacts(tmp_path: Path) -> None:
     """Verify ScratchWorkspace copies .sync/contracts, work-orders, inbox while ignoring runtime."""
     from validators.kernel.workspace import ScratchWorkspace

@@ -735,6 +735,7 @@ def test_step4_prompt_and_schema_injection_for_authoring_turn(tmp_path: Path) ->
     assert "PLAN.md formatting requirement" not in user_msg.content
 
 
+@pytest.mark.v1_legacy
 def test_step4_end_to_end_orchestration_approve_and_reject(tmp_path: Path) -> None:
     """Step 4 integration: Full end-to-end orchestration:
     1. Turn 1 (:goal) generates PLAN.md -> transitions to AWAITING_APPROVAL.

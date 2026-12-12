@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from cli.init import ensure_canonical_tree, ensure_workspace_protocol_scaffolding
@@ -52,8 +53,8 @@ class FakeManager:
         }
         return {"operation_id": op_id, "status": "RUNNING"}
 
-    def get_operation(self, operation_id: str) -> dict[str, Any]:
-        return self._operations[operation_id]
+    def get_operation(self, operation_id: str) -> dict[str, Any] | None:
+        return self._operations.get(operation_id)
 
     def list_operations(self, session_id: str) -> list[dict[str, Any]]:
         return list(self._operations.values())
@@ -182,6 +183,27 @@ def qa_verdict(
     return payload
 
 
+def persist_test_qa_pass(
+    ws: Path,
+    payload: dict[str, Any],
+    *,
+    state: RunState | None = None,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    review_gate.persist_qa_verdict(ws, payload)
+    from tests.review_helpers import record_test_qa_receipt
+
+    record_test_qa_receipt(
+        ws,
+        str(payload.get("work_order_id") or "WO-001"),
+        str(payload.get("subject_hash") or ""),
+        state=state,
+        operation_id=operation_id,
+        verdict=payload,
+    )
+    return payload
+
+
 def final_verdict(
     ws: Path,
     *,
@@ -247,7 +269,7 @@ def test_worker_completion_claim_alone_cannot_satisfy_qa(tmp_path: Path) -> None
 def test_qa_pass_is_revision_bound_and_staleness_is_detected(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     write_wo(ws)
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws))
 
     assert review_gate.evaluate_qa_gate(ws, "WO-001").passed is True
 
@@ -326,7 +348,7 @@ def test_qa_pass_allows_progression_and_completion(tmp_path: Path) -> None:
     state = make_state(ws)
     developer_op(manager)
     sup._advance_executing(state)  # dispatch QA
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws), state=state)
 
     sup._advance_executing(state)
 
@@ -426,10 +448,20 @@ def test_exhausted_qa_rework_budget_escalates_safely(tmp_path: Path) -> None:
 
 # ─── C. Architect final review ───────────────────────────────────────
 
-def accept_ready_state(ws: Path) -> RunState:
+def accept_ready_state(ws: Path, manager: FakeManager | None = None) -> RunState:
     state = make_state(ws)
     state.completed_wo_ids = ["WO-000", "WO-001"]
     state.integration_wo_id = "WO-900"
+    state.completed_qa_operations = {"WO-001": "op-qa-WO-001"}
+    if manager is not None and "op-qa-WO-001" not in manager._operations:
+        manager._operations["op-qa-WO-001"] = {
+            "operation_id": "op-qa-WO-001",
+            "status": "COMPLETED",
+            "work_order_id": "WO-001",
+            "agent_id": "gemma",
+            "role": "qa",
+            "result": {"status": "completed"},
+        }
     return state
 
 
@@ -438,7 +470,7 @@ def test_final_review_does_not_start_before_prerequisites(tmp_path: Path) -> Non
     write_wo(ws)
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
     state.completed_wo_ids = ["WO-000"]  # WO-001 still unfinished
 
     sup._advance_final_review(state)
@@ -452,7 +484,7 @@ def test_final_review_requires_qa_pass(tmp_path: Path) -> None:
     write_wo(ws)
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
 
     report = review_gate.evaluate_final_acceptance(state, ws)
     assert report.passed is False
@@ -466,10 +498,10 @@ def test_final_review_requires_qa_pass(tmp_path: Path) -> None:
 def test_architect_accepts_fully_compliant_implementation(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     write_wo(ws)
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws))
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
 
     state.phase = Phase.FINAL_REVIEW
     result = sup._advance_final_review(state)
@@ -489,10 +521,10 @@ def test_architect_accepts_fully_compliant_implementation(tmp_path: Path) -> Non
 def test_architect_rejects_missing_deliverable_or_unmet_criteria(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     write_wo(ws)
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws))
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
 
     rejected = final_verdict(ws, status="FAIL")
     rejected["findings"] = [
@@ -517,10 +549,10 @@ def test_architect_rejects_missing_deliverable_or_unmet_criteria(tmp_path: Path)
 def test_repeated_final_rejection_is_bounded(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     write_wo(ws)
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws))
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
     state.final_review_rounds = state.max_final_review_rounds
     review_gate.persist_final_verdict(ws, final_verdict(ws, status="FAIL"))
 
@@ -534,7 +566,7 @@ def test_repeated_final_rejection_is_bounded(tmp_path: Path) -> None:
 def test_changed_plan_revision_invalidates_prior_acceptance(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     write_wo(ws)
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws))
     stale = final_verdict(ws)
     review_gate.persist_final_verdict(ws, stale)
 
@@ -554,6 +586,7 @@ def test_changed_plan_revision_invalidates_prior_acceptance(tmp_path: Path) -> N
 
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
+    state = accept_ready_state(ws, manager)
     result = sup._advance_final_review(state)
     # Stale acceptance is retired and corrective work is required before a
     # fresh Architect review can authorise the run.
@@ -568,7 +601,7 @@ def test_completed_work_orders_are_insufficient_without_final_verdict(tmp_path: 
     review_gate.persist_qa_verdict(ws, qa_verdict(ws))
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
     state.phase = Phase.COMPLETE
 
     result = sup.advance(state)
@@ -584,7 +617,7 @@ def test_gitops_cannot_complete_run_without_final_review_pass(tmp_path: Path) ->
     review_gate.persist_qa_verdict(ws, qa_verdict(ws))
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
     state.phase = Phase.GITOPS
     resp = manager.start_turn("sess-qa", "release", role="gitops", agent_id="local-llm")
     manager.complete(resp["operation_id"])
@@ -603,10 +636,10 @@ def test_gitops_cannot_complete_run_without_final_review_pass(tmp_path: Path) ->
 def test_review_state_survives_daemon_restart(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     write_wo(ws)
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws))
     manager = FakeManager(ws)
     sup = LifecycleSupervisor(manager)
-    state = accept_ready_state(ws)
+    state = accept_ready_state(ws, manager)
     state.phase = Phase.FINAL_REVIEW
     state.qa_review_attempts = {"WO-001": 2}
     state.final_review_rounds = 1
@@ -697,7 +730,7 @@ def test_end_to_end_mandatory_gates(tmp_path: Path) -> None:
 
     # 4. QA passes on the repaired revision → work order completes.
     manager.complete(qa_round_two["op_id"])
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws), state=state)
     sup._advance_executing(state)
     assert "WO-001" in state.completed_wo_ids
 
@@ -725,7 +758,7 @@ def test_end_to_end_mandatory_gates(tmp_path: Path) -> None:
     sup._advance_executing(state)
     qa_round_three = manager.last_turn_for_role("qa")
     manager.complete(qa_round_three["op_id"])
-    review_gate.persist_qa_verdict(ws, qa_verdict(ws))
+    persist_test_qa_pass(ws, qa_verdict(ws), state=state)
     sup._advance_executing(state)
     assert "WO-001" in state.completed_wo_ids
 
@@ -748,6 +781,7 @@ def test_end_to_end_mandatory_gates(tmp_path: Path) -> None:
     assert state.phase in (Phase.FINAL_REVIEW, Phase.FAILED)
 
 
+@pytest.mark.v1_legacy
 def test_qa_verdict_alternate_locations_and_recovery(tmp_path: Path) -> None:
     ws = make_workspace(tmp_path)
     write_wo(ws, wo_id="WO-002", path="src/client.js")
@@ -875,7 +909,7 @@ def test_qa_verdict_provenance_enforced(tmp_path: Path) -> None:
         "criteria": [{"id": "c1", "outcome": "PASS", "description": "OK"}],
         "evidence": [{"command": "node --check src/server.js", "passed": True}],
     }
-    review_gate.persist_qa_verdict(ws, authorized_verdict)
+    persist_test_qa_pass(ws, authorized_verdict)
     ok, why = review_gate.validate_qa_verdict(authorized_verdict, ws, "WO-015")
     assert ok is True
 
