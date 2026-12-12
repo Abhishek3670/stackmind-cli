@@ -515,3 +515,28 @@ def test_harness_runner_results_preserve_verification_gate_contract(tmp_path):
     assert isinstance(r, subprocess.CompletedProcess)
     assert r.args == "git --version"          # gate matches 'pytest'/'test' on this string
     assert r.returncode == 0
+
+
+def test_posix_reaper_never_killpgs_supervisor_group(monkeypatch):
+    """_reap_posix_unverified must never os.killpg() the supervisor's own process group."""
+    import signal
+    from validators.kernel.process_reaper import ProcessReaper
+
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    reaper = ProcessReaper()
+    killpg_calls: list[tuple[int, int]] = []
+    kill_calls: list[tuple[int, int]] = []
+
+    monkeypatch.setattr(os, "getpid", lambda: 1000)
+    monkeypatch.setattr(os, "getpgrp", lambda: 5000, raising=False)
+    monkeypatch.setattr(os, "getpgid", lambda pid: 5000 if pid == 2001 else 6000, raising=False)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)), raising=False)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+
+    reaped = reaper._reap_posix_unverified({2001, 2002})
+    assert set(reaped) == {2001, 2002}
+    # 2001 shares own_pgid=5000 -> must use os.kill(2001, sigkill), NEVER os.killpg(5000)
+    assert (2001, sigkill) in kill_calls
+    assert all(pgid != 5000 for pgid, _ in killpg_calls)
+    # 2002 has its own session pgid=6000 -> kills process group cleanly
+    assert (6000, sigkill) in killpg_calls

@@ -126,6 +126,7 @@ class ProcessReaper:
             self._registered_pids.add(proc.pid)
             return proc
         else:
+            kwargs.setdefault("start_new_session", True)
             proc = subprocess.Popen(args, **kwargs)
             self.register_process(proc)
             return proc
@@ -267,21 +268,54 @@ class ProcessReaper:
             kernel32.CloseHandle(snap)
 
     def _reap_posix_unverified(self, target_pids: set[int]) -> list[int]:
-        """POSIX process tree reaping via process groups (UNVERIFIED: Windows is the only tested substrate)."""
-        reaped = []
+        """POSIX process tree reaping without killing the supervisor's own process group."""
+        reaped: list[int] = []
+        own_pid = os.getpid()
+        own_pgid = os.getpgrp()
+
+        def _collect_descendants(root_pid: int) -> list[int]:
+            found: list[int] = []
+            stack = [root_pid]
+            seen = {root_pid, own_pid}
+            while stack:
+                cur = stack.pop()
+                task_dir = Path(f"/proc/{cur}/task")
+                try:
+                    for children_file in task_dir.glob("*/children"):
+                        for raw in children_file.read_text(encoding="utf-8", errors="ignore").split():
+                            try:
+                                cpid = int(raw)
+                            except ValueError:
+                                continue
+                            if cpid > 1 and cpid not in seen:
+                                seen.add(cpid)
+                                found.append(cpid)
+                                stack.append(cpid)
+                except OSError:
+                    continue
+            return found
+
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
         for pid in target_pids:
-            if pid <= 0 or pid == os.getpid():
+            if pid <= 0 or pid == own_pid:
                 continue
             try:
                 pgid = os.getpgid(pid)
-                if pgid > 1:
-                    os.killpg(pgid, signal.SIGKILL)
+                if pgid > 1 and pgid != own_pgid:
+                    os.killpg(pgid, sigkill)
                 else:
-                    os.kill(pid, signal.SIGKILL)
+                    # Child shares our process group (no start_new_session): kill
+                    # descendants then the child itself without signaling own_pgid.
+                    for desc in reversed(_collect_descendants(pid)):
+                        try:
+                            os.kill(desc, sigkill)
+                        except OSError:
+                            pass
+                    os.kill(pid, sigkill)
                 reaped.append(pid)
             except (ProcessLookupError, PermissionError, OSError):
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    os.kill(pid, sigkill)
                     reaped.append(pid)
                 except OSError:
                     pass
