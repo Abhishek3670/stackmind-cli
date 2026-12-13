@@ -2264,6 +2264,8 @@ class ProviderGateway:
                         target_path = self.tool_gateway.workspace.path_for(target)
                         if target_path.is_file():
                             old_content = target_path.read_text(encoding="utf-8")
+                        elif hasattr(self.tool_gateway, "_read_v2_control_mirror"):
+                            old_content = self.tool_gateway._read_v2_control_mirror(rel_target) or ""
                 except Exception:
                     old_content = ""
 
@@ -2272,10 +2274,20 @@ class ProviderGateway:
                 if target not in self.written_files:
                     self.written_files.append(target)
 
+                # Read back the actual persisted content (AuthoringGate may normalize fields)
+                actual_content = content
+                try:
+                    if hasattr(self.tool_gateway, "workspace"):
+                        target_path = self.tool_gateway.workspace.path_for(target)
+                        if target_path.is_file():
+                            actual_content = target_path.read_text(encoding="utf-8")
+                except Exception:
+                    actual_content = content
+
                 # Generate standard unified diff for TUI and reviewers
                 import difflib
                 old_lines = old_content.splitlines(keepends=True) if old_content else []
-                new_lines = content.splitlines(keepends=True) if content else []
+                new_lines = actual_content.splitlines(keepends=True) if actual_content else []
                 diff_lines = list(difflib.unified_diff(
                     old_lines,
                     new_lines,
@@ -2284,9 +2296,14 @@ class ProviderGateway:
                     n=3,
                 ))
                 diff_str = "".join(diff_lines)
+                norm_note = ""
+                if actual_content != content:
+                    norm_note = " (Note: AuthoringGate normalized YAML fields, e.g. worker contracts enforce scope.write='read-write'.)"
                 if diff_str.strip():
-                    return f"Successfully wrote {len(content)} characters to {target}\n{diff_str}"
-                return f"Successfully wrote {len(content)} characters to {target}"
+                    return f"Successfully wrote {len(actual_content)} characters to {target}{norm_note}\n{diff_str}"
+                if norm_note:
+                    return f"Successfully wrote {len(actual_content)} characters to {target}{norm_note} Net diff on disk is empty."
+                return f"Successfully wrote {len(actual_content)} characters to {target}"
 
             if name == "batch_write_files":
                 files = args.get("files") or []

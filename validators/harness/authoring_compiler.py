@@ -125,7 +125,16 @@ def compile_authoring_artifacts(
 
     def _mark(rel: str, what: str, data: dict[str, Any], path: Path) -> None:
         data["normalized_by"] = _NORMALIZED_BY
-        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        rendered = yaml.safe_dump(data, sort_keys=False)
+        path.write_text(rendered, encoding="utf-8")
+        try:
+            from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+            if is_control_store_v2_enabled() and path.is_relative_to(ws / ".sync"):
+                ctrl_rel = path.relative_to(ws / ".sync").as_posix()
+                ControlStore.for_project(ws).write_control_text(ctrl_rel, rendered)
+        except Exception:
+            pass
         if rel not in normalized:
             normalized.append(rel)
         injections.setdefault(rel, []).append(what)
@@ -774,6 +783,15 @@ def compile_authoring_artifacts(
             if removed_deny:
                 scope["deny"] = filtered_deny
                 _mark(rel, f"-scope.deny: {', '.join(removed_deny)} (contradicts scope.allow)", data, contract_path)
+
+    if normalized:
+        try:
+            from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
+            if is_control_store_v2_enabled():
+                ControlStore.for_project(ws).sync_operator_mirror()
+        except Exception:
+            pass
 
     return AuthoringCompileResult(
         normalized_paths=tuple(normalized),

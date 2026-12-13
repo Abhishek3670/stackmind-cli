@@ -356,3 +356,54 @@ def test_architect_capability_ceiling_does_not_raise_restricted_glob_on_env_deny
         phase="planning",
     )
     assert not blocked.allowed
+
+
+def test_backend_readme_allowed_in_ceiling_and_write_file_diff_reflects_normalization(tmp_path: Path) -> None:
+    """Backend FEATURE contracts may target README.md/docs/**, and write_file diffs show normalized YAML."""
+    from validators.kernel.boundary import RuntimeBoundary
+    from validators.kernel.capability_ceilings import check_contract_against_ceiling
+    from validators.kernel.contract import ContractNormalizer
+    from validators.kernel.identity import get_role_policy
+    from validators.kernel.operations import OperationJournal
+    from validators.kernel.providers.gateway import ProviderGateway
+    from validators.kernel.providers.models import ToolCallRequest
+
+    readme_chk = check_contract_against_ceiling(
+        allow_rules=["README.md", "docs/usage.md"],
+        role="codex",
+        wo_type="FEATURE",
+        phase="executing",
+    )
+    assert readme_chk.allowed, readme_chk.reasons
+
+    project = tmp_path / "proj"
+    (project / ".sync" / "contracts").mkdir(parents=True)
+    ws = ScratchWorkspace.create(project, "gateway-norm-diff")
+    contract = ContractNormalizer.normalize({
+        "agent": "claude",
+        "wo": "WO-000",
+        "scope": {"allow": ["workspace/**"], "write": "read-write"},
+        "budget": {"max_files_touched": 10},
+    })
+    gw = ToolGateway(
+        ws, RuntimeBoundary(OperationJournal()), contract,
+        get_role_policy("claude"), "sess-nd", "att-nd", "claude", "mock",
+    )
+    attempt = type("MockAttempt", (), {"contract": contract, "attempt_id": "att-nd"})()
+    adapter = type("MockAdapter", (), {"complete": lambda *a, **k: None, "stream": lambda *a, **k: iter([])})()
+    pgw = ProviderGateway(adapter, gw, attempt=attempt, contract=contract)
+
+    raw_yaml = yaml.safe_dump({
+        "schema_version": 1,
+        "agent_id": "gemma",
+        "work_order": "WO-009",
+        "identity": {"role": "qa", "reports_to": "claude"},
+        "scope": {"allow": [{"module": "tests/test_cli.py"}], "deny": [{"module": ".git/**"}], "write": "read-only"},
+        "budget": {"max_files_touched": 1, "max_tokens": 1000},
+    }, sort_keys=False)
+    out = pgw.execute_tool_call(ToolCallRequest(
+        id="c1", name="write_file", arguments={"path": ".sync/contracts/WO-009.yaml", "content": raw_yaml},
+    ))
+    assert "AuthoringGate normalized" in out
+    assert "+  write: read-write" in out
+    assert "+  write: read-only" not in out

@@ -110,11 +110,13 @@ _BACKEND_CEILING: tuple[str, ...] = (
     "api/**",
     "db/**",
     "tests/**",
+    "docs/**",
     "*.py",
     "pyproject.toml",
     "requirements.txt",
     "setup.py",
     "package.json",
+    "README.md",
 )
 
 _QA_EXEC_CEILING: tuple[str, ...] = ("tests/**", "tests_qa/**")
