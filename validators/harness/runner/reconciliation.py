@@ -40,7 +40,10 @@ class _ReconciliationMixin:
         if not ws_active_dir.is_dir():
             return decision, auto_added_files
 
-        active_files = sorted(ws_active_dir.glob("*.yaml"))
+        active_files = [
+            f for f in sorted(ws_active_dir.glob("*.yaml"))
+            if f.stem != "WO-000"
+        ]
         if not active_files:
             return decision, auto_added_files
 

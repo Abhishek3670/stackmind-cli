@@ -1043,15 +1043,35 @@ class _CompletionMixin:
                 'blockers': [f"declared deliverable '{request.task.deliverable_path}' was not added or modified in this turn"],
             }
         elif is_planning_turn:
+            from validators.harness.plan import resolve_playbook_file
+            from validators.kernel.control_store import ControlStore, is_control_store_v2_enabled
+
             target_dir = tool_runtime.workspace.root if tool_runtime is not None else self.project_path
             plan_rel = request.task.deliverable_path or ".sync/playbook/PLAN.md"
             plan_file = target_dir / plan_rel
-            if not plan_file.exists() or plan_file.stat().st_size == 0:
-                if not is_pure_chat_greeting:
+            canonical_plan = resolve_playbook_file(self.project_path, "PLAN.md")
+            already_authored = (
+                (canonical_plan.is_file() and canonical_plan.stat().st_size > 0)
+                or (plan_file.exists() and plan_file.stat().st_size > 0)
+            )
+            if not already_authored and not is_pure_chat_greeting:
+                body_text = (
+                    effective_raw_text.strip()
+                    if effective_raw_text and len(effective_raw_text.strip()) > 30
+                    else (
+                        f"# Project Plan: {getattr(request.task, 'title', 'System Architecture')}\n\n"
+                        f"## Architecture\n{getattr(request.task, 'description', '') or 'System architecture and execution plan'}\n\n"
+                        "## Milestones\n- [ ] Milestone 1: Project Scaffolding & Setup\n- [ ] Milestone 2: Core Implementation\n- [ ] Milestone 3: QA & Verification\n"
+                    )
+                )
+                if is_control_store_v2_enabled():
+                    _cs = ControlStore.for_project(self.project_path)
+                    _cs.write_control_text("playbook/PLAN.md", body_text)
+                    _cs.sync_operator_mirror()
+                else:
                     plan_file.parent.mkdir(parents=True, exist_ok=True)
-                    body_text = effective_raw_text.strip() if effective_raw_text and len(effective_raw_text.strip()) > 30 else f"# Project Plan: {getattr(request.task, 'title', 'System Architecture')}\n\n## Architecture\n{getattr(request.task, 'description', '') or 'System architecture and execution plan'}\n\n## Milestones\n- [ ] Milestone 1: Project Scaffolding & Setup\n- [ ] Milestone 2: Core Implementation\n- [ ] Milestone 3: QA & Verification\n"
                     plan_file.write_text(body_text, encoding="utf-8")
-                    written_files = list(dict.fromkeys(written_files + [plan_rel.replace("\\", "/")]))
+                written_files = list(dict.fromkeys(written_files + [plan_rel.replace("\\", "/")]))
             summary_text = extracted_summary or (effective_raw_text[:4000] if effective_raw_text else 'Synthesized architecture and execution plan')
             payload = {
                 'status': 'completed',

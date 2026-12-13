@@ -407,7 +407,7 @@ def capability_ceiling_for(*, role: str, wo_type: str, phase: str) -> RoleCapabi
                 wo_type=norm_type,
                 phase=norm_phase,
                 allow=(".sync/playbook/*.md", "PLAN.md", "ARCHITECTURE.md", "README.md"),
-                deny=(".git/**", ".env", ".env.*"),
+                deny=(".git/**", ".env"),
                 write_mode="read-write",
             )
         return RoleCapabilityCeiling(
@@ -415,7 +415,7 @@ def capability_ceiling_for(*, role: str, wo_type: str, phase: str) -> RoleCapabi
             wo_type=norm_type,
             phase=norm_phase,
             allow=("PLAN.md", "ARCHITECTURE.md", "README.md", ".sync/decisions/**"),
-            deny=(".git/**", ".env", ".env.*"),
+            deny=(".git/**", ".env"),
             write_mode="read-write",
         )
 

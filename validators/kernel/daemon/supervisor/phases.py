@@ -90,6 +90,18 @@ class _PhasesMixin:
 
     def _advance_planning(self, state: RunState) -> AdvanceResult:
         """PLANNING: dispatch Architecture planning turn if not already running."""
+        # Wait for an already-dispatched planning turn to finish before jumping
+        # to readiness checks on partially authored work orders.
+        if state.planning_operation_id and not (
+            hasattr(state, "ignored_operation_ids")
+            and state.planning_operation_id in state.ignored_operation_ids
+        ):
+            op_in_flight = self._get_operation(state.planning_operation_id)
+            if op_in_flight is not None:
+                in_flight_status = str(op_in_flight.get("status", "")).upper()
+                if in_flight_status not in _OPERATION_TERMINAL:
+                    return AdvanceResult.WAITING_FOR_OPERATION
+
         # Existing work orders still need the readiness and budget gates before dispatch.
         ws_path = Path(state.workspace)
         active_wos = [

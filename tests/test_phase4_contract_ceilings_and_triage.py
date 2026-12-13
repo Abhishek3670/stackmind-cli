@@ -335,3 +335,24 @@ def test_promotion_triage_auto_drops_junk_auto_rejects_out_of_scope_escalates_on
     assert widening_res.escalate_paths == ("docs/guide.md",)
     assert widening_res.grant_diff is not None
     assert "docs/guide.md" in widening_res.grant_diff["added_grants"]
+
+
+def test_architect_capability_ceiling_does_not_raise_restricted_glob_on_env_deny() -> None:
+    """Architect ceiling evaluation must handle allow rules and .env.* denials without RestrictedGlobError."""
+    from validators.kernel.capability_ceilings import check_contract_against_ceiling
+
+    ok = check_contract_against_ceiling(
+        allow_rules=["PLAN.md", ".sync/playbook/*.md"],
+        role="claude",
+        wo_type="RESEARCH",
+        phase="planning",
+    )
+    assert ok.allowed, ok.reasons
+
+    blocked = check_contract_against_ceiling(
+        allow_rules=[".env.local"],
+        role="claude",
+        wo_type="RESEARCH",
+        phase="planning",
+    )
+    assert not blocked.allowed

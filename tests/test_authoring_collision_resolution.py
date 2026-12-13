@@ -146,6 +146,28 @@ def test_reconcile_authored_work_orders_uses_preallocated_active_ids(tmp_path: P
     assert ".sync/work-orders/ACTIVE/WO-007.yaml" in new_decision.modified_files
 
 
+def test_reconcile_authored_work_orders_never_remaps_wo_000(tmp_path: Path):
+    project_dir = tmp_path / "project"
+    workspace_root = tmp_path / "scratch"
+    blocked_dir = project_dir / ".sync" / "work-orders" / "BLOCKED"
+    blocked_dir.mkdir(parents=True, exist_ok=True)
+    (blocked_dir / "WO-000.yaml").write_text("id: WO-000\nstatus: BLOCKED\n", encoding="utf-8")
+
+    ws_act = workspace_root / ".sync" / "work-orders" / "ACTIVE"
+    ws_act.mkdir(parents=True, exist_ok=True)
+    (ws_act / "WO-000.yaml").write_text("id: WO-000\nstatus: ACTIVE\n", encoding="utf-8")
+
+    runner = AgentRunner.__new__(AgentRunner)
+    runner.project_path = project_dir
+    runner.agent = "claude"
+
+    decision = DummyDecision(status="completed", modified_files=())
+    new_decision, _ = runner._reconcile_authored_work_orders(workspace_root, decision, [])
+    assert (ws_act / "WO-000.yaml").exists()
+    assert not (ws_act / "WO-001.yaml").exists()
+    assert new_decision.modified_files == ()
+
+
 def test_reconcile_staged_work_order_collisions_cleans_duplicates(tmp_path: Path):
     staged_root = tmp_path / "staged"
     act_dir = staged_root / ".sync" / "work-orders" / "ACTIVE"
